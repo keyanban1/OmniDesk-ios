@@ -1,0 +1,163 @@
+<!DOCTYPE html>
+<html lang="zh-CN">
+<head>
+  <meta charset="utf-8" />
+  <meta name="viewport" content="width=device-width, initial-scale=1.0, maximum-scale=1.0, user-scalable=no, viewport-fit=cover" />
+  <title>PVE Terminal</title>
+  <link rel="stylesheet" href="./vendor/xterm.css" />
+  <style>
+    * { box-sizing: border-box; }
+    html, body {
+      margin: 0; padding: 0; width: 100%; height: 100%; overflow: hidden;
+      background: #0d1117; color: #e6edf3;
+    }
+    #terminal { width: 100%; height: 100%; padding: 6px; }
+    #fallback {
+      display: none; padding: 20px; font-family: -apple-system, monospace;
+      color: #ff6b6b; font-size: 13px;
+    }
+  </style>
+</head>
+<body>
+  <div id="terminal"></div>
+  <div id="fallback"></div>
+
+  <script src="./vendor/xterm.js"></script>
+  <script src="./vendor/addon-fit.js"></script>
+  <script>
+    (function () {
+      const container = document.getElementById('terminal');
+      const fallback = document.getElementById('fallback');
+
+      function notifyNative(level, message) {
+        if (window.webkit && window.webkit.messageHandlers && window.webkit.messageHandlers.pveConsole) {
+          window.webkit.messageHandlers.pveConsole.postMessage({ source: 'xterm', level, message });
+        }
+      }
+
+      if (!window.Terminal || !window.FitAddon) {
+        fallback.style.display = 'block';
+        fallback.textContent = '未加载内置 xterm.js 资源，请先运行 scripts/fetch_web_assets.sh 打包资源。';
+        notifyNative('ERROR', 'xterm.js vendor assets missing');
+        return;
+      }
+
+      const params = new URLSearchParams(window.location.search);
+      const targetPath = params.get('targetPath') || '';
+      const port = params.get('port') || '';
+      const vncticket = params.get('vncticket') || '';
+      const user = params.get('user') || '';
+      const token = params.get('token') || '';
+
+      const term = new window.Terminal({
+        cursorBlink: true,
+        fontSize: 13,
+        fontFamily: 'Menlo, ui-monospace, SFMono-Regular, monospace',
+        scrollback: 5000,
+        theme: {
+          background: '#0d1117',
+          foreground: '#e6edf3',
+          cursor: '#58a6ff',
+          selectionBackground: 'rgba(88, 166, 255, 0.3)',
+        },
+      });
+      const fitAddon = new window.FitAddon.FitAddon();
+      term.loadAddon(fitAddon);
+      term.open(container);
+      fitAddon.fit();
+
+      const encoder = new TextEncoder();
+      let ws = null;
+      let authed = false;
+      let pingTimer = null;
+
+      function sendInput(data) {
+        if (!ws || ws.readyState !== WebSocket.OPEN || !authed) return;
+        const len = encoder.encode(data).length;
+        ws.send(`0:${len}:${data}`);
+      }
+
+      function sendResize() {
+        if (!ws || ws.readyState !== WebSocket.OPEN || !authed) return;
+        fitAddon.fit();
+        ws.send(`1:${term.cols}:${term.rows}:`);
+      }
+
+      function connect() {
+        if (pingTimer) { clearInterval(pingTimer); pingTimer = null; }
+        if (ws) { try { ws.close(); } catch (_) {} ws = null; }
+        authed = false;
+
+        if (!targetPath || !port || !vncticket) {
+          term.writeln('\x1b[31m缺少终端连接参数\x1b[0m');
+          notifyNative('ERROR', 'Missing termproxy query params');
+          return;
+        }
+
+        const wsProto = window.location.protocol === 'https:' ? 'wss:' : 'ws:';
+        const wsParams = new URLSearchParams({ targetPath, port, vncticket, token });
+        const wsUrl = `${wsProto}//${window.location.host}/_bridge/ws/pve?${wsParams.toString()}`;
+
+        term.writeln('\x1b[90m正在连接 Proxmox 终端…\x1b[0m');
+        ws = new WebSocket(wsUrl);
+        ws.binaryType = 'arraybuffer';
+
+        ws.onopen = () => {
+          ws.send(`${user}:${vncticket}\n`);
+          notifyNative('INFO', 'xterm websocket opened');
+        };
+
+        ws.onmessage = (ev) => {
+          let text;
+          if (typeof ev.data === 'string') {
+            text = ev.data;
+          } else {
+            text = new TextDecoder().decode(new Uint8Array(ev.data));
+          }
+
+          if (!authed) {
+            if (text.trim() === 'OK') {
+              authed = true;
+              term.clear();
+              sendResize();
+              pingTimer = setInterval(() => {
+                if (ws && ws.readyState === WebSocket.OPEN) ws.send('2');
+              }, 25000);
+              notifyNative('INFO', 'xterm authenticated');
+              return;
+            }
+          }
+          term.write(text);
+        };
+
+        ws.onerror = () => {
+          notifyNative('ERROR', 'xterm websocket error');
+        };
+
+        ws.onclose = () => {
+          if (pingTimer) { clearInterval(pingTimer); pingTimer = null; }
+          authed = false;
+          term.writeln('\r\n\x1b[33m[终端连接已断开]\x1b[0m');
+          notifyNative('WARN', 'xterm websocket closed');
+        };
+      }
+
+      term.onData((data) => sendInput(data));
+      window.addEventListener('resize', () => sendResize());
+
+      window.pveTerm = {
+        sendRaw(str) { sendInput(str); term.focus(); },
+        setFontSize(size) {
+          term.options.fontSize = Math.max(9, Math.min(22, Number(size) || 13));
+          sendResize();
+        },
+        fit() { sendResize(); },
+        focus() { term.focus(); },
+        reconnect() { connect(); },
+      };
+
+      connect();
+    })();
+  </script>
+</body>
+</html>

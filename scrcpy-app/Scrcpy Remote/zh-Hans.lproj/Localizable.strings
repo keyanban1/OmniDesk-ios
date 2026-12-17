@@ -1,0 +1,724 @@
+/* Common buttons */
+"OK" = "确定";
+"Cancel" = "取消";
+"Done" = "完成";
+"Back" = "返回";
+"Next" = "下一步";
+"Skip" = "跳过";
+"Retry" = "重试";
+"Refresh" = "刷新";
+"Delete" = "删除";
+"Save" = "保存";
+
+/* Alerts and messages */
+"Scrcpy Connection Error" = "Scrcpy 连接错误";
+"Detailed Error Information" = "详细错误信息";
+"View Details" = "查看详情";
+"The connection was terminated due to an error:\n\n%@" = "连接因错误已中断：\n\n%@";
+"Status Update" = "状态更新";
+
+/* Global action confirmation */
+"Execute Action" = "执行自动化";
+"Execute" = "执行";
+"Confirm Action" = "确认自动化";
+"Are you sure you want to execute '%@'?\n\nAction ID: %@\nDevice Type: %@\nTiming: %@" = "确定要执行‘%@’吗？\n\nAction ID：%@\n设备类型：%@\n执行时机：%@";
+
+/* General navigation */
+"Sessions" = "会话";
+"Actions" = "自动化";
+"New Action" = "新建自动化";
+"Edit Action" = "编辑自动化";
+"Delete Action" = "删除自动化";
+"Duplicate Action" = "复制自动化";
+"Copy URL Scheme" = "复制链接协议";
+"Delete Session" = "删除会话";
+"Save Session" = "保存会话";
+"Save Action" = "保存自动化";
+"Device*" = "设备*";
+"Actions*" = "自动化*";
+"Name*" = "名称*";
+
+/* Session create & options */
+"Connection Options" = "连接选项";
+"VNC Session Options" = "VNC 会话选项";
+"ADB Session Options" = "ADB 会话选项";
+"Encoder Options" = "编码器选项";
+"Video Encoder" = "视频编码器";
+"Audio Encoder" = "音频编码器";
+"Default Encoder" = "默认编码器";
+"Detected Encoders" = "检测到的编码器";
+"Detected Audio Encoders" = "检测到的音频编码器";
+"Detecting Video Encoders..." = "正在检测视频编码器…";
+"Detecting Audio Encoders..." = "正在检测音频编码器…";
+"Enter host and port first" = "请先输入主机和端口";
+"Volume Scale" = "音量缩放";
+"Size:" = "大小：";
+"Sync iPhone Size" = "同步 iPhone 尺寸";
+"Remote Device" = "远程设备";
+"Host Address" = "主机地址";
+"Port" = "端口";
+"Use Socks Proxy" = "使用 Socks 代理";
+"This session will connect through Tailscale network" = "此会话将通过 Tailscale 网络连接";
+
+/* Logs */
+"Application Logs" = "应用日志";
+"Log Files" = "日志文件";
+"Logs Management" = "日志管理";
+"Log Files Statistics" = "日志文件统计";
+"Current log size:" = "当前日志大小：";
+"Total logs size:" = "日志总大小：";
+"Total files:" = "文件总数：";
+"Total size:" = "总大小：";
+"File:" = "文件：";
+"Last Modified:" = "最后修改：";
+"Empty Log File" = "空日志文件";
+"Loading log content..." = "正在加载日志内容…";
+"Long press to copy" = "长按复制";
+"Start using the app to generate logs." = "开始使用应用以生成日志。";
+"Enable logging in settings to start recording logs" = "在设置中启用日志以开始记录";
+"Clear" = "清除";
+"Clear All" = "全部清除";
+"Clear All Logs" = "清除全部日志";
+"Clear Old Logs" = "清除旧日志";
+"Keep Current Only" = "仅保留当前";
+"Delete Log File" = "删除日志文件";
+"This will permanently delete all log files. This action cannot be undone!" = "这将永久删除所有日志文件。此操作不可撤销！";
+"This will delete all log files except the current one. Are you sure?" = "这将删除除当前日志外的所有日志。确定继续吗？";
+
+/* Tailscale */
+"Tailscale" = "Tailscale";
+"Tailscale Configuration" = "Tailscale 配置";
+"Tailscale Auth Setting" = "Tailscale 授权设置";
+"Tailscale Authentication Configured" = "已配置 Tailscale 认证";
+"MagicDNS:" = "MagicDNS：";
+"Tailscale IPv4:" = "Tailscale IPv4：";
+"Tailscale IPv6:" = "Tailscale IPv6：";
+"Please ensure you have a Tailscale account and the target device is connected to your Tailscale network." = "请确保你拥有 Tailscale 账户，并且目标设备已经连接到你的 Tailscale 网络。";
+
+/* Status */
+"Connected Successfully" = "连接成功";
+"Connection Failed" = "连接失败";
+"Connection Status" = "连接状态";
+"Connection failed. Please check your network settings and try again." = "连接失败。请检查网络设置后重试。";
+"Connection Setup Failed" = "连接配置失败";
+"Validation Error" = "校验错误";
+"Status" = "状态";
+"Status Message" = "状态消息";
+
+/* URL scheme */
+"URL Scheme Connection" = "URL Scheme 连接";
+"URL Scheme Copied" = "URL Scheme 已复制";
+"URL Scheme has been copied to clipboard:\n\n%@" = "URL Scheme 已复制到剪贴板：\n\n%@";
+
+/* Session & action naming */
+"Session Name" = "会话名称";
+"Select Device" = "选择设备";
+"Action Name" = "自动化名称";
+"Name Your Action" = "为自动化命名";
+"Action name is required" = "需要填写自动化名称";
+"Action name looks good" = "自动化名称可用";
+"Action configured" = "自动化已配置";
+
+/* Action configuration */
+"Execution Timing" = "执行时机";
+"Wait" = "等待";
+"Delay Time" = "延迟时间";
+"seconds" = "秒";
+"VNC Quick Actions" = "VNC 快捷自动化";
+"Quick Actions" = "快捷自动化";
+"ADB Actions" = "ADB 自动化";
+"Configure Actions" = "配置自动化";
+"Send Key Event" = "发送按键事件";
+"Select PC Key" = "选择电脑按键";
+"Select Key" = "选择按键";
+"Search keys..." = "搜索按键…";
+"Selected Keys:" = "已选按键：";
+"Drag to reorder" = "拖动以重新排序";
+"Modifiers (Optional)" = "修饰键（可选）";
+"Configure a sequence of keys to send to the device" = "配置要发送到设备的按键序列";
+"Configure a sequence of keys to send to the VNC device" = "配置要发送到 VNC 设备的按键序列";
+"Key interval:" = "按键间隔：";
+"Command interval:" = "命令间隔：";
+"Commands:" = "命令：";
+"Input Keys Configuration" = "输入按键配置";
+"VNC Input Keys Configuration" = "VNC 输入按键配置";
+"Shell Commands Configuration" = "Shell 命令配置";
+"Enter shell commands to execute on the Android device" = "输入要在 Android 设备上执行的 Shell 命令";
+"Common ADB Shell Examples" = "常用 ADB Shell 示例";
+"One command per line" = "每行一条命令";
+"Examples" = "示例";
+"Please enter at least one shell command" = "请至少输入一条 Shell 命令";
+"Please configure keys for Input Keys action" = "请为“输入按键”自动化配置按键";
+"Please configure at least one key" = "请至少配置一个按键";
+"Select actions to perform on the VNC device" = "选择要在 VNC 设备上执行的自动化";
+"Select at least one action to perform when executing this action" = "执行该自动化时请至少选择一个动作";
+"Choose a device to associate with this action" = "选择要关联到该自动化的设备";
+"Choose when to execute the actions after connection" = "选择连接后何时执行自动化";
+
+/* ADB keys management */
+"Manage ADB Keys" = "管理 ADB 密钥";
+"Generate New Keys" = "生成新密钥";
+"Generate New Key Pair" = "生成新的密钥对";
+"Export Keys" = "导出密钥";
+"ADB Keys Directory" = "ADB 密钥目录";
+"ADB Managements" = "ADB 管理";
+"Send Files Default Path" = "文件发送默认路径";
+"Send Files Path" = "文件发送路径";
+"Default Path" = "默认路径";
+"Quick Select" = "快速选择";
+"Remote path" = "远程路径";
+"Reset to Default" = "重置为默认";
+"Private Key (adbkey)" = "私钥（adbkey）";
+"Public Key (adbkey.pub)" = "公钥（adbkey.pub）";
+"Clear Pairing History" = "清除配对历史";
+"Clear Persistent State" = "清除持久化状态";
+"This will permanently delete all pairing history. This action cannot be undone." = "这将永久删除所有配对历史。此操作不可撤销。";
+
+/* Pairing */
+"Pair ADB with Pairing Code" = "使用配对码进行 ADB 配对";
+"Pairing Information" = "配对信息";
+"Recent Pairing History" = "最近配对记录";
+"Tap Next in the top-right corner when ready" = "准备好后点击右上角“下一步”";
+"Please create a session first in the Sessions tab" = "请先在“会话”标签中创建会话";
+
+/* About */
+"About LinkDesk" = "关于 LinkDesk";
+"Privacy Policy" = "隐私政策";
+"Privacy & Legal" = "隐私与合规";
+"Open Source Components" = "开源组件声明";
+"LinkDesk About Description" = "LinkDesk 是一款多协议远程桌面与终端控制工具，支持通过局域网或 Tailscale 组网连接管理 ADB、VNC、RDP 与 SSH 设备。";
+"Desktop Pointer Mode" = "指针模式（VNC / RDP）";
+"Pointer Mode Responsive" = "跟手";
+"Pointer Mode Linear" = "匀速";
+"Pointer Mode Precision" = "精细";
+"Pointer Mode Responsive Hint" = "日常点击图标与选字 1:1 跟手，仅极慢挪动时轻微降速便于对准窗口边框，快速滑动自动加速。";
+"Pointer Mode Linear Hint" = "关闭速度加减速曲线，全程恒定 1:1 线性跟随，纯粹由鼠标灵敏度控制。";
+"Pointer Mode Precision Hint" = "低速高阻尼精细微调（0.28×），适合高分屏频繁拖拽窄边框或像素级精准定位。";
+"Settings" = "设置";
+"General" = "通用";
+"Appearance" = "外观";
+"System" = "跟随系统";
+"Letters" = "字母";
+"Numbers" = "123";
+"Navigation" = "导航";
+"Hardware" = "硬件";
+"Media" = "媒体";
+"Control" = "控制";
+"Modifiers" = "修饰键";
+"Others" = "其他";
+"Function" = "功能";
+"Symbols" = "符号";
+"Ctrl" = "Ctrl";
+"Alt" = "Alt";
+"Shift" = "Shift";
+"Cmd" = "Command";
+"Dark" = "深色";
+"Light" = "浅色";
+"Background Active" = "后台保持活跃";
+"1 minute" = "1 分钟";
+"5 minutes" = "5 分钟";
+"10 minutes" = "10 分钟";
+"30 minutes" = "30 分钟";
+"1 hour" = "1 小时";
+"Always" = "始终";
+"Live Activity in Dynamic Island" = "在灵动岛显示实况";
+"Auto Reconnect When Foregrounded" = "回到前台时自动重连";
+"Debug Live Activity" = "调试实况活动";
+"Enable Log Recording" = "启用日志记录";
+"(%d files)" = "(%d 个文件)";
+
+/* Session Create */
+"Session Name (Optional)" = "会话名称（可选）";
+"Host or vnc://host or adb://host" = "主机（或使用 vnc://host 或 adb://host）";
+"Force Switch to VNC mode" = "强制切换为 VNC 模式";
+"Connect over Tailscale" = "通过 Tailscale 连接";
+"VNC User (Optional)" = "VNC 用户名（可选）";
+"VNC Password" = "VNC 密码";
+"Video Codec" = "视频编码格式";
+"Audio Codec" = "音频编码格式";
+"Default" = "默认";
+"Max FPS, Default: 60" = "最大帧率，默认：60";
+"Enable Audio (Android 11+)" = "启用音频（Android 11+）";
+"Enable Clipboard Sync" = "启用剪贴板同步";
+"Disable on rooted devices or custom ROMs if the connection drops immediately after connect (clipboard SecurityException)." = "Root 设备或定制 ROM 上若连接后立即断开（剪贴板 SecurityException），请关闭此项。";
+"Turn Remote Screen Off After Connected" = "连接后关闭远程屏幕";
+"Lock Remote Screen After Disconnected (Press Power)" = "断开后锁定远程屏幕（按电源键）";
+"No Cleanup After Disconnected (Keep Screen State)" = "断开后不清理（保持屏幕状态）";
+"Keep Remote Device Awake During Use" = "使用期间保持设备唤醒";
+"Display ID" = "显示器 ID";
+"Start New Display" = "启动新的显示";
+"Width" = "宽度";
+"Height" = "高度";
+"Display DPI" = "显示 DPI";
+"Max Screen Size" = "最大屏幕尺寸";
+"Bit Rate, Default: 4M or 4000K" = "码率，默认：4M 或 4000K";
+"Compress Level" = "压缩级别";
+"Quality Level" = "质量级别";
+"Force Connect ADB Forward" = "强制使用 ADB 转发连接";
+"Create Session" = "创建会话";
+"Edit Session" = "编辑会话";
+"Connect Session" = "连接会话";
+"Duplicate Session" = "复制会话";
+"Select Video Encoder" = "选择视频编码器";
+"Select Audio Encoder" = "选择音频编码器";
+"Enter custom encoder name" = "输入自定义编码器名称";
+"Connecting to %@:%d" = "正在连接 %@:%d";
+"Detection Failed" = "检测失败";
+"Failed to detect encoders" = "检测编码器失败";
+"Failed to detect encoders. Please check your connection and try again." = "检测编码器失败。请检查连接后重试。";
+"Diagnostic info:" = "诊断信息：";
+"Tailscale Auth" = "Tailscale 认证";
+"Refresh Encoders" = "刷新编码器";
+
+/* Validation messages */
+"Please enter a valid host address." = "请输入有效的主机地址。";
+"Please enter a port number." = "请输入端口号。";
+"Please enter a valid port number (1-65535)." = "请输入有效的端口号（1-65535）。";
+"Please enter a VNC password." = "请输入 VNC 密码。";
+"Please enter a valid display width." = "请输入有效的显示宽度。";
+"Please enter a valid display height." = "请输入有效的显示高度。";
+"Please enter a valid display DPI." = "请输入有效的显示 DPI。";
+"Please enter a valid max FPS value." = "请输入有效的最大帧率。";
+"Please enter a valid max screen size." = "请输入有效的最大屏幕尺寸。";
+"Tailscale authentication is required but not configured." = "需要 Tailscale 认证，但尚未配置。";
+"VNC Client Implementation:" = "VNC 客户端实现：";
+"Additionally, this app has built-in Tailscale tsnet module, which allows you to establish a virtual network between the app and your target service through Tailscale, then connect to it." = "另外，本应用内置 Tailscale tsnet 模块，可通过 Tailscale 在应用与目标服务间建立虚拟网络，然后进行连接。";
+"For detailed usage help, please check:" = "详细使用帮助请参阅：";
+"→ Tailscale Usage Guide" = "→ Tailscale 使用指南";
+"→ LibVNCClient Documentation" = "→ LibVNCClient 文档";
+"Tips:" = "小贴士：";
+"To pair your Android device for wireless ADB debugging:" = "使用无线 ADB 调试为 Android 设备配对：";
+"1. Open Android Settings" = "1. 打开 Android 设置";
+"2. Go to Developer Options" = "2. 进入 开发者选项";
+"3. Enable Wireless Debugging" = "3. 启用 无线调试";
+"4. Tap 'Pair device with pairing code'" = "4. 点击“使用配对码配对设备”";
+"5. Enter the Host:Port and Pairing Code below" = "5. 在下方输入 主机:端口 和 配对码";
+"How to Get Auth Key" = "如何获取授权密钥";
+"To get your Tailscale Auth Key:" = "获取 Tailscale 授权密钥：";
+"1. Visit https://login.tailscale.com/admin/settings/keys" = "1. 访问 https://login.tailscale.com/admin/settings/keys";
+"2. Create a new Auth Key" = "2. 创建新的授权密钥";
+"3. Copy the key and paste it above" = "3. 复制密钥并粘贴到上方";
+"Android" = "Android";
+"iOS" = "iOS";
+"Unknown" = "未知";
+
+/* Other */
+"Networking" = "网络";
+"Network Addresses" = "网络地址";
+"Request & Support" = "反馈与支持";
+"Submit an Issue" = "提交问题";
+"Start Activity" = "启动活动";
+"Stop Activity" = "停止活动";
+"Stop All Activities" = "停止所有活动";
+"Update Activity" = "更新活动";
+"Start a new scrcpy session by tapping the + button.\nSessions will be saved here for quick access." = "点击右上角 + 按钮开始新的 scrcpy 会话。会话会保存在此处以便快速访问。";
+"Start a new scrcpy action by tapping the + button.\nActions are used to start scrcpy sessions and execute custom actions automatically." = "点击右上角 + 按钮创建新的 Scrcpy Action。Action 用于启动 Scrcpy 会话并自动执行自定义动作。";
+"Actions are required to create a meaningful automation" = "需要添加 Actions 才能创建有意义的自动化";
+"No Scrcpy Sessions" = "没有 Scrcpy 会话";
+"No Scrcpy Actions" = "没有 Scrcpy Actions";
+"No log files found" = "未找到日志文件";
+"No saved devices" = "没有已保存的设备";
+"A default name has been generated based on your selections. You can modify it if needed." = "已根据你的选择生成默认名称，你可以根据需要修改。";
+"This log file contains no content yet." = "该日志文件尚无内容。";
+"This app uses LibVNCClient, a cross-platform C library that provides VNC client functionality. LibVNCClient is part of the LibVNCServer/LibVNCClient project, which is free software licensed under the GPL." = "本应用使用跨平台的 C 库 LibVNCClient 提供 VNC 客户端功能。LibVNCClient 属于 LibVNCServer/LibVNCClient 项目，遵循 GPL 许可。";
+"This feature is under development, please wait." = "该功能正在开发中，请稍候";
+
+/* Misc */
+"Select the type of action to perform on the Android device" = "选择要在 Android 设备上执行的自动化 Action 类型";
+"Please select a device to continue" = "请选择一个设备以继续";
+"Please select at least one VNC action" = "请至少选择一个 VNC 自动化";
+"No additional configuration needed" = "无需额外配置";
+"Enter action name" = "输入 Action 名称";
+"%d action(s) selected" = "已选择 %d 个自动化 Actions";
+"Execute Immediately" = "立即执行";
+"Execute After Delay" = "延迟后执行";
+"Wait for Confirmation" = "等待确认";
+"Actions will execute right after connection" = "连接后立即执行 Actions";
+"Actions will execute after specified delay" = "将在指定延迟后执行 Actions";
+"Actions will wait for manual confirmation" = "将等待手动确认后执行";
+"Input Keys" = "输入按键";
+"Sync Clipboard" = "同步剪贴板";
+"Send key combinations to VNC device" = "向 VNC 设备发送按键组合";
+"Sync clipboard with VNC device" = "与 VNC 设备同步剪贴板";
+"Home Key" = "主页键";
+"Switch Key" = "多任务键";
+"Shell Commands" = "Shell 命令";
+"Execute ADB Home key (keyevent 3)" = "执行 ADB 主页键（keyevent 3）";
+"Execute ADB App Switch key (keyevent 187)" = "执行 ADB 应用切换键（keyevent 187）";
+"Execute ADB custom key sequence" = "执行 ADB 自定义按键序列";
+"Execute ADB shell commands" = "执行 ADB Shell 命令";
+"Your action will be saved and ready to use" = "你的 Action 将被保存并可立即使用";
+"• Use descriptive names like 'Connect to Dev Server'" = "• 使用有描述性的名称，例如「连接到开发服务器」";
+"• Include device name for easy identification" = "• 包含设备名称以便识别";
+"• Names are automatically numbered if duplicates exist" = "• 如有重名会自动编号";
+
+/* Test & Debug functionality */
+"Test Video Player" = "测试视频播放器";
+"Test Video" = "测试视频";
+"Start test video first" = "请先启动测试视频";
+"Video layer ready (test video playing)" = "视频层已就绪（测试视频正在播放）";
+"Test video playing (layer should be available soon)" = "测试视频正在播放（视频层即将可用）";
+"No video layer found (try playing the test video)" = "未找到视频层（请尝试播放测试视频）";
+"This tool helps you test and debug Live Activity functionality. You can:" = "此工具帮助您测试和调试实况活动功能。您可以：";
+"Start/stop test activities" = "启动/停止测试活动";
+"Test different device types" = "测试不同的设备类型";
+/* VNC Compression and Quality Levels */
+"VNC Compression None" = "不压缩";
+"VNC Compression Standard" = "标准压缩";
+"VNC Compression Maximum" = "最大压缩";
+"VNC Quality Lowest" = "最低质量";
+"VNC Quality Low" = "低质量";
+"VNC Quality Standard" = "标准质量";
+"VNC Quality High" = "高质量";
+"VNC Quality Highest" = "最高质量";
+
+/* OAuth & Tailscale Settings */
+"Configure OAuth to generate auth keys automatically" = "配置 OAuth 以自动生成授权密钥";
+"Generate Auth Key via OAuth" = "通过 OAuth 生成授权密钥";
+"Generated via OAuth" = "已通过 OAuth 生成";
+"Manual Auth Key" = "手动输入授权密钥";
+"Paste an auth key from Tailscale admin console:" = "从 Tailscale 管理控制台粘贴授权密钥：";
+"OAuth Client ID" = "OAuth 客户端 ID";
+"OAuth Client Secret" = "OAuth 客户端密钥";
+"Device Tag (required for OAuth)" = "设备标签（OAuth 必需）";
+"Save Keys" = "保存密钥";
+"Will auto-regenerate when connecting" = "连接时将自动重新生成";
+"Benefits of OAuth-generated keys:" = "OAuth 生成密钥的优势：";
+"• More secure than long-lived manual keys" = "• 比长期有效的手动密钥更安全";
+"• Can be automatically regenerated (up to 90 days each)" = "• 可自动重新生成（每个最长 90 天）";
+"• OAuth credentials can generate unlimited keys" = "• OAuth 凭据可生成无限数量的密钥";
+"How to create an OAuth client:" = "如何创建 OAuth 客户端：";
+"Step 1: Create a Tag" = "步骤 1：创建标签";
+"Step 2: Create OAuth Client" = "步骤 2：创建 OAuth 客户端";
+"Visit https://login.tailscale.com/admin/acls/visual/tags" = "访问 https://login.tailscale.com/admin/acls/visual/tags";
+"Click 'Add Tag' and enter a name like 'scrcpy-remote'" = "点击「添加标签」并输入名称，如「scrcpy-remote」";
+"Visit https://login.tailscale.com/admin/settings/trust-credentials" = "访问 https://login.tailscale.com/admin/settings/trust-credentials";
+"Click 'Credential' -> 'OAuth'" = "点击「凭据」->「OAuth」";
+"Select 'auth_keys' scope with Write permission" = "选择具有写入权限的「auth_keys」范围";
+"Select the tag you created (e.g., 'tag:scrcpy-remote')" = "选择你创建的标签（例如「tag:scrcpy-remote」）";
+"Click 'Generate credential' and copy the Client ID and Secret" = "点击「生成凭据」并复制客户端 ID 和密钥";
+"3. Copy the key and paste it in the Auth Key field above" = "3. 复制密钥并粘贴到上方的授权密钥字段中";
+
+
+/* Action Creation */
+"Select Device for Action" = "为 Action 选择设备";
+"Choose a specific device or select a device type to choose later" = "选择特定设备或选择设备类型以稍后选择";
+"Or Select Specific Device" = "或选择特定设备";
+"Select Later (Any Device of Type)" = "稍后选择（该类型的任意设备）";
+"Select at runtime" = "运行时选择";
+"Please select a device or device type to continue" = "请选择设备或设备类型以继续";
+
+/* ADB Management */
+"ADB Home:" = "ADB 主目录：";
+"Clear History" = "清除历史";
+"This is a destructive operation!\n\n• Your current ADB keys will be permanently deleted\n• All devices previously authorized with your current keys will lose authorization\n• You will need to re-authorize all devices manually\n• This action cannot be undone\n\nAre you sure you want to generate new ADB keys?" = "这是一个破坏性操作！\n\n• 你当前的 ADB 密钥将被永久删除\n• 之前使用当前密钥授权的所有设备将失去授权\n• 你需要手动重新授权所有设备\n• 此操作无法撤销\n\n确定要生成新的 ADB 密钥吗？";
+"Files sent via 'Send Files' action will be pushed to this path on the Android device." = "通过「发送文件」操作发送的文件将被推送到 Android 设备上的此路径。";
+"The path must be an absolute path starting with /sdcard/ or similar accessible directory." = "路径必须是以 /sdcard/ 或类似可访问目录开头的绝对路径。";
+"Disconnect & Cleanup" = "断开连接并清理";
+
+/* Migration & Help */
+"Migrate" = "迁移";
+"We found settings from the previous versions. Would you like to migrate them to the new version?" = "我们发现了以前版本的设置。是否要将它们迁移到新版本？";
+"Usage Guide" = "使用指南";
+"Info" = "信息";
+"Instructions" = "说明";
+"Content:" = "内容：";
+"Current" = "当前";
+"Result" = "结果";
+"If you cannot connect to your service normally, please first check whether the network connection is working properly." = "如果无法正常连接到您的服务，请先检查网络连接是否正常。";
+
+/* Special strings with emoji/bullets */
+"⚠️ Start test video first" = "⚠️ 请先启动测试视频";
+"• Start/stop test activities" = "• 启动/停止测试活动";
+"• Test different device types" = "• 测试不同的设备类型";
+
+/* Dump UI Layouts */
+"Dump UI Layouts" = "导出 UI 布局";
+"Capture and inspect UI hierarchy" = "捕获并检查 UI 层次结构";
+"Dumping..." = "正在导出...";
+"Downloading..." = "正在下载...";
+"Parsing..." = "正在解析...";
+"No UI elements found" = "未找到 UI 元素";
+
+/* VNC Audio Streaming */
+"Enable Audio Streaming" = "启用音频流";
+"Audio Port (Default: VNC Port + 1)" = "音频端口 (默认: VNC端口 + 1)";
+"Audio stream will be received from TCP port. Leave empty to use VNC port + 1." = "将从TCP端口接收音频流。留空则使用VNC端口 + 1。";
+
+"Audio Port (Default: 4901)" = "音频端口 (默认: 4901)";
+"Receives PCM audio stream over TCP. Default port: 4901" = "通过TCP接收PCM音频流。默认端口: 4901";
+
+"Buffer: %d ms" = "缓冲：%d 毫秒";
+"Receives PCM audio over TCP. Increase buffer if audio breaks." = "通过 TCP 接收 PCM 音频。如果音频断续，请增加缓冲。";
+"Receives MP3 audio stream over TCP. Increase buffer if audio breaks." = "通过 TCP 接收 MP3 音频流。如果音频断续，请增加缓冲。";
+
+/* Fit Device Window Size */
+"Fit Device Window Size" = "适配设备窗口尺寸";
+"Adapt screen to iPhone aspect ratio" = "将屏幕调整为 iPhone 宽高比";
+"Adapt screen to current window aspect ratio" = "将屏幕调整为当前窗口宽高比";
+"Confirm" = "确认";
+"This will adjust the remote device screen size to match your iPhone's aspect ratio. Continue?" = "这将调整远程设备的屏幕尺寸以匹配您的 iPhone 宽高比。是否继续？";
+"This will adjust the remote device screen size to match your current window's aspect ratio. Continue?" = "这将调整远程设备的屏幕尺寸以匹配当前窗口宽高比。是否继续？";
+
+/* Additional Complete Chinese Localization */
+"Scrcpy Sessions" = "远程会话";
+"Scrcpy Actions" = "快捷自动化";
+"Choose Device" = "选择设备";
+"Delay" = "延迟";
+"Enable Hardware Decoding" = "启用硬件解码";
+"Follow Remote Orientation Change" = "跟随远程屏幕旋转";
+"ADB Keys Management" = "ADB 密钥管理";
+"Auth Key" = "授权密钥";
+"Auto Refresh" = "自动刷新";
+"Client ID" = "客户端 ID";
+"Client Secret" = "客户端密钥";
+"Current Logs" = "当前日志";
+"Enable Proxy" = "启用代理";
+"Enable SOCKS Authentication" = "启用 SOCKS 认证";
+"Host:Port (e.g., 192.168.1.100:12345)" = "主机:端口（例如 192.168.1.100:12345）";
+"Hostname" = "主机名";
+"Import Keys" = "导入密钥";
+"Log Detail" = "日志详情";
+"Pair ADB Device" = "无线配对 ADB 设备";
+"Pairing Code (6 digits)" = "配对码（6 位数字）";
+"Password" = "密码";
+"Reset" = "重置";
+"SOCKS Proxy Host" = "SOCKS 代理地址";
+"SOCKS Proxy Port" = "SOCKS 代理端口";
+"Socks Proxy" = "Socks 代理";
+"User" = "用户名";
+"View" = "查看";
+"tag:your-tag" = "tag:你的标签";
+"Tailscale Auth" = "Tailscale 认证";
+"System" = "跟随系统";
+"Dark" = "深色";
+"Light" = "浅色";
+"1 minute" = "1 分钟";
+"5 minutes" = "5 分钟";
+"10 minutes" = "10 分钟";
+"30 minutes" = "30 分钟";
+"1 hour" = "1 小时";
+"Always" = "始终保持";
+
+/* Objective-C Floating Menu & File Transfer */
+"No Actions Available" = "暂无可用自动化";
+"No actions available for current device" = "当前设备暂无可用自动化";
+"Send Files or Photos" = "发送文件或照片";
+"Push files or photos to device" = "将文件或照片推送到远程设备";
+"Choose the source of files to send to the device" = "选择要发送到设备的文件来源";
+"Browse Files" = "浏览文件";
+"Browse Photo Library" = "从相册选择";
+"Close" = "关闭";
+"Waiting..." = "等待中…";
+"Transferring..." = "传输中…";
+"Cancelled" = "已取消";
+"Unknown error" = "未知错误";
+"✅ Transfer Complete" = "✅ 传输完成";
+"⚠️ Transfer Complete (with errors)" = "⚠️ 传输完成（存在错误）";
+"Immediate" = "立即执行";
+"Delay %lds" = "延迟 %ld 秒";
+"Any %@ · %@" = "任意 %@ · %@";
+"Screen resized to %@" = "屏幕分辨率已调整为 %@";
+
+/* Tailscale Runtime Messages */
+"Please fill in all OAuth fields" = "请填写所有 OAuth 字段";
+"Failed to set OAuth credentials" = "设置 OAuth 凭据失败";
+"Failed to initiate auth key creation" = "发起授权密钥创建失败";
+"Auth key generated successfully!" = "授权密钥生成成功！";
+"Key generated but could not be retrieved" = "密钥已生成但未能读取";
+"Timeout waiting for auth key generation" = "等待授权密钥生成超时";
+"Failed to apply Tailscale configuration. Please verify the auth key, hostname, and app permissions." = "应用 Tailscale 配置失败，请检查授权密钥、主机名及应用权限。";
+"Successfully connected to Tailscale network!" = "已成功连接到 Tailscale 网络！";
+"TSNet server is running" = "TSNet 服务运行中";
+"Connection timed out" = "连接超时";
+
+/* Ferry Minimalist Single-Page Devices UI */
+"Devices" = "设备";
+"Add Device" = "添加设备";
+"No Devices" = "暂无设备";
+"Tap + to add your first Android or VNC device." = "点击右上角「+」添加你的第一台安卓或远程桌面设备。";
+"Search devices, IP or domain" = "搜索设备名称、IP 或域名";
+"No matching devices" = "没有匹配的设备";
+"All" = "全部";
+"Tailscale Network" = "Tailscale 组网";
+"LAN Devices" = "局域网设备";
+"LAN Direct" = "局域网直连";
+"Connected" = "已连接";
+"Ready" = "已配置";
+"Not Configured" = "未配置";
+"Tap to configure Tailscale Auth" = "点击配置 Tailscale 授权";
+"Testing..." = "测速中…";
+"Offline" = "离线";
+"Tap to test" = "点击测速";
+"Clipboard Auto Sync" = "剪贴板自动同步";
+"Type text (English / Chinese)..." = "输入文字（支持中英文）…";
+"Connecting..." = "连接中…";
+"Port (Default: 5555)" = "端口（默认：5555）";
+"Stage Network" = "网络";
+"Stage Display" = "画面";
+"ADB Connected" = "ADB 已连接";
+"Creating Display Window" = "正在启动画面";
+"Starting remote display stream..." = "正在启动远程投屏画面…";
+"Waiting for first video frame..." = "正在等待首帧视频画面…";
+"Preparing connection..." = "正在准备连接…";
+"VNC Display Mode" = "画面显示模式";
+"VNC Display Fill" = "填满屏幕";
+"VNC Display Fit" = "适应屏幕";
+"VNC Display Mode Footer" = "“填满屏幕”会放大画面铺满手机屏幕，更易观看与点按（移动鼠标至边缘自动平滑跟随视野）；“适应屏幕”会完整显示整个远程桌面。";
+"Pinyin / letter preview..." = "拼音 / 字母预览（上屏后自动清空）…";
+"Selecting Text" = "按住拖拽中";
+"VNC Double Tap Interval" = "双击按住拖拽间隔";
+"VNC Double Tap Interval Hint" = "控制 VNC/RDP 双击按住拖动文件、窗口或选择文字的判定时间（默认 280 ms）：调短可防止单击后移动鼠标误触，调长更易触发。";
+"Copied from Remote Host" = "已从远程主机同步剪贴板";
+"Floating Overlay Opacity" = "悬浮控件透明度";
+"Floating Overlay Opacity Footer" = "分别调节投屏画面中 FPS/网速状态栏、悬浮工具栏与 VNC 竖向滚动栏的不透明度（15% ~ 100%）。状态栏与工具栏均可自由拖动到屏幕任意位置。";
+"Stats Bar Opacity" = "状态栏透明度";
+"Toolbar Opacity" = "工具栏透明度";
+"Scroll Strip Opacity" = "滚动栏透明度";
+
+/* Windows RDP 远程桌面协议 */
+"Protocol" = "连接协议";
+"Host, IP, or Tailscale MagicDNS" = "主机地址、IP 或 Tailscale MagicDNS";
+"Port (Default: 3389)" = "端口（默认：3389）";
+"Port (Default: 5900)" = "端口（默认：5900）";
+"RDP Session Options" = "RDP 会话选项";
+"Windows Username" = "Windows 用户名（本地账号或微软邮箱）";
+"Windows Password" = "Windows 密码";
+"Domain (Optional)" = "域名（可选）";
+"Resolution" = "分辨率模式";
+"Auto Fit Screen (Dynamic)" = "自适应屏幕（动态调整）";
+"Custom Resolution" = "自定义分辨率";
+"Display Scaling (DPI)" = "显示缩放 (DPI)";
+"Touch Mode" = "触控模式";
+"Trackpad Mode" = "触控板模式";
+"Direct Touch Mode" = "直接点击模式";
+"H.264 / GFX Acceleration" = "H.264 / GFX 画面加速";
+"Remote Audio (RDPSND)" = "远程音频播放 (RDPSND)";
+"Verify Server Certificate" = "校验服务器证书";
+"Leave certificate verification off for LAN or Tailscale self-signed Windows hosts." = "局域网或 Tailscale 连接 Windows 自签名证书主机时建议保持关闭。";
+"Failed to initialize RDP client context" = "初始化 RDP 客户端上下文失败";
+"Failed to connect to RDP server" = "连接 RDP 服务器失败";
+"Failed to connect to RDP server %@:%d" = "无法连接到 RDP 服务器 %@:%d";
+"RDP authentication failed: please check username, password, and domain" = "RDP 认证失败：请检查 Windows 用户名、密码及域名";
+"RDP account is locked out on the remote Windows host" = "远程 Windows 账户已被锁定";
+"RDP password or account has expired on the remote host" = "远程 Windows 密码或账户已过期";
+"Failed to connect to RDP server: verify Remote Desktop is enabled and port 3389 is reachable" = "连接 RDP 服务器失败：请确认 Windows 已开启远程桌面且 3389 端口可达";
+"RDP host address could not be resolved" = "无法解析 RDP 主机地址";
+"RDP security negotiation failed (NLA/TLS mismatch)" = "RDP 安全协商失败（NLA/TLS 不匹配）";
+
+
+/* SSH Session & Terminal */
+"Port (Default: 22)" = "端口（默认：22）";
+"SSH Session Options" = "SSH 会话选项";
+"Username (Default: root)" = "用户名（默认：root）";
+"Authentication" = "认证方式";
+"Password" = "密码";
+"Private Key" = "私钥";
+"SSH Password" = "SSH 密码";
+"Private Key (OpenSSH / PEM)" = "私钥（OpenSSH / PEM）";
+"Import File" = "导入文件";
+"Paste" = "粘贴";
+"Clear" = "清除";
+"Key Passphrase (Optional)" = "私钥口令（可选）";
+"Startup Command (Optional)" = "登录后自动执行命令（可选）";
+"Color Theme" = "终端配色主题";
+"Font Size" = "字体大小";
+"Forget" = "忘记";
+"Please enter an SSH password." = "请输入 SSH 密码。";
+"Please paste or import an SSH private key." = "请粘贴或导入 SSH 私钥。";
+"Unable to read SSH private key file as UTF-8 text." = "无法以 UTF-8 文本格式读取该私钥文件。";
+"No SSH password or private key configured for this session." = "该会话未配置 SSH 密码或私钥。";
+"Connecting via SSH..." = "正在通过 SSH 连接…";
+"SSH connection timed out." = "SSH 连接超时。";
+"SSH connection failed." = "SSH 连接失败。";
+"Session Disconnected" = "会话已断开";
+"The SSH connection was closed." = "SSH 连接已关闭。";
+"Connection Failed" = "连接失败";
+"Reconnect" = "重新连接";
+"Close" = "关闭";
+"SSH Host Key Changed" = "SSH 主机指纹已变更";
+"Trust & Connect" = "信任并连接";
+"The remote host key fingerprint has changed. Confirm to trust the new key and reconnect." = "远程主机的密钥指纹已变更，确认后将信任新指纹并重新连接。";
+"Terminal Appearance" = "终端外观";
+"Quick Commands" = "快捷命令";
+"Tap a command to send" = "点击命令立即发送";
+"New Quick Command" = "新建快捷命令";
+"Send Enter automatically" = "发送后自动回车";
+"Add" = "添加";
+"Pasted" = "已粘贴";
+
+// MARK: - SSH Extra Keys Customization
+"SSH Settings Section" = "SSH 终端";
+"SSH Extra Keys Setting" = "SSH 键盘自定义按键";
+"SSH Extra Keys Count Badge" = "%d 个按键";
+"SSH Extra Keys Preview" = "键盘栏预览";
+"SSH Extra Keys Reorder Hint" = "点击右上角「排序」可拖拽调整顺序或批量删除，左滑可删除单个按键，点击自定义按键可编辑。";
+"SSH Extra Keys Empty" = "当前未启用任何快捷键，可点击下方添加按键。";
+"SSH Extra Keys Count Header" = "已启用的按键（%d）";
+"SSH Add Extra Key" = "添加按键";
+"SSH Edit Extra Key" = "编辑按键";
+"SSH Reorder Keys" = "排序";
+"SSH Reset Default Keys" = "恢复默认按键";
+"SSH Reset Default Keys Confirm" = "确定将 SSH 键盘自定义按键恢复为默认配置吗？";
+"SSH Custom Key Section" = "自定义按键";
+"SSH Custom Key Footer" = "支持自定义任意符号、文本片段或 Ctrl+字母组合键。";
+"SSH Key Type" = "按键类型";
+"SSH Key Type Text" = "发送文本 / 命令";
+"SSH Key Type Ctrl" = "Ctrl 组合键";
+"SSH Key Label Placeholder" = "按键名称（例如 sudo、ll、|）";
+"SSH Key Optional Label Placeholder" = "显示名称（留空默认如 ^X）";
+"SSH Key Content Placeholder" = "发送内容（例如 sudo -i、ls -la）";
+"SSH Key Append Enter" = "发送后自动回车";
+"SSH Add Custom Key Button" = "添加该自定义按键";
+"SSH Edit Key Section" = "按键信息";
+"SSH Key Payload" = "发送内容";
+"SSH Key Desc Ctrl Modifier" = "Ctrl 修饰键（单击一次 / 双击锁定）";
+"SSH Key Desc Alt Modifier" = "Alt / Meta 修饰键";
+"SSH Key Desc Paste" = "粘贴剪贴板文本";
+"SSH Key Group Modifiers" = "控制与修饰键";
+"SSH Key Group Navigation" = "方向与导航键";
+"SSH Key Group Ctrl Combos" = "常用 Ctrl 组合键";
+"SSH Key Group Symbols" = "终端高频符号";
+"SSH Key Group Function Keys" = "功能键 (F1-F12)";
+
+// MARK: - Intranet Web Browser
+"URL (e.g. https://192.168.1.1:8006)" = "网址（例如 https://192.168.1.1:8006）";
+"Web Browser Options" = "网页浏览选项";
+"PC Desktop Mode" = "PC 桌面版网页";
+"Request full desktop layout by default" = "默认请求完整 PC 桌面端布局";
+"Allow Self-Signed HTTPS" = "允许自签名 HTTPS 证书";
+"Trust intranet self-signed certificates (NAS, PVE, routers)" = "信任内网自签名证书（NAS、PVE、路由器等）";
+"Default Page Zoom" = "默认页面缩放";
+"Please enter a valid web URL or IP address." = "请输入有效的网页地址或内网 IP。";
+"Enter intranet URL or IP" = "输入内网网址或 IP";
+"New Tab" = "新标签页";
+"Tabs (%d)" = "标签页（%d）";
+"Close All" = "全部关闭";
+"Page Load Failed" = "页面加载失败";
+"Switch to Mobile Site" = "切换为移动版网页";
+"Switch to PC Desktop Site" = "切换为 PC 桌面版网页";
+"Switched to PC Desktop Mode" = "已切换为 PC 桌面版模式";
+"Switched to Mobile Mode" = "已切换为移动版模式";
+"Page Zoom (%d%%)" = "页面缩放（%d%%）";
+"Zoom: %d%%" = "缩放：%d%%";
+"Switch to WLAN Direct" = "切换为 WLAN 直连";
+"Switch to Tailscale Proxy" = "切换为 Tailscale 代理";
+"Switched to WLAN Direct" = "已切换为 WLAN 直连";
+"Switched to Tailscale Proxy" = "已切换为 Tailscale 代理";
+"Copy URL" = "复制当前网址";
+"URL Copied" = "已复制网址";
+"Clear Cache & Cookies" = "清除缓存与登录态";
+"Cache and login data cleared" = "已清除缓存与登录态";
+"Invalid URL" = "无效的网址";
+"Connecting to Tailscale..." = "正在连接 Tailscale…";
+"Tailscale is not configured" = "未配置 Tailscale";
+"Regenerating expired auth key..." = "正在重新生成过期授权密钥…";
+"Starting local Tailscale proxy..." = "正在启动本地 Tailscale 代理…";
+"Failed to establish Tailscale proxy. Please verify Tailscale settings." = "建立 Tailscale 代理失败，请检查 Tailscale 配置。";
+"Failed to establish Tailscale connection." = "建立 Tailscale 连接失败。";
+"iOS 16 mode: proxying starting host only" = "iOS 16 兼容模式：仅代理初始主机端口";
+"Rotate Screen" = "切换横竖屏";
+"Switch to Landscape" = "切换为横屏";
+"Switch to Portrait" = "切换为竖屏";
+"Switched to Landscape" = "已切换为横屏";
+"Switched to Portrait" = "已切换为竖屏";

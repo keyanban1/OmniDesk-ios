@@ -1,0 +1,9 @@
+*.sh text eol=lf
+Makefile text eol=lf
+*.yml text eol=lf
+*.yaml text eol=lf
+*.go text eol=lf
+go.mod text eol=lf
+*.strings text eol=lf
+.gitmodules text eol=lf
+.gitignore text eol=lf

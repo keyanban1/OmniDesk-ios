@@ -1,0 +1,207 @@
+//
+//  GlobalSettingsView.swift
+//  OmniDesk
+//
+//  Host-level shared settings for appearance, shared Tailscale node,
+//  workspace launch preferences, and future workspace extensibility.
+//
+
+import SwiftUI
+
+enum OmniDeskThemeSync {
+    static func apply(appAppearance: AppAppearance, to appSettings: AppSettings) {
+        UserDefaults.standard.set(appAppearance.rawValue, forKey: "app_appearance")
+        let mapped: Appearance
+        switch appAppearance {
+        case .system: mapped = .system
+        case .light: mapped = .light
+        case .dark: mapped = .dark
+        }
+        if appSettings.apperance != mapped {
+            appSettings.apperance = mapped
+        } else {
+            appSettings.applyTheme()
+        }
+    }
+
+    static func syncFromLinkDesk(_ appearance: Appearance) {
+        let mapped: AppAppearance
+        switch appearance {
+        case .system: mapped = .system
+        case .light: mapped = .light
+        case .dark: mapped = .dark
+        }
+        if UserDefaults.standard.string(forKey: "app_appearance") != mapped.rawValue {
+            UserDefaults.standard.set(mapped.rawValue, forKey: "app_appearance")
+        }
+    }
+}
+
+struct GlobalSettingsView: View {
+    @Environment(\.dismiss) private var dismiss
+    @EnvironmentObject var appSettings: AppSettings
+    @ObservedObject private var workspaceManager = WorkspaceManager.shared
+    @ObservedObject private var tailscale = UnifiedTailscaleStore.shared
+    @AppStorage("app_appearance") private var appearanceRaw: String = AppAppearance.system.rawValue
+
+    private var appVersion: String {
+        let short = Bundle.main.infoDictionary?["CFBundleShortVersionString"] as? String ?? "1.0.0"
+        let build = Bundle.main.infoDictionary?["CFBundleVersion"] as? String ?? "1"
+        return "\(short) (\(build))"
+    }
+
+    var body: some View {
+        NavigationStack {
+            List {
+                // 1. Shared Tailscale Center
+                Section {
+                    NavigationLink {
+                        UnifiedTailscaleView()
+                    } label: {
+                        HStack(spacing: 12) {
+                            ZStack {
+                                RoundedRectangle(cornerRadius: 10, style: .continuous)
+                                    .fill((tailscale.isRunning ? Color.green : Color.purple).opacity(0.16))
+                                    .frame(width: 38, height: 38)
+                                Image(systemName: "network.badge.shield.half.filled")
+                                    .font(.system(size: 17, weight: .semibold))
+                                    .foregroundStyle(tailscale.isRunning ? .green : .purple)
+                            }
+                            VStack(alignment: .leading, spacing: 2) {
+                                HStack(spacing: 6) {
+                                    Text("Tailscale 共享节点")
+                                        .font(.headline)
+                                    Text(tailscale.isRunning ? "已连接" : tailscale.status.backendState)
+                                        .font(.caption2.bold())
+                                        .foregroundStyle(tailscale.isRunning ? .green : .secondary)
+                                        .padding(.horizontal, 6)
+                                        .padding(.vertical, 2)
+                                        .background((tailscale.isRunning ? Color.green : Color.secondary).opacity(0.15), in: Capsule())
+                                }
+                                Text(
+                                    tailscale.isRunning
+                                    ? (tailscale.status.selfIps.first ?? tailscale.status.selfHostname)
+                                    : "网页登录 · Auth Key · OAuth · Headscale · 设备发现"
+                                )
+                                .font(.caption)
+                                .foregroundStyle(.secondary)
+                                .lineLimit(1)
+                            }
+                        }
+                        .padding(.vertical, 2)
+                    }
+                } header: {
+                    Text("共享网络底座")
+                } footer: {
+                    Text("所有工作区共用同一个内置 Tailscale 节点，登录一次即可全局互通。")
+                }
+
+                // 2. Installed Workspaces & Launch Behavior
+                Section {
+                    Picker("启动默认工作区", selection: $workspaceManager.launchBehavior) {
+                        ForEach(WorkspaceLaunchBehavior.allCases) { mode in
+                            Text(mode.displayTitle).tag(mode)
+                        }
+                    }
+
+                    Toggle("跳过启动过渡动画", isOn: $workspaceManager.skipLaunchSplash)
+
+                    ForEach(workspaceManager.workspaces) { ws in
+                        Button {
+                            workspaceManager.switchTo(ws.id)
+                            dismiss()
+                        } label: {
+                            HStack(spacing: 12) {
+                                ZStack {
+                                    RoundedRectangle(cornerRadius: 9, style: .continuous)
+                                        .fill(ws.accentColor.opacity(0.15))
+                                        .frame(width: 34, height: 34)
+                                    Image(systemName: ws.systemImage)
+                                        .foregroundStyle(ws.accentColor)
+                                }
+                                VStack(alignment: .leading, spacing: 2) {
+                                    HStack(spacing: 6) {
+                                        Text(ws.name)
+                                            .font(.subheadline.weight(.semibold))
+                                            .foregroundStyle(.primary)
+                                        if ws.id == workspaceManager.activeWorkspace {
+                                            Text("当前")
+                                                .font(.caption2.bold())
+                                                .foregroundStyle(ws.accentColor)
+                                                .padding(.horizontal, 6)
+                                                .padding(.vertical, 1)
+                                                .background(ws.accentColor.opacity(0.14), in: Capsule())
+                                        } else if workspaceManager.isMounted(ws.id) {
+                                            Text("保活中")
+                                                .font(.caption2)
+                                                .foregroundStyle(.secondary)
+                                                .padding(.horizontal, 6)
+                                                .padding(.vertical, 1)
+                                                .background(Color.secondary.opacity(0.12), in: Capsule())
+                                        }
+                                    }
+                                    Text(ws.subtitle)
+                                        .font(.caption)
+                                        .foregroundStyle(.secondary)
+                                }
+                                Spacer()
+                                Image(systemName: "arrow.right.circle")
+                                    .foregroundStyle(.secondary)
+                            }
+                        }
+                    }
+                } header: {
+                    Text("工作区管理 (\(workspaceManager.workspaces.count))")
+                } footer: {
+                    Text("工作区采用按需懒加载并在切换时保持内存状态。后续接入第 3、第 4 个工作区只需在 WorkspaceRegistry 注册即可自动出现。")
+                }
+
+                // 3. Unified Appearance
+                Section("全局外观") {
+                    Picker("外观主题", selection: Binding(
+                        get: { AppAppearance(rawValue: appearanceRaw) ?? .system },
+                        set: { newVal in
+                            appearanceRaw = newVal.rawValue
+                            OmniDeskThemeSync.apply(appAppearance: newVal, to: appSettings)
+                        }
+                    )) {
+                        ForEach(AppAppearance.allCases) { mode in
+                            Text(mode.label).tag(mode)
+                        }
+                    }
+                    .pickerStyle(.segmented)
+                }
+
+                // 4. About OmniDesk
+                Section("关于 OmniDesk") {
+                    HStack {
+                        Text("版本")
+                        Spacer()
+                        Text(appVersion)
+                            .foregroundStyle(.secondary)
+                    }
+                    HStack {
+                        Text("Bundle ID")
+                        Spacer()
+                        Text(Bundle.main.bundleIdentifier ?? "fun.isong.omnidesk")
+                            .font(.caption.monospaced())
+                            .foregroundStyle(.secondary)
+                    }
+                    NavigationLink("开源组件许可") {
+                        OpenSourceLicensesView()
+                    }
+                }
+            }
+            .navigationTitle("OmniDesk 全局设置")
+            .navigationBarTitleDisplayMode(.inline)
+            .toolbar {
+                ToolbarItem(placement: .topBarTrailing) {
+                    Button("完成") {
+                        dismiss()
+                    }
+                    .fontWeight(.semibold)
+                }
+            }
+        }
+    }
+}

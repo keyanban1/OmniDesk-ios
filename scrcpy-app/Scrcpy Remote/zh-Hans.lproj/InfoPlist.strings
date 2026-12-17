@@ -1,0 +1,1 @@
+"NSLocalNetworkUsageDescription" = "OmniDesk 需要访问本地网络以发现并连接局域网内的远程设备（ADB、VNC、RDP、SSH、内网网页）及 Proxmox VE 虚拟化服务器。";

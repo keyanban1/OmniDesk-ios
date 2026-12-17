@@ -1,0 +1,155 @@
+<!DOCTYPE html>
+<html lang="zh-CN">
+<head>
+  <meta charset="UTF-8" />
+  <meta name="viewport" content="width=device-width, initial-scale=1.0" />
+  <title>LinkDesk Privacy Policy / 隐私政策</title>
+  <style>
+    :root {
+      color-scheme: light dark;
+      --bg: #f6f8fc;
+      --card: #ffffff;
+      --text: #141923;
+      --muted: #5a6478;
+      --border: rgba(20, 25, 35, 0.1);
+      --accent: #2563eb;
+    }
+    @media (prefers-color-scheme: dark) {
+      :root {
+        --bg: #0b0f19;
+        --card: #131a2a;
+        --text: #eef2ff;
+        --muted: #9aa6c2;
+        --border: rgba(255, 255, 255, 0.1);
+        --accent: #60a5fa;
+      }
+    }
+    * { box-sizing: border-box; }
+    body {
+      margin: 0;
+      font-family: -apple-system, BlinkMacSystemFont, "SF Pro Text", "PingFang SC", "Helvetica Neue", sans-serif;
+      background: var(--bg);
+      color: var(--text);
+      line-height: 1.7;
+      padding: 28px 16px 64px;
+    }
+    .container {
+      max-width: 780px;
+      margin: 0 auto;
+    }
+    header {
+      text-align: center;
+      margin-bottom: 24px;
+    }
+    header h1 {
+      margin: 0 0 8px;
+      font-size: 28px;
+      letter-spacing: -0.02em;
+    }
+    header p {
+      margin: 0;
+      color: var(--muted);
+      font-size: 14px;
+    }
+    .card {
+      background: var(--card);
+      border: 1px solid var(--border);
+      border-radius: 18px;
+      padding: 24px;
+      margin-bottom: 18px;
+      box-shadow: 0 10px 30px rgba(0, 0, 0, 0.06);
+    }
+    h2 {
+      margin: 0 0 12px;
+      font-size: 19px;
+      color: var(--accent);
+    }
+    h3 {
+      margin: 18px 0 6px;
+      font-size: 15px;
+    }
+    p, li {
+      font-size: 14.5px;
+      color: var(--text);
+    }
+    ul {
+      padding-left: 20px;
+      margin: 8px 0;
+    }
+    .divider {
+      height: 1px;
+      background: var(--border);
+      margin: 26px 0;
+    }
+    footer {
+      text-align: center;
+      color: var(--muted);
+      font-size: 13px;
+      margin-top: 24px;
+    }
+    a { color: var(--accent); text-decoration: none; }
+  </style>
+</head>
+<body>
+  <div class="container">
+    <header>
+      <h1>LinkDesk 隐私政策 / Privacy Policy</h1>
+      <p>生效日期 / Effective Date: 2026-12-11 &nbsp;·&nbsp; Bundle ID: fun.isong.linkdesk</p>
+    </header>
+
+    <section class="card">
+      <h2>中文版（隐私政策）</h2>
+      <p>感谢您使用 <strong>LinkDesk</strong>。我们高度重视您的隐私与数据安全。LinkDesk 是一款运行在您本地设备上的多协议远程桌面与终端客户端（支持 ADB、VNC、RDP、SSH 及可选的 Tailscale 组网）。</p>
+
+      <h3>1. 数据收集与存储</h3>
+      <ul>
+        <li><strong>零开发者服务器采集</strong>：LinkDesk 不设有任何开发者云端服务器，不会收集、上传、出售或共享您的个人身份信息、远程画面、键盘输入或会话记录。</li>
+        <li><strong>本地安全存储</strong>：您配置的设备地址、连接选项和偏好设置仅保存在设备本地（UserDefaults）；密码、SSH 私钥及敏感认证凭据仅加密保存在 iOS 系统钥匙串（Keychain）中。</li>
+        <li><strong>日志记录（可选）</strong>：应用日志默认关闭。仅当您在“设置”中手动开启日志记录时，诊断日志才会保存在本机沙盒目录内，您可随时查看或一键清除。</li>
+      </ul>
+
+      <h3>2. 系统权限说明</h3>
+      <ul>
+        <li><strong>本地网络（Local Network）</strong>：仅用于连接您同一局域网内的 ADB、VNC、RDP 和 SSH 设备。</li>
+        <li><strong>剪贴板（Clipboard）</strong>：仅在您主动触发剪贴板同步操作时读取或写入，用于本机与远端设备间文本传输。</li>
+        <li><strong>音频播放（Audio）</strong>：仅用于播放您连接的远端设备所转发的实时音频流。</li>
+      </ul>
+
+      <h3>3. 第三方服务</h3>
+      <p>当您主动选择启用 <strong>Tailscale</strong> 功能时，应用内置的 <code>tsnet</code> 模块会直接与您登录的 Tailscale 账户及其控制平面通信以建立点对点加密组网连接。该过程受 <a href="https://tailscale.com/privacy-policy" target="_blank" rel="noopener">Tailscale 隐私政策</a> 约束，LinkDesk 不会截取或留存您的 Tailscale 凭据。</p>
+
+      <h3>4. 您的权利与联系方式</h3>
+      <p>您可随时在应用内删除已保存的会话、私钥和日志，或直接卸载应用以彻底清除所有本地数据。如有任何隐私相关问题，请通过 <a href="https://github.com/keyanban1/scrcpy-mobile/issues" target="_blank" rel="noopener">GitHub Issues</a> 与我们联系。</p>
+    </section>
+
+    <section class="card">
+      <h2>English Version (Privacy Policy)</h2>
+      <p>Thank you for using <strong>LinkDesk</strong>. Your privacy matters to us. LinkDesk is a local-first multi-protocol remote desktop and terminal client for iOS supporting ADB, VNC, RDP, SSH, and optional Tailscale mesh networking.</p>
+
+      <h3>1. Data Collection &amp; Storage</h3>
+      <ul>
+        <li><strong>No Developer Tracking or Analytics</strong>: LinkDesk does not operate backend servers and does not collect, track, transmit, sell, or share personal information, remote screen contents, keystrokes, or usage analytics.</li>
+        <li><strong>On-Device Storage Only</strong>: Saved hosts, connection profiles, and UI preferences are stored locally on your device. Passwords, SSH private keys, and sensitive credentials are stored locally in the iOS Keychain.</li>
+        <li><strong>Optional Local Diagnostics</strong>: Log recording is disabled by default. When manually enabled in Settings, logs stay strictly inside the app's local sandbox and can be deleted at any time.</li>
+      </ul>
+
+      <h3>2. Device Permissions</h3>
+      <ul>
+        <li><strong>Local Network</strong>: Used exclusively to discover and connect to your ADB, VNC, RDP, and SSH hosts on the local network.</li>
+        <li><strong>Clipboard</strong>: Accessed only when you explicitly invoke clipboard synchronization with a remote device.</li>
+        <li><strong>Audio</strong>: Used only to play live audio forwarded from your connected remote sessions.</li>
+      </ul>
+
+      <h3>3. Third-Party Services</h3>
+      <p>If you choose to enable the optional <strong>Tailscale</strong> integration, the embedded <code>tsnet</code> client connects directly to your Tailscale account and control plane to establish encrypted peer-to-peer tunnels, subject to the <a href="https://tailscale.com/privacy-policy" target="_blank" rel="noopener">Tailscale Privacy Policy</a>.</p>
+
+      <h3>4. Data Deletion &amp; Contact</h3>
+      <p>You can delete saved sessions, keys, and logs inside LinkDesk at any time, or uninstall the app to remove all local data permanently. For privacy inquiries, please open an issue at <a href="https://github.com/keyanban1/scrcpy-mobile/issues" target="_blank" rel="noopener">GitHub Issues</a>.</p>
+    </section>
+
+    <footer>
+      &copy; 2026 LinkDesk. All rights reserved.
+    </footer>
+  </div>
+</body>
+</html>

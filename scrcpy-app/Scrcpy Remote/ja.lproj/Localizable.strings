@@ -1,0 +1,513 @@
+/* Common buttons */
+"OK" = "OK";
+"Cancel" = "キャンセル";
+"Done" = "完了";
+"Back" = "戻る";
+"Next" = "次へ";
+"Skip" = "スキップ";
+"Retry" = "再試行";
+"Refresh" = "更新";
+"Delete" = "削除";
+"Save" = "保存";
+
+/* Alerts and messages */
+"Scrcpy Connection Error" = "Scrcpy接続エラー";
+"Detailed Error Information" = "詳細なエラー情報";
+"View Details" = "詳細を表示";
+"The connection was terminated due to an error:\n\n%@" = "エラーにより接続が終了しました：\n\n%@";
+"Status Update" = "ステータス更新";
+
+/* Global action confirmation */
+"Execute Action" = "自動化を実行";
+"Execute" = "実行";
+"Confirm Action" = "自動化を確認";
+"Are you sure you want to execute '%@'?\n\nAction ID: %@\nDevice Type: %@\nTiming: %@" = "'%@'を実行しますか？\n\nAction ID：%@\nデバイスタイプ：%@\nタイミング：%@";
+
+/* General navigation */
+"Sessions" = "セッション";
+"Actions" = "自動化";
+"New Action" = "新しいAction";
+"Edit Action" = "Actionを編集";
+"Delete Action" = "Actionを削除";
+"Duplicate Action" = "Actionを複製";
+"Copy URL Scheme" = "URLスキームをコピー";
+"Delete Session" = "セッションを削除";
+"Save Session" = "セッションを保存";
+"Save Action" = "Actionを保存";
+"Device*" = "デバイス*";
+"Actions*" = "自動化*";
+"Name*" = "名前*";
+
+/* Session create & options */
+"Connection Options" = "接続オプション";
+"VNC Session Options" = "VNCセッションオプション";
+"ADB Session Options" = "ADBセッションオプション";
+"Encoder Options" = "エンコーダオプション";
+"Video Encoder" = "ビデオエンコーダ";
+"Audio Encoder" = "オーディオエンコーダ";
+"Default Encoder" = "デフォルトエンコーダ";
+"Detected Encoders" = "検出されたエンコーダ";
+"Detected Audio Encoders" = "検出されたオーディオエンコーダ";
+"Detecting Video Encoders..." = "ビデオエンコーダを検出中…";
+"Detecting Audio Encoders..." = "オーディオエンコーダを検出中…";
+"Enter host and port first" = "まずホストとポートを入力してください";
+"Volume Scale" = "音量スケール";
+"Size:" = "サイズ：";
+"Sync iPhone Size" = "iPhoneサイズに同期";
+"Remote Device" = "リモートデバイス";
+"Host Address" = "ホストアドレス";
+"Port" = "ポート";
+"Use Socks Proxy" = "Socksプロキシを使用";
+"This session will connect through Tailscale network" = "このセッションはTailscaleネットワーク経由で接続します";
+
+/* Logs */
+"Application Logs" = "アプリケーションログ";
+"Log Files" = "ログファイル";
+"Logs Management" = "ログ管理";
+"Log Files Statistics" = "ログファイル統計";
+"Current log size:" = "現在のログサイズ：";
+"Total logs size:" = "ログ総サイズ：";
+"Total files:" = "ファイル総数：";
+"Total size:" = "総サイズ：";
+"File:" = "ファイル：";
+"Last Modified:" = "最終更新：";
+"Empty Log File" = "空のログファイル";
+"Loading log content..." = "ログ内容を読み込み中…";
+"Long press to copy" = "長押ししてコピー";
+"Start using the app to generate logs." = "アプリを使用してログを生成してください。";
+"Enable logging in settings to start recording logs" = "設定でログを有効にして記録を開始してください";
+"Clear" = "クリア";
+"Clear All" = "すべてクリア";
+"Clear All Logs" = "すべてのログをクリア";
+"Clear Old Logs" = "古いログをクリア";
+"Keep Current Only" = "現在のもののみ保持";
+"Delete Log File" = "ログファイルを削除";
+"This will permanently delete all log files. This action cannot be undone!" = "すべてのログファイルが完全に削除されます。この操作は取り消せません！";
+"This will delete all log files except the current one. Are you sure?" = "現在のログ以外のすべてのログファイルが削除されます。よろしいですか？";
+
+/* Tailscale */
+"Tailscale" = "Tailscale";
+"Tailscale Configuration" = "Tailscale設定";
+"Tailscale Auth Setting" = "Tailscale認証設定";
+"Tailscale Authentication Configured" = "Tailscale認証が設定されました";
+"MagicDNS:" = "MagicDNS：";
+"Tailscale IPv4:" = "Tailscale IPv4：";
+"Tailscale IPv6:" = "Tailscale IPv6：";
+"Please ensure you have a Tailscale account and the target device is connected to your Tailscale network." = "Tailscaleアカウントをお持ちで、対象デバイスがTailscaleネットワークに接続されていることを確認してください。";
+
+/* Status */
+"Connected Successfully" = "接続成功";
+"Connection Failed" = "接続失敗";
+"Connection Status" = "接続ステータス";
+"Connection failed. Please check your network settings and try again." = "接続に失敗しました。ネットワーク設定を確認して再試行してください。";
+"Connection Setup Failed" = "接続設定に失敗";
+"Validation Error" = "検証エラー";
+"Status" = "ステータス";
+"Status Message" = "ステータスメッセージ";
+
+/* URL scheme */
+"URL Scheme Connection" = "URLスキーム接続";
+"URL Scheme Copied" = "URLスキームをコピーしました";
+"URL Scheme has been copied to clipboard:\n\n%@" = "URLスキームがクリップボードにコピーされました：\n\n%@";
+
+/* Session & action naming */
+"Session Name" = "セッション名";
+"Select Device" = "デバイスを選択";
+"Action Name" = "自動化名";
+"Name Your Action" = "自動化に名前を付ける";
+"Action name is required" = "自動化名が必要です";
+"Action name looks good" = "自動化名は適切です";
+"Action configured" = "自動化が設定されました";
+
+/* Action configuration */
+"Execution Timing" = "実行タイミング";
+"Wait" = "待機";
+"Delay Time" = "遅延時間";
+"seconds" = "秒";
+"VNC Quick Actions" = "VNCクイック自動化";
+"Quick Actions" = "クイック自動化";
+"ADB Actions" = "ADB自動化";
+"Configure Actions" = "自動化を設定";
+"Send Key Event" = "キーイベントを送信";
+"Select PC Key" = "PCキーを選択";
+"Select Key" = "キーを選択";
+"Search keys..." = "キーを検索…";
+"Selected Keys:" = "選択されたキー：";
+"Drag to reorder" = "ドラッグして並び替え";
+"Modifiers (Optional)" = "修飾キー（オプション）";
+"Configure a sequence of keys to send to the device" = "デバイスに送信するキーシーケンスを設定";
+"Configure a sequence of keys to send to the VNC device" = "VNCデバイスに送信するキーシーケンスを設定";
+"Key interval:" = "キー間隔：";
+"Command interval:" = "コマンド間隔：";
+"Commands:" = "コマンド：";
+"Input Keys Configuration" = "入力キー設定";
+"VNC Input Keys Configuration" = "VNC入力キー設定";
+"Shell Commands Configuration" = "シェルコマンド設定";
+"Enter shell commands to execute on the Android device" = "Androidデバイスで実行するシェルコマンドを入力";
+"Common ADB Shell Examples" = "一般的なADBシェルの例";
+"One command per line" = "1行に1つのコマンド";
+"Examples" = "例";
+"Please enter at least one shell command" = "少なくとも1つのシェルコマンドを入力してください";
+"Please configure keys for Input Keys action" = "「入力キー」自動化のキーを設定してください";
+"Please configure at least one key" = "少なくとも1つのキーを設定してください";
+"Select actions to perform on the VNC device" = "VNCデバイスで実行する自動化を選択";
+"Select at least one action to perform when executing this action" = "この自動化の実行時に実行する動作を少なくとも1つ選択してください";
+"Choose a device to associate with this action" = "この自動化に関連付けるデバイスを選択";
+"Choose when to execute the actions after connection" = "接続後の自動化実行タイミングを選択";
+
+/* ADB keys management */
+"Manage ADB Keys" = "ADBキーを管理";
+"Generate New Keys" = "新しいキーを生成";
+"Generate New Key Pair" = "新しいキーペアを生成";
+"Export Keys" = "キーをエクスポート";
+"ADB Keys Directory" = "ADBキーディレクトリ";
+"ADB Managements" = "ADB管理";
+"Send Files Default Path" = "ファイル送信のデフォルトパス";
+"Send Files Path" = "ファイル送信パス";
+"Default Path" = "デフォルトパス";
+"Quick Select" = "クイック選択";
+"Remote path" = "リモートパス";
+"Reset to Default" = "デフォルトにリセット";
+"Private Key (adbkey)" = "秘密鍵（adbkey）";
+"Public Key (adbkey.pub)" = "公開鍵（adbkey.pub）";
+"Clear Pairing History" = "ペアリング履歴をクリア";
+"Clear Persistent State" = "永続状態をクリア";
+"This will permanently delete all pairing history. This action cannot be undone." = "すべてのペアリング履歴が完全に削除されます。この操作は取り消せません。";
+
+/* Pairing */
+"Pair ADB with Pairing Code" = "ペアリングコードでADBをペアリング";
+"Pairing Information" = "ペアリング情報";
+"Recent Pairing History" = "最近のペアリング履歴";
+"Tap Next in the top-right corner when ready" = "準備ができたら右上の「次へ」をタップ";
+"Please create a session first in the Sessions tab" = "まず「セッション」タブでセッションを作成してください";
+
+/* About */
+"About LinkDesk" = "LinkDeskについて";
+"Privacy Policy" = "プライバシーポリシー";
+"Privacy & Legal" = "プライバシーと法的情報";
+"Open Source Components" = "オープンソースコンポーネント";
+"LinkDesk About Description" = "LinkDeskは、LANまたはTailscaleネットワーク経由でADB、VNC、RDP、SSHデバイスに接続・操作できるマルチプロトコル対応リモートデスクトップ＆ターミナルツールです。";
+"Desktop Pointer Mode" = "ポインターモード (VNC / RDP)";
+"Pointer Mode Responsive" = "標準";
+"Pointer Mode Linear" = "リニア";
+"Pointer Mode Precision" = "精密";
+"Pointer Mode Responsive Hint" = "通常操作は1:1で追従し、極低速時のみわずかに減速してウィンドウ枠に合わせやすくします。";
+"Pointer Mode Linear Hint" = "加減速カーブを無効にし、マウス感度のみで制御される一定の1:1移動にします。";
+"Pointer Mode Precision Hint" = "低速時の強い減衰（0.28倍）で高解像度画面の細い枠調整に最適です。";
+"Settings" = "設定";
+"General" = "一般";
+"Appearance" = "外観";
+"System" = "システムに従う";
+"Letters" = "文字";
+"Numbers" = "123";
+"Navigation" = "ナビゲーション";
+"Hardware" = "ハードウェア";
+"Media" = "メディア";
+"Control" = "コントロール";
+"Modifiers" = "修飾キー";
+"Others" = "その他";
+"Function" = "ファンクション";
+"Symbols" = "記号";
+"Ctrl" = "Ctrl";
+"Alt" = "Alt";
+"Shift" = "Shift";
+"Cmd" = "Command";
+"Dark" = "ダーク";
+"Light" = "ライト";
+"Background Active" = "バックグラウンドでアクティブ";
+"1 minute" = "1分";
+"5 minutes" = "5分";
+"10 minutes" = "10分";
+"30 minutes" = "30分";
+"1 hour" = "1時間";
+"Always" = "常に";
+"Live Activity in Dynamic Island" = "Dynamic Islandでライブアクティビティ";
+"Auto Reconnect When Foregrounded" = "フォアグラウンド時に自動再接続";
+"Debug Live Activity" = "ライブアクティビティをデバッグ";
+"Enable Log Recording" = "ログ記録を有効にする";
+"(%d files)" = "(%d ファイル)";
+
+/* Session Create */
+"Session Name (Optional)" = "セッション名（オプション）";
+"Host or vnc://host or adb://host" = "ホストまたはvnc://hostまたはadb://host";
+"Force Switch to VNC mode" = "VNCモードに強制切り替え";
+"Connect over Tailscale" = "Tailscale経由で接続";
+"VNC User (Optional)" = "VNCユーザー（オプション）";
+"VNC Password" = "VNCパスワード";
+"Video Codec" = "ビデオコーデック";
+"Audio Codec" = "オーディオコーデック";
+"Default" = "デフォルト";
+"Max FPS, Default: 60" = "最大FPS、デフォルト：60";
+"Enable Audio (Android 11+)" = "オーディオを有効にする（Android 11以降）";
+"Enable Clipboard Sync" = "クリップボード同期を有効にする";
+"Disable on rooted devices or custom ROMs if the connection drops immediately after connect (clipboard SecurityException)." = "Root 端末や独自 ROM で接続直後に切断される場合（クリップボードの SecurityException）はオフにしてください。";
+"Turn Remote Screen Off After Connected" = "接続後にリモート画面をオフにする";
+"Lock Remote Screen After Disconnected (Press Power)" = "切断後にリモート画面をロック（電源ボタン押下）";
+"No Cleanup After Disconnected (Keep Screen State)" = "切断後にクリーンアップしない（画面状態を維持）";
+"Keep Remote Device Awake During Use" = "使用中はリモートデバイスを起動状態に保つ";
+"Display ID" = "ディスプレイ ID";
+"Start New Display" = "新しいディスプレイを開始";
+"Width" = "幅";
+"Height" = "高さ";
+"Display DPI" = "ディスプレイDPI";
+"Max Screen Size" = "最大画面サイズ";
+"Bit Rate, Default: 4M or 4000K" = "ビットレート、デフォルト：4Mまたは4000K";
+"Compress Level" = "圧縮レベル";
+"Quality Level" = "品質レベル";
+"Force Connect ADB Forward" = "ADBフォワード接続を強制";
+"Create Session" = "セッションを作成";
+"Edit Session" = "セッションを編集";
+"Connect Session" = "セッションに接続";
+"Duplicate Session" = "セッションを複製";
+"Select Video Encoder" = "ビデオエンコーダを選択";
+"Select Audio Encoder" = "オーディオエンコーダを選択";
+"Enter custom encoder name" = "カスタムエンコーダ名を入力";
+"Connecting to %@:%d" = "%@:%dに接続中";
+"Detection Failed" = "検出に失敗";
+"Failed to detect encoders" = "エンコーダの検出に失敗";
+"Failed to detect encoders. Please check your connection and try again." = "エンコーダの検出に失敗しました。接続を確認して再試行してください。";
+"Diagnostic info:" = "診断情報：";
+"Tailscale Auth" = "Tailscale認証";
+"Refresh Encoders" = "エンコーダを更新";
+
+/* Validation messages */
+"Please enter a valid host address." = "有効なホストアドレスを入力してください。";
+"Please enter a port number." = "ポート番号を入力してください。";
+"Please enter a valid port number (1-65535)." = "有効なポート番号（1-65535）を入力してください。";
+"Please enter a VNC password." = "VNCパスワードを入力してください。";
+"Please enter a valid display width." = "有効なディスプレイ幅を入力してください。";
+"Please enter a valid display height." = "有効なディスプレイ高さを入力してください。";
+"Please enter a valid display DPI." = "有効なディスプレイDPIを入力してください。";
+"Please enter a valid max FPS value." = "有効な最大FPS値を入力してください。";
+"Please enter a valid max screen size." = "有効な最大画面サイズを入力してください。";
+"Tailscale authentication is required but not configured." = "Tailscale認証が必要ですが、設定されていません。";
+"VNC Client Implementation:" = "VNCクライアント実装：";
+"Additionally, this app has built-in Tailscale tsnet module, which allows you to establish a virtual network between the app and your target service through Tailscale, then connect to it." = "また、このアプリには内蔵のTailscale tsnetモジュールがあり、アプリとターゲットサービス間でTailscaleを通じて仮想ネットワークを確立し、接続できます。";
+"For detailed usage help, please check:" = "詳細な使用方法については、以下をご確認ください：";
+"→ Tailscale Usage Guide" = "→ Tailscale使用ガイド";
+"→ LibVNCClient Documentation" = "→ LibVNCClientドキュメント";
+"Tips:" = "ヒント：";
+"To pair your Android device for wireless ADB debugging:" = "ワイヤレスADBデバッグ用にAndroidデバイスをペアリングするには：";
+"1. Open Android Settings" = "1. Android設定を開く";
+"2. Go to Developer Options" = "2. 開発者オプションに移動";
+"3. Enable Wireless Debugging" = "3. ワイヤレスデバッグを有効にする";
+"4. Tap 'Pair device with pairing code'" = "4. 「ペアリングコードでデバイスをペアリング」をタップ";
+"5. Enter the Host:Port and Pairing Code below" = "5. 下記にホスト:ポートとペアリングコードを入力";
+"How to Get Auth Key" = "認証キーの取得方法";
+"To get your Tailscale Auth Key:" = "Tailscale認証キーを取得するには：";
+"1. Visit https://login.tailscale.com/admin/settings/keys" = "1. https://login.tailscale.com/admin/settings/keys にアクセス";
+"2. Create a new Auth Key" = "2. 新しい認証キーを作成";
+"3. Copy the key and paste it above" = "3. キーをコピーして上記に貼り付け";
+"Android" = "Android";
+"iOS" = "iOS";
+"Unknown" = "不明";
+
+/* Other */
+"Networking" = "ネットワーク";
+"Network Addresses" = "ネットワークアドレス";
+"Request & Support" = "リクエスト＆サポート";
+"Submit an Issue" = "問題を報告";
+"Start Activity" = "アクティビティを開始";
+"Stop Activity" = "アクティビティを停止";
+"Stop All Activities" = "すべてのアクティビティを停止";
+"Update Activity" = "アクティビティを更新";
+"Start a new scrcpy session by tapping the + button.\nSessions will be saved here for quick access." = "右上の+ボタンをタップして新しいscrcpyセッションを開始してください。セッションはクイックアクセスのためにここに保存されます。";
+"Start a new scrcpy action by tapping the + button.\nActions are used to start scrcpy sessions and execute custom actions automatically." = "右上の+ボタンをタップして新しいScrcpy Actionを作成してください。Actionはscrcpyセッションを開始し、カスタム動作を自動実行するために使用されます。";
+"Actions are required to create a meaningful automation" = "意味のある自動化を作成するにはActionが必要です";
+"No Scrcpy Sessions" = "Scrcpyセッションなし";
+"No Scrcpy Actions" = "Scrcpy Actionなし";
+"No log files found" = "ログファイルが見つかりません";
+"No saved devices" = "保存されたデバイスなし";
+"A default name has been generated based on your selections. You can modify it if needed." = "選択内容に基づいてデフォルト名が生成されました。必要に応じて変更できます。";
+"This log file contains no content yet." = "このログファイルにはまだ内容がありません。";
+"This app uses LibVNCClient, a cross-platform C library that provides VNC client functionality. LibVNCClient is part of the LibVNCServer/LibVNCClient project, which is free software licensed under the GPL." = "このアプリは、VNCクライアント機能を提供するクロスプラットフォームCライブラリであるLibVNCClientを使用しています。LibVNCClientは、GPLライセンスの下でライセンスされたフリーソフトウェアであるLibVNCServer/LibVNCClientプロジェクトの一部です。";
+"This feature is under development, please wait." = "この機能は開発中です、お待ちください";
+
+/* Misc */
+"Select the type of action to perform on the Android device" = "Androidデバイスで実行する自動化Actionの種類を選択";
+"Please select a device to continue" = "続行するデバイスを選択してください";
+"Please select at least one VNC action" = "少なくとも1つのVNC自動化を選択してください";
+"No additional configuration needed" = "追加設定は不要です";
+"Enter action name" = "Action名を入力";
+"%d action(s) selected" = "%d個の自動化Actionが選択されました";
+"Execute Immediately" = "即座に実行";
+"Execute After Delay" = "遅延後実行";
+"Wait for Confirmation" = "確認を待つ";
+"Actions will execute right after connection" = "接続後すぐにActionが実行されます";
+"Actions will execute after specified delay" = "指定された遅延後にActionが実行されます";
+"Actions will wait for manual confirmation" = "手動確認後にActionが実行されます";
+"Input Keys" = "入力キー";
+"Sync Clipboard" = "クリップボード同期";
+"Send key combinations to VNC device" = "VNCデバイスにキーの組み合わせを送信";
+"Sync clipboard with VNC device" = "VNCデバイスとクリップボードを同期";
+"Home Key" = "ホームキー";
+"Switch Key" = "マルチタスクキー";
+"Shell Commands" = "シェルコマンド";
+"Execute ADB Home key (keyevent 3)" = "ADBホームキーを実行（keyevent 3）";
+"Execute ADB App Switch key (keyevent 187)" = "ADBアプリ切り替えキーを実行（keyevent 187）";
+"Execute ADB custom key sequence" = "ADBカスタムキーシーケンスを実行";
+"Execute ADB shell commands" = "ADBシェルコマンドを実行";
+"Your action will be saved and ready to use" = "Actionが保存され、使用準備が整います";
+"• Use descriptive names like 'Connect to Dev Server'" = "• 「開発サーバーに接続」のような説明的な名前を使用";
+"• Include device name for easy identification" = "• 識別しやすいようにデバイス名を含める";
+"• Names are automatically numbered if duplicates exist" = "• 重複する場合は自動的に番号が付けられます";
+
+/* Test & Debug functionality */
+"Test Video Player" = "テストビデオプレーヤー";
+"Test Video" = "テストビデオ";
+"Start test video first" = "まずテストビデオを開始してください";
+"Video layer ready (test video playing)" = "ビデオレイヤー準備完了（テストビデオ再生中）";
+"Test video playing (layer should be available soon)" = "テストビデオ再生中（レイヤーがまもなく利用可能になります）";
+"No video layer found (try playing the test video)" = "ビデオレイヤーが見つかりません（テストビデオの再生をお試しください）";
+"This tool helps you test and debug Live Activity functionality. You can:" = "このツールはライブアクティビティ機能のテストとデバッグを支援します。以下が可能です：";
+"Start/stop test activities" = "テストアクティビティの開始/停止";
+"Test different device types" = "異なるデバイスタイプのテスト";
+/* VNC Compression and Quality Levels */
+"VNC Compression None" = "圧縮なし";
+"VNC Compression Standard" = "標準圧縮";
+"VNC Compression Maximum" = "最大圧縮";
+"VNC Quality Lowest" = "最低品質";
+"VNC Quality Low" = "低品質";
+"VNC Quality Standard" = "標準品質";
+"VNC Quality High" = "高品質";
+"VNC Quality Highest" = "最高品質";
+
+/* OAuth & Tailscale Settings */
+"Configure OAuth to generate auth keys automatically" = "OAuthを設定して認証キーを自動生成";
+"Generate Auth Key via OAuth" = "OAuth経由で認証キーを生成";
+"Generated via OAuth" = "OAuth経由で生成済み";
+"Manual Auth Key" = "手動認証キー";
+"Paste an auth key from Tailscale admin console:" = "Tailscale管理コンソールから認証キーを貼り付け：";
+"OAuth Client ID" = "OAuthクライアントID";
+"OAuth Client Secret" = "OAuthクライアントシークレット";
+"Device Tag (required for OAuth)" = "デバイスタグ（OAuth必須）";
+"Save Keys" = "キーを保存";
+"Will auto-regenerate when connecting" = "接続時に自動再生成されます";
+"Benefits of OAuth-generated keys:" = "OAuth生成キーの利点：";
+"• More secure than long-lived manual keys" = "• 長期有効な手動キーより安全";
+"• Can be automatically regenerated (up to 90 days each)" = "• 自動再生成可能（各最大90日）";
+"• OAuth credentials can generate unlimited keys" = "• OAuthクレデンシャルで無制限のキー生成可能";
+"How to create an OAuth client:" = "OAuthクライアントの作成方法：";
+"Step 1: Create a Tag" = "ステップ1：タグを作成";
+"Step 2: Create OAuth Client" = "ステップ2：OAuthクライアントを作成";
+"Visit https://login.tailscale.com/admin/acls/visual/tags" = "https://login.tailscale.com/admin/acls/visual/tags にアクセス";
+"Click 'Add Tag' and enter a name like 'scrcpy-remote'" = "「タグを追加」をクリックして「scrcpy-remote」のような名前を入力";
+"Visit https://login.tailscale.com/admin/settings/trust-credentials" = "https://login.tailscale.com/admin/settings/trust-credentials にアクセス";
+"Click 'Credential' -> 'OAuth'" = "「クレデンシャル」→「OAuth」をクリック";
+"Select 'auth_keys' scope with Write permission" = "書き込み権限で「auth_keys」スコープを選択";
+"Select the tag you created (e.g., 'tag:scrcpy-remote')" = "作成したタグを選択（例：「tag:scrcpy-remote」）";
+"Click 'Generate credential' and copy the Client ID and Secret" = "「クレデンシャル生成」をクリックしてクライアントIDとシークレットをコピー";
+"3. Copy the key and paste it in the Auth Key field above" = "3. キーをコピーして上の認証キーフィールドに貼り付け";
+
+
+/* Action Creation */
+"Select Device for Action" = "Actionのデバイスを選択";
+"Choose a specific device or select a device type to choose later" = "特定のデバイスを選択するか、後で選択するためにデバイスタイプを選択";
+"Or Select Specific Device" = "または特定のデバイスを選択";
+"Select Later (Any Device of Type)" = "後で選択（そのタイプの任意のデバイス）";
+"Select at runtime" = "実行時に選択";
+"Please select a device or device type to continue" = "続行するにはデバイスまたはデバイスタイプを選択してください";
+
+/* ADB Management */
+"ADB Home:" = "ADBホーム：";
+"Clear History" = "履歴をクリア";
+"This is a destructive operation!\n\n• Your current ADB keys will be permanently deleted\n• All devices previously authorized with your current keys will lose authorization\n• You will need to re-authorize all devices manually\n• This action cannot be undone\n\nAre you sure you want to generate new ADB keys?" = "これは破壊的な操作です！\n\n• 現在のADBキーは完全に削除されます\n• 現在のキーで認証されたすべてのデバイスは認証を失います\n• すべてのデバイスを手動で再認証する必要があります\n• この操作は取り消せません\n\n新しいADBキーを生成してもよろしいですか？";
+"Files sent via 'Send Files' action will be pushed to this path on the Android device." = "「ファイル送信」アクションで送信されたファイルはAndroidデバイス上のこのパスにプッシュされます。";
+"The path must be an absolute path starting with /sdcard/ or similar accessible directory." = "パスは/sdcard/または同様のアクセス可能なディレクトリで始まる絶対パスである必要があります。";
+"Disconnect & Cleanup" = "切断してクリーンアップ";
+
+/* Migration & Help */
+"Migrate" = "移行";
+"We found settings from the previous versions. Would you like to migrate them to the new version?" = "以前のバージョンの設定が見つかりました。新しいバージョンに移行しますか？";
+"Usage Guide" = "使用ガイド";
+"Info" = "情報";
+"Instructions" = "手順";
+"Content:" = "内容：";
+"Current" = "現在";
+"Result" = "結果";
+"If you cannot connect to your service normally, please first check whether the network connection is working properly." = "サービスに正常に接続できない場合は、まずネットワーク接続が正常に機能しているかどうかを確認してください。";
+
+/* Special strings with emoji/bullets */
+"⚠️ Start test video first" = "⚠️ まずテストビデオを開始してください";
+"• Start/stop test activities" = "• テストアクティビティの開始/停止";
+"• Test different device types" = "• 異なるデバイスタイプのテスト";
+/* Dump UI Layouts */
+"Dump UI Layouts" = "UI レイアウトをダンプ";
+"Capture and inspect UI hierarchy" = "UI 階層をキャプチャして検査";
+"Dumping..." = "ダンプ中...";
+"Downloading..." = "ダウンロード中...";
+"Parsing..." = "解析中...";
+"No UI elements found" = "UI 要素が見つかりません";
+
+/* VNC Audio Streaming */
+"Enable Audio Streaming" = "オーディオストリーミングを有効化";
+"Audio Port (Default: VNC Port + 1)" = "オーディオポート (デフォルト: VNCポート + 1)";
+"Audio stream will be received from TCP port. Leave empty to use VNC port + 1." = "TCPポートからオーディオストリームを受信します。空欄にするとVNCポート + 1を使用します。";
+
+"Audio Port (Default: 4901)" = "オーディオポート (デフォルト: 4901)";
+"Receives PCM audio stream over TCP. Default port: 4901" = "TCPでPCMオーディオストリームを受信。デフォルトポート: 4901";
+
+"Buffer: %d ms" = "バッファ: %d ms";
+"Receives PCM audio over TCP. Increase buffer if audio breaks." = "TCPでPCMオーディオを受信。音声が途切れる場合はバッファを増やしてください。";
+
+
+/* Fit Device Window Size */
+"Fit Device Window Size" = "デバイスウィンドウサイズを調整";
+"Adapt screen to iPhone aspect ratio" = "画面を iPhone のアスペクト比に調整";
+"Confirm" = "確認";
+"This will adjust the remote device screen size to match your iPhone's aspect ratio. Continue?" = "リモートデバイスの画面サイズを iPhone のアスペクト比に合わせて調整します。続行しますか？";
+"Adapt screen to iPhone aspect ratio" = "画面を現在のウィンドウのアスペクト比に調整";
+"This will adjust the remote device screen size to match your iPhone's aspect ratio. Continue?" = "リモートデバイスの画面サイズを現在のウィンドウのアスペクト比に合わせて調整します。続行しますか？";
+"Connecting..." = "接続中…";
+"Port (Default: 5555)" = "ポート（デフォルト: 5555）";
+"Stage Network" = "ネットワーク";
+"Stage Display" = "画面";
+"ADB Connected" = "ADB 接続済み";
+"Creating Display Window" = "画面を起動中";
+"Starting remote display stream..." = "リモート画面ストリームを開始中…";
+"Waiting for first video frame..." = "最初の映像フレームを待機中…";
+"Preparing connection..." = "接続を準備中…";
+"VNC Display Mode" = "画面表示モード";
+"VNC Display Fill" = "画面いっぱいに表示";
+"VNC Display Fit" = "画面に合わせる";
+"VNC Display Mode Footer" = "「画面いっぱいに表示」はデスクトップを拡大して見やすく操作しやすくします（カーソルを端に動かすと自動スクロール）。「画面に合わせる」はデスクトップ全体を表示します。";
+"Pinyin / letter preview..." = "入力文字プレビュー…";
+"Selecting Text" = "ドラッグ中";
+"VNC Double Tap Interval" = "ダブルタップドラッグ間隔";
+"VNC Double Tap Interval Hint" = "VNC/RDP でダブルタップ長押しによるファイル・ウィンドウ移動やテキスト選択の判定時間（初期値 280 ms）。短くすると誤操作を防ぎ、長くすると発動しやすくなります。";
+"Copied from Remote Host" = "リモートからクリップボードを同期しました";
+"Floating Overlay Opacity" = "フローティング表示の不透明度";
+"Floating Overlay Opacity Footer" = "FPS・通信速度ステータスバー、フローティングツールバー、VNC縦スクロールバーの不透明度（15%〜100%）を個別に調整できます。";
+"Stats Bar Opacity" = "ステータスバーの不透明度";
+"Toolbar Opacity" = "ツールバーの不透明度";
+"Scroll Strip Opacity" = "スクロールバーの不透明度";
+
+/* Windows RDP Protocol */
+"Protocol" = "プロトコル";
+"Host, IP, or Tailscale MagicDNS" = "ホスト、IP、または Tailscale MagicDNS";
+"Port (Default: 3389)" = "ポート（デフォルト：3389）";
+"Port (Default: 5900)" = "ポート（デフォルト：5900）";
+"RDP Session Options" = "RDP セッション設定";
+"Windows Username" = "Windows ユーザー名";
+"Windows Password" = "Windows パスワード";
+"Domain (Optional)" = "ドメイン（任意）";
+"Resolution" = "解像度";
+"Auto Fit Screen (Dynamic)" = "画面に自動フィット（動的変更）";
+"Custom Resolution" = "カスタム解像度";
+"Display Scaling (DPI)" = "表示スケール (DPI)";
+"Touch Mode" = "タッチモード";
+"Trackpad Mode" = "トラックパッドモード";
+"Direct Touch Mode" = "ダイレクトタッチモード";
+"H.264 / GFX Acceleration" = "H.264 / GFX アクセラレーション";
+"Remote Audio (RDPSND)" = "リモート音声再生 (RDPSND)";
+"Verify Server Certificate" = "サーバー証明書を検証";
+"Leave certificate verification off for LAN or Tailscale self-signed Windows hosts." = "LAN や Tailscale の自己署名 Windows ホストではオフのままにしてください。";
+"Failed to initialize RDP client context" = "RDP クライアントの初期化に失敗しました";
+"Failed to connect to RDP server" = "RDP サーバーへの接続に失敗しました";
+"Failed to connect to RDP server %@:%d" = "RDP サーバー %@:%d に接続できませんでした";
+"RDP authentication failed: please check username, password, and domain" = "RDP 認証に失敗しました：ユーザー名・パスワード・ドメインを確認してください";
+"RDP account is locked out on the remote Windows host" = "リモート Windows アカウントがロックされています";
+"RDP password or account has expired on the remote host" = "リモート Windows のパスワードまたはアカウントの有効期限が切れています";
+"Failed to connect to RDP server: verify Remote Desktop is enabled and port 3389 is reachable" = "RDP 接続に失敗しました：リモートデスクトップが有効でポート 3389 に到達可能か確認してください";
+"RDP host address could not be resolved" = "RDP ホストアドレスを解決できませんでした";
+"RDP security negotiation failed (NLA/TLS mismatch)" = "RDP セキュリティネゴシエーションに失敗しました（NLA/TLS 不一致）";

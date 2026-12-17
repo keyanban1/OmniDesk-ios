@@ -1,0 +1,631 @@
+/* Common buttons */
+"OK" = "OK";
+"Cancel" = "Cancel";
+"Done" = "Done";
+"Back" = "Back";
+"Next" = "Next";
+"Skip" = "Skip";
+"Retry" = "Retry";
+"Refresh" = "Refresh";
+"Delete" = "Delete";
+"Save" = "Save";
+
+/* Alerts and messages */
+"Scrcpy Connection Error" = "Scrcpy Connection Error";
+"Detailed Error Information" = "Detailed Error Information";
+"View Details" = "View Details";
+"The connection was terminated due to an error:\n\n%@" = "The connection was terminated due to an error:\n\n%@";
+"Status Update" = "Status Update";
+
+/* Global action confirmation */
+"Execute Action" = "Execute Action";
+"Execute" = "Execute";
+"Confirm Action" = "Confirm Action";
+"Are you sure you want to execute '%@'?\n\nAction ID: %@\nDevice Type: %@\nTiming: %@" = "Are you sure you want to execute '%@'?\n\nAction ID: %@\nDevice Type: %@\nTiming: %@";
+
+/* General navigation */
+"Sessions" = "Sessions";
+"Actions" = "Actions";
+"New Action" = "New Action";
+"Edit Action" = "Edit Action";
+"Delete Action" = "Delete Action";
+"Duplicate Action" = "Duplicate Action";
+"Copy URL Scheme" = "Copy URL Scheme";
+"Delete Session" = "Delete Session";
+"Save Session" = "Save Session";
+"Save Action" = "Save Action";
+"Device*" = "Device*";
+"Actions*" = "Actions*";
+"Name*" = "Name*";
+
+/* Session create & options */
+"Connection Options" = "Connection Options";
+"VNC Session Options" = "VNC Session Options";
+"ADB Session Options" = "ADB Session Options";
+"Encoder Options" = "Encoder Options";
+"Video Encoder" = "Video Encoder";
+"Audio Encoder" = "Audio Encoder";
+"Default Encoder" = "Default Encoder";
+"Detected Encoders" = "Detected Encoders";
+"Detected Audio Encoders" = "Detected Audio Encoders";
+"Detecting Video Encoders..." = "Detecting Video Encoders...";
+"Detecting Audio Encoders..." = "Detecting Audio Encoders...";
+"Enter host and port first" = "Enter host and port first";
+"Volume Scale" = "Volume Scale";
+"Size:" = "Size:";
+"Sync iPhone Size" = "Sync iPhone Size";
+"Remote Device" = "Remote Device";
+"Host Address" = "Host Address";
+"Port" = "Port";
+"Use Socks Proxy" = "Use Socks Proxy";
+"This session will connect through Tailscale network" = "This session will connect through Tailscale network";
+
+/* Logs */
+"Application Logs" = "Application Logs";
+"Log Files" = "Log Files";
+"Logs Management" = "Logs Management";
+"Log Files Statistics" = "Log Files Statistics";
+"Current log size:" = "Current log size:";
+"Total logs size:" = "Total logs size:";
+"Total files:" = "Total files:";
+"Total size:" = "Total size:";
+"File:" = "File:";
+"Last Modified:" = "Last Modified:";
+"Empty Log File" = "Empty Log File";
+"Loading log content..." = "Loading log content...";
+"Long press to copy" = "Long press to copy";
+"Start using the app to generate logs." = "Start using the app to generate logs.";
+"Enable logging in settings to start recording logs" = "Enable logging in settings to start recording logs";
+"Clear" = "Clear";
+"Clear All" = "Clear All";
+"Clear All Logs" = "Clear All Logs";
+"Clear Old Logs" = "Clear Old Logs";
+"Keep Current Only" = "Keep Current Only";
+"Delete Log File" = "Delete Log File";
+"This will permanently delete all log files. This action cannot be undone!" = "This will permanently delete all log files. This action cannot be undone!";
+"This will delete all log files except the current one. Are you sure?" = "This will delete all log files except the current one. Are you sure?";
+
+/* Tailscale */
+"Tailscale" = "Tailscale";
+"Tailscale Configuration" = "Tailscale Configuration";
+"Tailscale Auth Setting" = "Tailscale Auth Setting";
+"Tailscale Authentication Configured" = "Tailscale Authentication Configured";
+"MagicDNS:" = "MagicDNS:";
+"Tailscale IPv4:" = "Tailscale IPv4:";
+"Tailscale IPv6:" = "Tailscale IPv6:";
+"Please ensure you have a Tailscale account and the target device is connected to your Tailscale network." = "Please ensure you have a Tailscale account and the target device is connected to your Tailscale network.";
+
+/* Status */
+"Connected Successfully" = "Connected Successfully";
+"Connection Failed" = "Connection Failed";
+"Connection Status" = "Connection Status";
+"Connection failed. Please check your network settings and try again." = "Connection failed. Please check your network settings and try again.";
+"Connection Setup Failed" = "Connection Setup Failed";
+"Validation Error" = "Validation Error";
+"Status" = "Status";
+"Status Message" = "Status Message";
+
+/* URL scheme */
+"URL Scheme Connection" = "URL Scheme Connection";
+"URL Scheme Copied" = "URL Scheme Copied";
+"URL Scheme has been copied to clipboard:\n\n%@" = "URL Scheme has been copied to clipboard:\n\n%@";
+
+/* Session & action naming */
+"Session Name" = "Session Name";
+"Select Device" = "Select Device";
+"Action Name" = "Action Name";
+"Name Your Action" = "Name Your Action";
+"Action name is required" = "Action name is required";
+"Action name looks good" = "Action name looks good";
+"Action configured" = "Action configured";
+
+/* Action configuration */
+"Execution Timing" = "Execution Timing";
+"Wait" = "Wait";
+"Delay Time" = "Delay Time";
+"seconds" = "seconds";
+"VNC Quick Actions" = "VNC Quick Actions";
+"Quick Actions" = "Quick Actions";
+"ADB Actions" = "ADB Actions";
+"Configure Actions" = "Configure Actions";
+"Send Key Event" = "Send Key Event";
+"Select PC Key" = "Select PC Key";
+"Select Key" = "Select Key";
+"Search keys..." = "Search keys...";
+"Selected Keys:" = "Selected Keys:";
+"Drag to reorder" = "Drag to reorder";
+"Modifiers (Optional)" = "Modifiers (Optional)";
+"Configure a sequence of keys to send to the device" = "Configure a sequence of keys to send to the device";
+"Configure a sequence of keys to send to the VNC device" = "Configure a sequence of keys to send to the VNC device";
+"Key interval:" = "Key interval:";
+"Command interval:" = "Command interval:";
+"Commands:" = "Commands:";
+"Input Keys Configuration" = "Input Keys Configuration";
+"VNC Input Keys Configuration" = "VNC Input Keys Configuration";
+"Shell Commands Configuration" = "Shell Commands Configuration";
+"Enter shell commands to execute on the Android device" = "Enter shell commands to execute on the Android device";
+"Common ADB Shell Examples" = "Common ADB Shell Examples";
+"One command per line" = "One command per line";
+"Examples" = "Examples";
+"Please enter at least one shell command" = "Please enter at least one shell command";
+"Please configure keys for Input Keys action" = "Please configure keys for Input Keys action";
+"Please configure at least one key" = "Please configure at least one key";
+"Select actions to perform on the VNC device" = "Select actions to perform on the VNC device";
+"Select at least one action to perform when executing this action" = "Select at least one action to perform when executing this action";
+"Choose a device to associate with this action" = "Choose a device to associate with this action";
+"Choose when to execute the actions after connection" = "Choose when to execute the actions after connection";
+
+/* ADB keys management */
+"Manage ADB Keys" = "Manage ADB Keys";
+"Generate New Keys" = "Generate New Keys";
+"Generate New Key Pair" = "Generate New Key Pair";
+"Export Keys" = "Export Keys";
+"ADB Keys Directory" = "ADB Keys Directory";
+"ADB Managements" = "ADB Managements";
+"Send Files Default Path" = "Send Files Default Path";
+"Send Files Path" = "Send Files Path";
+"Default Path" = "Default Path";
+"Quick Select" = "Quick Select";
+"Remote path" = "Remote path";
+"Reset to Default" = "Reset to Default";
+"Private Key (adbkey)" = "Private Key (adbkey)";
+"Public Key (adbkey.pub)" = "Public Key (adbkey.pub)";
+"Clear Pairing History" = "Clear Pairing History";
+"Clear Persistent State" = "Clear Persistent State";
+"This will permanently delete all pairing history. This action cannot be undone." = "This will permanently delete all pairing history. This action cannot be undone.";
+
+/* Pairing */
+"Pair ADB with Pairing Code" = "Pair ADB with Pairing Code";
+"Pairing Information" = "Pairing Information";
+"Recent Pairing History" = "Recent Pairing History";
+"Tap Next in the top-right corner when ready" = "Tap Next in the top-right corner when ready";
+"Please create a session first in the Sessions tab" = "Please create a session first in the Sessions tab";
+
+/* About */
+"About LinkDesk" = "About LinkDesk";
+"Privacy Policy" = "Privacy Policy";
+"Privacy & Legal" = "Privacy & Legal";
+"Open Source Components" = "Open Source Components";
+"LinkDesk About Description" = "LinkDesk is a multi-protocol remote desktop and terminal client supporting ADB, VNC, RDP, and SSH over LAN or Tailscale mesh networks.";
+"Desktop Pointer Mode" = "Pointer Mode (VNC / RDP)";
+"Pointer Mode Responsive" = "Responsive";
+"Pointer Mode Linear" = "Linear";
+"Pointer Mode Precision" = "Precision";
+"Pointer Mode Responsive Hint" = "1:1 feel for everyday pointing, gentle micro-nudge damping at very slow speeds, and smooth boost on fast flicks.";
+"Pointer Mode Linear Hint" = "Disables velocity curves for strict 1:1 linear movement controlled solely by Mouse Sensitivity.";
+"Pointer Mode Precision Hint" = "Heavy low-speed damping (0.28x) for pixel-accurate window border resizing on high-DPI displays.";
+"Settings" = "Settings";
+"General" = "General";
+"Appearance" = "Appearance";
+"System" = "System";
+"Letters" = "Letters";
+"Numbers" = "123";
+"Navigation" = "Navigation";
+"Hardware" = "Hardware";
+"Media" = "Media";
+"Control" = "Control";
+"Modifiers" = "Modifiers";
+"Others" = "Others";
+"Function" = "Function";
+"Symbols" = "Symbols";
+"Ctrl" = "Ctrl";
+"Alt" = "Alt";
+"Shift" = "Shift";
+"Cmd" = "Command";
+"Dark" = "Dark";
+"Light" = "Light";
+"Background Active" = "Background Active";
+"1 minute" = "1 minute";
+"5 minutes" = "5 minutes";
+"10 minutes" = "10 minutes";
+"30 minutes" = "30 minutes";
+"1 hour" = "1 hour";
+"Always" = "Always";
+"Live Activity in Dynamic Island" = "Live Activity in Dynamic Island";
+"Auto Reconnect When Foregrounded" = "Auto Reconnect When Foregrounded";
+"Debug Live Activity" = "Debug Live Activity";
+"Enable Log Recording" = "Enable Log Recording";
+"(%d files)" = "(%d files)";
+
+/* Session Create */
+"Session Name (Optional)" = "Session Name (Optional)";
+"Host or vnc://host or adb://host" = "Host or vnc://host or adb://host";
+"Force Switch to VNC mode" = "Force Switch to VNC mode";
+"Connect over Tailscale" = "Connect over Tailscale";
+"VNC User (Optional)" = "VNC User (Optional)";
+"VNC Password" = "VNC Password";
+"Video Codec" = "Video Codec";
+"Audio Codec" = "Audio Codec";
+"Default" = "Default";
+"Max FPS, Default: 60" = "Max FPS, Default: 60";
+"Enable Audio (Android 11+)" = "Enable Audio (Android 11+)";
+"Enable Clipboard Sync" = "Enable Clipboard Sync";
+"Disable on rooted devices or custom ROMs if the connection drops immediately after connect (clipboard SecurityException)." = "Disable on rooted devices or custom ROMs if the connection drops immediately after connect (clipboard SecurityException).";
+"Turn Remote Screen Off After Connected" = "Turn Remote Screen Off After Connected";
+"Lock Remote Screen After Disconnected (Press Power)" = "Lock Remote Screen After Disconnected (Press Power)";
+"No Cleanup After Disconnected (Keep Screen State)" = "No Cleanup After Disconnected (Keep Screen State)";
+"Keep Remote Device Awake During Use" = "Keep Remote Device Awake During Use";
+"Display ID" = "Display ID";
+"Start New Display" = "Start New Display";
+"Width" = "Width";
+"Height" = "Height";
+"Display DPI" = "Display DPI";
+"Max Screen Size" = "Max Screen Size";
+"Bit Rate, Default: 4M or 4000K" = "Bit Rate, Default: 4M or 4000K";
+"Compress Level" = "Compress Level";
+"Quality Level" = "Quality Level";
+"Force Connect ADB Forward" = "Force Connect ADB Forward";
+"Create Session" = "Create Session";
+"Edit Session" = "Edit Session";
+"Connect Session" = "Connect Session";
+"Duplicate Session" = "Duplicate Session";
+"Select Video Encoder" = "Select Video Encoder";
+"Select Audio Encoder" = "Select Audio Encoder";
+"Enter custom encoder name" = "Enter custom encoder name";
+"Connecting to %@:%d" = "Connecting to %@:%d";
+"Detection Failed" = "Detection Failed";
+"Failed to detect encoders" = "Failed to detect encoders";
+"Failed to detect encoders. Please check your connection and try again." = "Failed to detect encoders. Please check your connection and try again.";
+"Diagnostic info:" = "Diagnostic info:";
+"Tailscale Auth" = "Tailscale Auth";
+"Refresh Encoders" = "Refresh Encoders";
+
+/* Validation messages */
+"Please enter a valid host address." = "Please enter a valid host address.";
+"Please enter a port number." = "Please enter a port number.";
+"Please enter a valid port number (1-65535)." = "Please enter a valid port number (1-65535).";
+"Please enter a VNC password." = "Please enter a VNC password.";
+"Please enter a valid display width." = "Please enter a valid display width.";
+"Please enter a valid display height." = "Please enter a valid display height.";
+"Please enter a valid display DPI." = "Please enter a valid display DPI.";
+"Please enter a valid max FPS value." = "Please enter a valid max FPS value.";
+"Please enter a valid max screen size." = "Please enter a valid max screen size.";
+"Tailscale authentication is required but not configured." = "Tailscale authentication is required but not configured.";
+"VNC Client Implementation:" = "VNC Client Implementation:";
+"Additionally, this app has built-in Tailscale tsnet module, which allows you to establish a virtual network between the app and your target service through Tailscale, then connect to it." = "Additionally, this app has built-in Tailscale tsnet module, which allows you to establish a virtual network between the app and your target service through Tailscale, then connect to it.";
+"For detailed usage help, please check:" = "For detailed usage help, please check:";
+"→ Tailscale Usage Guide" = "→ Tailscale Usage Guide";
+"→ LibVNCClient Documentation" = "→ LibVNCClient Documentation";
+"Tips:" = "Tips:";
+"To pair your Android device for wireless ADB debugging:" = "To pair your Android device for wireless ADB debugging:";
+"1. Open Android Settings" = "1. Open Android Settings";
+"2. Go to Developer Options" = "2. Go to Developer Options";
+"3. Enable Wireless Debugging" = "3. Enable Wireless Debugging";
+"4. Tap 'Pair device with pairing code'" = "4. Tap 'Pair device with pairing code'";
+"5. Enter the Host:Port and Pairing Code below" = "5. Enter the Host:Port and Pairing Code below";
+"How to Get Auth Key" = "How to Get Auth Key";
+"To get your Tailscale Auth Key:" = "To get your Tailscale Auth Key:";
+"1. Visit https://login.tailscale.com/admin/settings/keys" = "1. Visit https://login.tailscale.com/admin/settings/keys";
+"2. Create a new Auth Key" = "2. Create a new Auth Key";
+"3. Copy the key and paste it above" = "3. Copy the key and paste it above";
+"Android" = "Android";
+"iOS" = "iOS";
+"Unknown" = "Unknown";
+
+/* Other */
+"Networking" = "Networking";
+"Network Addresses" = "Network Addresses";
+"Request & Support" = "Request & Support";
+"Submit an Issue" = "Submit an Issue";
+"Start Activity" = "Start Activity";
+"Stop Activity" = "Stop Activity";
+"Stop All Activities" = "Stop All Activities";
+"Update Activity" = "Update Activity";
+"Start a new scrcpy session by tapping the + button.\nSessions will be saved here for quick access." = "Start a new scrcpy session by tapping the + button.\nSessions will be saved here for quick access.";
+"Start a new scrcpy action by tapping the + button.\nActions are used to start scrcpy sessions and execute custom actions automatically." = "Start a new scrcpy action by tapping the + button.\nActions are used to start scrcpy sessions and execute custom actions automatically.";
+"Actions are required to create a meaningful automation" = "Actions are required to create a meaningful automation";
+"No Scrcpy Sessions" = "No Scrcpy Sessions";
+"No Scrcpy Actions" = "No Scrcpy Actions";
+"No log files found" = "No log files found";
+"No saved devices" = "No saved devices";
+"A default name has been generated based on your selections. You can modify it if needed." = "A default name has been generated based on your selections. You can modify it if needed.";
+"This log file contains no content yet." = "This log file contains no content yet.";
+"This app uses LibVNCClient, a cross-platform C library that provides VNC client functionality. LibVNCClient is part of the LibVNCServer/LibVNCClient project, which is free software licensed under the GPL." = "This app uses LibVNCClient, a cross-platform C library that provides VNC client functionality. LibVNCClient is part of the LibVNCServer/LibVNCClient project, which is free software licensed under the GPL.";
+"This feature is under development, please wait." = "This feature is under development, please wait.";
+
+/* Misc */
+"Select the type of action to perform on the Android device" = "Select the type of action to perform on the Android device";
+"Please select a device to continue" = "Please select a device to continue";
+"Please select at least one VNC action" = "Please select at least one VNC action";
+"No additional configuration needed" = "No additional configuration needed";
+"Enter action name" = "Enter action name";
+"%d action(s) selected" = "%d action(s) selected";
+"Execute Immediately" = "Execute Immediately";
+"Execute After Delay" = "Execute After Delay";
+"Wait for Confirmation" = "Wait for Confirmation";
+"Actions will execute right after connection" = "Actions will execute right after connection";
+"Actions will execute after specified delay" = "Actions will execute after specified delay";
+"Actions will wait for manual confirmation" = "Actions will wait for manual confirmation";
+"Input Keys" = "Input Keys";
+"Sync Clipboard" = "Sync Clipboard";
+"Send key combinations to VNC device" = "Send key combinations to VNC device";
+"Sync clipboard with VNC device" = "Sync clipboard with VNC device";
+"Home Key" = "Home Key";
+"Switch Key" = "Switch Key";
+"Shell Commands" = "Shell Commands";
+"Execute ADB Home key (keyevent 3)" = "Execute ADB Home key (keyevent 3)";
+"Execute ADB App Switch key (keyevent 187)" = "Execute ADB App Switch key (keyevent 187)";
+"Execute ADB custom key sequence" = "Execute ADB custom key sequence";
+"Execute ADB shell commands" = "Execute ADB shell commands";
+"Your action will be saved and ready to use" = "Your action will be saved and ready to use";
+"• Use descriptive names like 'Connect to Dev Server'" = "• Use descriptive names like 'Connect to Dev Server'";
+"• Include device name for easy identification" = "• Include device name for easy identification";
+"• Names are automatically numbered if duplicates exist" = "• Names are automatically numbered if duplicates exist";
+
+/* Test & Debug functionality */
+"Test Video Player" = "Test Video Player";
+"Test Video" = "Test Video";
+"Start test video first" = "Start test video first";
+"Video layer ready (test video playing)" = "Video layer ready (test video playing)";
+"Test video playing (layer should be available soon)" = "Test video playing (layer should be available soon)";
+"No video layer found (try playing the test video)" = "No video layer found (try playing the test video)";
+"This tool helps you test and debug Live Activity functionality. You can:" = "This tool helps you test and debug Live Activity functionality. You can:";
+"Start/stop test activities" = "Start/stop test activities";
+"Test different device types" = "Test different device types";
+/* VNC Compression and Quality Levels */
+"VNC Compression None" = "None";
+"VNC Compression Standard" = "Standard";
+"VNC Compression Maximum" = "Maximum";
+"VNC Quality Lowest" = "Lowest";
+"VNC Quality Low" = "Low";
+"VNC Quality Standard" = "Standard";
+"VNC Quality High" = "High";
+"VNC Quality Highest" = "Highest";
+
+/* OAuth & Tailscale Settings */
+"Configure OAuth to generate auth keys automatically" = "Configure OAuth to generate auth keys automatically";
+"Generate Auth Key via OAuth" = "Generate Auth Key via OAuth";
+"Generated via OAuth" = "Generated via OAuth";
+"Manual Auth Key" = "Manual Auth Key";
+"Paste an auth key from Tailscale admin console:" = "Paste an auth key from Tailscale admin console:";
+"OAuth Client ID" = "OAuth Client ID";
+"OAuth Client Secret" = "OAuth Client Secret";
+"Device Tag (required for OAuth)" = "Device Tag (required for OAuth)";
+"Save Keys" = "Save Keys";
+"Will auto-regenerate when connecting" = "Will auto-regenerate when connecting";
+"Benefits of OAuth-generated keys:" = "Benefits of OAuth-generated keys:";
+"• More secure than long-lived manual keys" = "• More secure than long-lived manual keys";
+"• Can be automatically regenerated (up to 90 days each)" = "• Can be automatically regenerated (up to 90 days each)";
+"• OAuth credentials can generate unlimited keys" = "• OAuth credentials can generate unlimited keys";
+"How to create an OAuth client:" = "How to create an OAuth client:";
+"Step 1: Create a Tag" = "Step 1: Create a Tag";
+"Step 2: Create OAuth Client" = "Step 2: Create OAuth Client";
+"Visit https://login.tailscale.com/admin/acls/visual/tags" = "Visit https://login.tailscale.com/admin/acls/visual/tags";
+"Click 'Add Tag' and enter a name like 'scrcpy-remote'" = "Click 'Add Tag' and enter a name like 'scrcpy-remote'";
+"Visit https://login.tailscale.com/admin/settings/trust-credentials" = "Visit https://login.tailscale.com/admin/settings/trust-credentials";
+"Click 'Credential' -> 'OAuth'" = "Click 'Credential' -> 'OAuth'";
+"Select 'auth_keys' scope with Write permission" = "Select 'auth_keys' scope with Write permission";
+"Select the tag you created (e.g., 'tag:scrcpy-remote')" = "Select the tag you created (e.g., 'tag:scrcpy-remote')";
+"Click 'Generate credential' and copy the Client ID and Secret" = "Click 'Generate credential' and copy the Client ID and Secret";
+"3. Copy the key and paste it in the Auth Key field above" = "3. Copy the key and paste it in the Auth Key field above";
+
+
+/* Action Creation */
+"Select Device for Action" = "Select Device for Action";
+"Choose a specific device or select a device type to choose later" = "Choose a specific device or select a device type to choose later";
+"Or Select Specific Device" = "Or Select Specific Device";
+"Select Later (Any Device of Type)" = "Select Later (Any Device of Type)";
+"Select at runtime" = "Select at runtime";
+"Please select a device or device type to continue" = "Please select a device or device type to continue";
+
+/* ADB Management */
+"ADB Home:" = "ADB Home:";
+"Clear History" = "Clear History";
+"This is a destructive operation!\n\n• Your current ADB keys will be permanently deleted\n• All devices previously authorized with your current keys will lose authorization\n• You will need to re-authorize all devices manually\n• This action cannot be undone\n\nAre you sure you want to generate new ADB keys?" = "This is a destructive operation!\n\n• Your current ADB keys will be permanently deleted\n• All devices previously authorized with your current keys will lose authorization\n• You will need to re-authorize all devices manually\n• This action cannot be undone\n\nAre you sure you want to generate new ADB keys?";
+"Files sent via 'Send Files' action will be pushed to this path on the Android device." = "Files sent via 'Send Files' action will be pushed to this path on the Android device.";
+"The path must be an absolute path starting with /sdcard/ or similar accessible directory." = "The path must be an absolute path starting with /sdcard/ or similar accessible directory.";
+"Disconnect & Cleanup" = "Disconnect & Cleanup";
+
+/* Migration & Help */
+"Migrate" = "Migrate";
+"We found settings from the previous versions. Would you like to migrate them to the new version?" = "We found settings from the previous versions. Would you like to migrate them to the new version?";
+"Usage Guide" = "Usage Guide";
+"Info" = "Info";
+"Instructions" = "Instructions";
+"Content:" = "Content:";
+"Current" = "Current";
+"Result" = "Result";
+"If you cannot connect to your service normally, please first check whether the network connection is working properly." = "If you cannot connect to your service normally, please first check whether the network connection is working properly.";
+
+/* Special strings with emoji/bullets */
+"⚠️ Start test video first" = "⚠️ Start test video first";
+"• Start/stop test activities" = "• Start/stop test activities";
+"• Test different device types" = "• Test different device types";
+
+/* Dump UI Layouts */
+"Dump UI Layouts" = "Dump UI Layouts";
+"Capture and inspect UI hierarchy" = "Capture and inspect UI hierarchy";
+"Dumping..." = "Dumping...";
+"Downloading..." = "Downloading...";
+"Parsing..." = "Parsing...";
+"No UI elements found" = "No UI elements found";
+
+/* VNC Audio Streaming */
+"Enable Audio Streaming" = "Enable Audio Streaming";
+"Audio Port (Default: VNC Port + 1)" = "Audio Port (Default: VNC Port + 1)";
+"Audio stream will be received from TCP port. Leave empty to use VNC port + 1." = "Audio stream will be received from TCP port. Leave empty to use VNC port + 1.";
+
+"Audio Port (Default: 4901)" = "Audio Port (Default: 4901)";
+"Receives PCM audio stream over TCP. Default port: 4901" = "Receives PCM audio stream over TCP. Default port: 4901";
+
+"Buffer: %d ms" = "Buffer: %d ms";
+"Receives PCM audio over TCP. Increase buffer if audio breaks." = "Receives PCM audio over TCP. Increase buffer if audio breaks.";
+
+/* Fit Device Window Size */
+"Fit Device Window Size" = "Fit Device Window Size";
+"Adapt screen to iPhone aspect ratio" = "Adapt screen to iPhone aspect ratio";
+"Confirm" = "Confirm";
+"This will adjust the remote device screen size to match your iPhone's aspect ratio. Continue?" = "This will adjust the remote device screen size to match your iPhone's aspect ratio. Continue?";
+"Adapt screen to iPhone aspect ratio" = "Adapt screen to current window aspect ratio";
+"This will adjust the remote device screen size to match your iPhone's aspect ratio. Continue?" = "This will adjust the remote device screen size to match your current window's aspect ratio. Continue?";
+"Connecting..." = "Connecting...";
+"Port (Default: 5555)" = "Port (Default: 5555)";
+"Stage Network" = "Network";
+"Stage Display" = "Display";
+"ADB Connected" = "ADB Connected";
+"Creating Display Window" = "Starting Display";
+"Starting remote display stream..." = "Starting remote display stream...";
+"Waiting for first video frame..." = "Waiting for first video frame...";
+"Preparing connection..." = "Preparing connection...";
+"VNC Display Mode" = "Display Scaling";
+"VNC Display Fill" = "Fill Screen";
+"VNC Display Fit" = "Fit Screen";
+"VNC Display Mode Footer" = "\"Fill Screen\" zooms the remote desktop to fill your display for easier viewing and tapping (moving the cursor to edges pans automatically); \"Fit Screen\" shows the entire desktop at once.";
+"Pinyin / letter preview..." = "Pinyin / letter preview...";
+"Selecting Text" = "Holding & Dragging";
+"VNC Double Tap Interval" = "Double-Tap Drag Interval";
+"VNC Double Tap Interval Hint" = "Time window for VNC/RDP double-tap-and-hold dragging (files, windows, and text selection; default 280 ms). Shorter prevents accidental drags after tapping; longer is easier to trigger.";
+"Copied from Remote Host" = "Copied from Remote Host";
+"Floating Overlay Opacity" = "Floating Overlay Opacity";
+"Floating Overlay Opacity Footer" = "Adjust the opacity (15% – 100%) of the FPS/network status bar, floating toolbar, and VNC vertical scroll strip independently. Both the status bar and toolbar can be dragged freely anywhere on screen.";
+"Stats Bar Opacity" = "Status Bar Opacity";
+"Toolbar Opacity" = "Toolbar Opacity";
+"Scroll Strip Opacity" = "Scroll Strip Opacity";
+
+/* Windows RDP Protocol */
+"Protocol" = "Protocol";
+"Host, IP, or Tailscale MagicDNS" = "Host, IP, or Tailscale MagicDNS";
+"Port (Default: 3389)" = "Port (Default: 3389)";
+"Port (Default: 5900)" = "Port (Default: 5900)";
+"RDP Session Options" = "RDP Session Options";
+"Windows Username" = "Windows Username";
+"Windows Password" = "Windows Password";
+"Domain (Optional)" = "Domain (Optional)";
+"Resolution" = "Resolution";
+"Auto Fit Screen (Dynamic)" = "Auto Fit Screen (Dynamic)";
+"Custom Resolution" = "Custom Resolution";
+"Display Scaling (DPI)" = "Display Scaling (DPI)";
+"Touch Mode" = "Touch Mode";
+"Trackpad Mode" = "Trackpad Mode";
+"Direct Touch Mode" = "Direct Touch Mode";
+"H.264 / GFX Acceleration" = "H.264 / GFX Acceleration";
+"Remote Audio (RDPSND)" = "Remote Audio (RDPSND)";
+"Verify Server Certificate" = "Verify Server Certificate";
+"Leave certificate verification off for LAN or Tailscale self-signed Windows hosts." = "Leave certificate verification off for LAN or Tailscale self-signed Windows hosts.";
+"Failed to initialize RDP client context" = "Failed to initialize RDP client context";
+"Failed to connect to RDP server" = "Failed to connect to RDP server";
+"Failed to connect to RDP server %@:%d" = "Failed to connect to RDP server %@:%d";
+"RDP authentication failed: please check username, password, and domain" = "RDP authentication failed: please check username, password, and domain";
+"RDP account is locked out on the remote Windows host" = "RDP account is locked out on the remote Windows host";
+"RDP password or account has expired on the remote host" = "RDP password or account has expired on the remote host";
+"Failed to connect to RDP server: verify Remote Desktop is enabled and port 3389 is reachable" = "Failed to connect to RDP server: verify Remote Desktop is enabled and port 3389 is reachable";
+"RDP host address could not be resolved" = "RDP host address could not be resolved";
+"RDP security negotiation failed (NLA/TLS mismatch)" = "RDP security negotiation failed (NLA/TLS mismatch)";
+
+
+/* SSH Session & Terminal */
+"Port (Default: 22)" = "Port (Default: 22)";
+"SSH Session Options" = "SSH Session Options";
+"Username (Default: root)" = "Username (Default: root)";
+"Authentication" = "Authentication";
+"Password" = "Password";
+"Private Key" = "Private Key";
+"SSH Password" = "SSH Password";
+"Private Key (OpenSSH / PEM)" = "Private Key (OpenSSH / PEM)";
+"Import File" = "Import File";
+"Paste" = "Paste";
+"Clear" = "Clear";
+"Key Passphrase (Optional)" = "Key Passphrase (Optional)";
+"Startup Command (Optional)" = "Startup Command (Optional)";
+"Color Theme" = "Color Theme";
+"Font Size" = "Font Size";
+"Forget" = "Forget";
+"Please enter an SSH password." = "Please enter an SSH password.";
+"Please paste or import an SSH private key." = "Please paste or import an SSH private key.";
+"Unable to read SSH private key file as UTF-8 text." = "Unable to read SSH private key file as UTF-8 text.";
+"No SSH password or private key configured for this session." = "No SSH password or private key configured for this session.";
+"Connecting via SSH..." = "Connecting via SSH...";
+"SSH connection timed out." = "SSH connection timed out.";
+"SSH connection failed." = "SSH connection failed.";
+"Session Disconnected" = "Session Disconnected";
+"The SSH connection was closed." = "The SSH connection was closed.";
+"Connection Failed" = "Connection Failed";
+"Reconnect" = "Reconnect";
+"Close" = "Close";
+"SSH Host Key Changed" = "SSH Host Key Changed";
+"Trust & Connect" = "Trust & Connect";
+"The remote host key fingerprint has changed. Confirm to trust the new key and reconnect." = "The remote host key fingerprint has changed. Confirm to trust the new key and reconnect.";
+"Terminal Appearance" = "Terminal Appearance";
+"Quick Commands" = "Quick Commands";
+"Tap a command to send" = "Tap a command to send";
+"New Quick Command" = "New Quick Command";
+"Send Enter automatically" = "Send Enter automatically";
+"Add" = "Add";
+"Pasted" = "Pasted";
+
+// MARK: - SSH Extra Keys Customization
+"SSH Settings Section" = "SSH Terminal";
+"SSH Extra Keys Setting" = "SSH Keyboard Extra Keys";
+"SSH Extra Keys Count Badge" = "%d keys";
+"SSH Extra Keys Preview" = "Toolbar Preview";
+"SSH Extra Keys Reorder Hint" = "Tap Reorder to drag keys into order or remove them, swipe left to delete, or tap a custom key to edit.";
+"SSH Extra Keys Empty" = "No extra keys configured. Tap below to add keys.";
+"SSH Extra Keys Count Header" = "Active Keys (%d)";
+"SSH Add Extra Key" = "Add Key";
+"SSH Edit Extra Key" = "Edit Key";
+"SSH Reorder Keys" = "Reorder";
+"SSH Reset Default Keys" = "Reset Default Keys";
+"SSH Reset Default Keys Confirm" = "Reset the SSH keyboard extra keys back to the default layout?";
+"Reset" = "Reset";
+"SSH Custom Key Section" = "Custom Key";
+"SSH Custom Key Footer" = "Send any symbol, command snippet, or Ctrl+letter combination.";
+"SSH Key Type" = "Key Type";
+"SSH Key Type Text" = "Text / Snippet";
+"SSH Key Type Ctrl" = "Ctrl Combo";
+"SSH Key Label Placeholder" = "Button label (e.g. sudo, ll, |)";
+"SSH Key Optional Label Placeholder" = "Display label (optional, defaults to ^X)";
+"SSH Key Content Placeholder" = "Text to send (e.g. sudo -i, ls -la)";
+"SSH Key Append Enter" = "Append Enter automatically";
+"SSH Add Custom Key Button" = "Add Custom Key";
+"SSH Edit Key Section" = "Key Details";
+"SSH Key Payload" = "Payload";
+"SSH Key Desc Ctrl Modifier" = "Ctrl modifier (tap once / double-tap lock)";
+"SSH Key Desc Alt Modifier" = "Alt / Meta modifier";
+"SSH Key Desc Paste" = "Paste clipboard text";
+"SSH Key Group Modifiers" = "Control & Modifiers";
+"SSH Key Group Navigation" = "Arrows & Navigation";
+"SSH Key Group Ctrl Combos" = "Ctrl Shortcuts";
+"SSH Key Group Symbols" = "Terminal Symbols";
+"SSH Key Group Function Keys" = "Function Keys (F1-F12)";
+
+// MARK: - Intranet Web Browser
+"URL (e.g. https://192.168.1.1:8006)" = "URL (e.g. https://192.168.1.1:8006)";
+"Web Browser Options" = "Web Browser Options";
+"PC Desktop Mode" = "PC Desktop Mode";
+"Request full desktop layout by default" = "Request full desktop layout by default";
+"Allow Self-Signed HTTPS" = "Allow Self-Signed HTTPS";
+"Trust intranet self-signed certificates (NAS, PVE, routers)" = "Trust intranet self-signed certificates (NAS, PVE, routers)";
+"Default Page Zoom" = "Default Page Zoom";
+"Please enter a valid web URL or IP address." = "Please enter a valid web URL or IP address.";
+"Enter intranet URL or IP" = "Enter intranet URL or IP";
+"New Tab" = "New Tab";
+"Tabs (%d)" = "Tabs (%d)";
+"Close All" = "Close All";
+"Page Load Failed" = "Page Load Failed";
+"Switch to Mobile Site" = "Switch to Mobile Site";
+"Switch to PC Desktop Site" = "Switch to PC Desktop Site";
+"Switched to PC Desktop Mode" = "Switched to PC Desktop Mode";
+"Switched to Mobile Mode" = "Switched to Mobile Mode";
+"Page Zoom (%d%%)" = "Page Zoom (%d%%)";
+"Zoom: %d%%" = "Zoom: %d%%";
+"Switch to WLAN Direct" = "Switch to WLAN Direct";
+"Switch to Tailscale Proxy" = "Switch to Tailscale Proxy";
+"Switched to WLAN Direct" = "Switched to WLAN Direct";
+"Switched to Tailscale Proxy" = "Switched to Tailscale Proxy";
+"Copy URL" = "Copy URL";
+"URL Copied" = "URL Copied";
+"Clear Cache & Cookies" = "Clear Cache & Cookies";
+"Cache and login data cleared" = "Cache and login data cleared";
+"Invalid URL" = "Invalid URL";
+"Connecting to Tailscale..." = "Connecting to Tailscale...";
+"Tailscale is not configured" = "Tailscale is not configured";
+"Regenerating expired auth key..." = "Regenerating expired auth key...";
+"Starting local Tailscale proxy..." = "Starting local Tailscale proxy...";
+"Failed to establish Tailscale proxy. Please verify Tailscale settings." = "Failed to establish Tailscale proxy. Please verify Tailscale settings.";
+"Failed to establish Tailscale connection." = "Failed to establish Tailscale connection.";
+"iOS 16 mode: proxying starting host only" = "iOS 16 mode: proxying starting host only";
+"Rotate Screen" = "Rotate Screen";
+"Switch to Landscape" = "Switch to Landscape";
+"Switch to Portrait" = "Switch to Portrait";
+"Switched to Landscape" = "Switched to Landscape";
+"Switched to Portrait" = "Switched to Portrait";

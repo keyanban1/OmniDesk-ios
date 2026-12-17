@@ -1,0 +1,315 @@
+import Foundation
+
+enum BridgeError: LocalizedError {
+    case notStarted
+    case startupFailed(String)
+    case httpError(Int, String)
+
+    var errorDescription: String? {
+        switch self {
+        case .notStarted: return "内置 Go 网络核心尚未启动"
+        case .startupFailed(let msg): return "启动 Go 网络核心失败: \(msg)"
+        case .httpError(let code, let msg): return "Bridge HTTP \(code): \(msg)"
+        }
+    }
+}
+
+final class BridgeClient {
+    static let shared = BridgeClient()
+
+    private let stateLock = NSLock()
+    private(set) var port: Int = 0
+    private(set) var token: String = ""
+    private let session: URLSession
+
+    init() {
+        let cfg = URLSessionConfiguration.default
+        cfg.timeoutIntervalForRequest = 35
+        cfg.timeoutIntervalForResource = 60
+        self.session = URLSession(configuration: cfg)
+    }
+
+    var isStarted: Bool {
+        stateLock.lock()
+        defer { stateLock.unlock() }
+        return port > 0 && !token.isEmpty
+    }
+
+    var baseURLString: String {
+        stateLock.lock()
+        let p = port
+        stateLock.unlock()
+        return "http://127.0.0.1:\(p)"
+    }
+
+    var currentToken: String {
+        stateLock.lock()
+        defer { stateLock.unlock() }
+        return token
+    }
+
+    func start() throws {
+        if isStarted { return }
+        try startOrRecover(isRecovery: false)
+    }
+
+    /// Re-verifies the Go loopback TCP listener (which iOS may reclaim during background
+    /// suspension) and transparently rebinds it if needed while keeping Tailscale alive.
+    func ensureRunning() throws {
+        try startOrRecover(isRecovery: isStarted)
+    }
+
+    func isLocalBridgeDisconnectError(_ error: Error) -> Bool {
+        guard let urlErr = error as? URLError else { return false }
+        return urlErr.code == .cannotConnectToHost || urlErr.code == .networkConnectionLost
+    }
+
+    private func startOrRecover(isRecovery: Bool) throws {
+        stateLock.lock()
+        defer { stateLock.unlock() }
+
+        let tsStatePath = OmniDeskSharedPaths.tailscaleStateDirectory
+
+        let payload: [String: Any] = [
+            "stateDir": tsStatePath,
+            "logDir": AppLogger.shared.logDirectory.path,
+            "bindAddr": "127.0.0.1:0",
+            "loggingEnabled": AppLogger.shared.isEnabled
+        ]
+        let data = try JSONSerialization.data(withJSONObject: payload)
+        let jsonStr = String(data: data, encoding: .utf8) ?? "{}"
+
+        let rawResponse: String = jsonStr.withCString { cStr in
+            let mutablePtr = UnsafeMutablePointer(mutating: cStr)
+            guard let outPtr = PveBridgeStart(mutablePtr) else { return "" }
+            defer { PveBridgeFreeString(outPtr) }
+            return String(cString: outPtr)
+        }
+
+        guard let respData = rawResponse.data(using: .utf8),
+              let info = try? JSONDecoder().decode(BridgeStartInfo.self, from: respData) else {
+            AppLogger.shared.error("bridge", "Invalid PveBridgeStart response: \(rawResponse)")
+            throw BridgeError.startupFailed("无法解析启动响应")
+        }
+        if let err = info.error, !err.isEmpty {
+            AppLogger.shared.error("bridge", "PveBridgeStart error: \(err)")
+            throw BridgeError.startupFailed(err)
+        }
+
+        let prevPort = self.port
+        self.port = info.port
+        self.token = info.token
+        if isRecovery {
+            if prevPort != info.port {
+                AppLogger.shared.warn("bridge", "Recovered Go bridge on new port 127.0.0.1:\(info.port) (prev=\(prevPort))")
+            } else {
+                AppLogger.shared.info("bridge", "Verified/recovered Go bridge on 127.0.0.1:\(info.port)")
+            }
+        } else {
+            AppLogger.shared.info("bridge", "Go bridge started on 127.0.0.1:\(info.port)")
+        }
+    }
+
+    func stop() {
+        stateLock.lock()
+        PveBridgeStop()
+        port = 0
+        token = ""
+        stateLock.unlock()
+        AppLogger.shared.info("bridge", "Go bridge stopped")
+    }
+
+    // MARK: - Tailscale Controls
+
+    func startTailscale(hostname: String, authKey: String, controlUrl: String, acceptRoutes: Bool = true) async throws -> TsStatus {
+        AppLogger.shared.info("tailscale", "Requesting tsnet start hostname=\(hostname) controlUrl=\(controlUrl) acceptRoutes=\(acceptRoutes)")
+        return try await requestJSON(
+            method: "POST",
+            path: "/_bridge/ts/start",
+            body: [
+                "hostname": hostname,
+                "authKey": authKey,
+                "controlUrl": controlUrl,
+                "ephemeral": false,
+                "acceptRoutes": acceptRoutes
+            ]
+        )
+    }
+
+    func stopTailscale() async throws -> TsStatus {
+        AppLogger.shared.info("tailscale", "Stopping tsnet node")
+        return try await requestJSON(method: "POST", path: "/_bridge/ts/stop")
+    }
+
+    func logoutTailscale() async throws -> TsStatus {
+        AppLogger.shared.warn("tailscale", "Logging out and resetting tsnet node")
+        return try await requestJSON(method: "POST", path: "/_bridge/ts/logout")
+    }
+
+    func wakeTailscale() async throws -> TsStatus {
+        try await requestJSON(method: "POST", path: "/_bridge/ts/wake")
+    }
+
+    func fetchTailscaleStatus() async throws -> TsStatus {
+        try await requestJSON(method: "GET", path: "/_bridge/ts/status")
+    }
+
+    // MARK: - Routing & Target Controls
+
+    func configureTarget(
+        profile: ServerProfile,
+        secret: ServerSecret,
+        ticket: String = "",
+        csrfToken: String = ""
+    ) async throws -> RouteState {
+        let authDict: [String: Any]
+        switch profile.authMode {
+        case .token:
+            authDict = [
+                "type": "token",
+                "tokenId": profile.fullTokenId,
+                "tokenSecret": secret.tokenSecret
+            ]
+        case .password:
+            authDict = [
+                "type": ticket.isEmpty ? "none" : "ticket",
+                "ticket": ticket,
+                "csrfToken": csrfToken
+            ]
+        }
+
+        let body: [String: Any] = [
+            "serverId": profile.id,
+            "name": profile.name,
+            "lanUrl": profile.lanUrl,
+            "tailscaleUrl": profile.tailscaleUrl,
+            "publicUrl": profile.publicUrl,
+            "routeMode": profile.routeMode.rawValue,
+            "allowInsecureTls": profile.allowInsecureTls,
+            "expectedFingerprint": profile.expectedFingerprint,
+            "auth": authDict
+        ]
+        return try await requestJSON(method: "POST", path: "/_bridge/target/configure", body: body)
+    }
+
+    func updateTicketAuth(ticket: String, csrfToken: String) async throws {
+        let _: [String: Bool] = try await requestJSON(
+            method: "POST",
+            path: "/_bridge/target/auth",
+            body: [
+                "type": "ticket",
+                "ticket": ticket,
+                "csrfToken": csrfToken
+            ]
+        )
+    }
+
+    func probeRoutes() async throws -> RouteState {
+        try await requestJSON(method: "POST", path: "/_bridge/route/probe")
+    }
+
+    func setRouteMode(_ mode: RouteMode) async throws -> RouteState {
+        try await requestJSON(method: "POST", path: "/_bridge/route/mode", body: ["mode": mode.rawValue])
+    }
+
+    func fetchRouteState() async throws -> RouteState {
+        try await requestJSON(method: "GET", path: "/_bridge/route/state")
+    }
+
+    // MARK: - Logs
+
+    func fetchGoLogs(limit: Int = 500) async throws -> GoLogSnapshot {
+        try await requestJSON(method: "GET", path: "/_bridge/logs?limit=\(limit)")
+    }
+
+    func clearGoLogs() async throws {
+        let _: [String: Bool] = try await requestJSON(method: "POST", path: "/_bridge/logs/clear")
+    }
+
+    func setGoLoggingEnabled(_ enabled: Bool) async throws {
+        let _: [String: Bool] = try await requestJSON(
+            method: "POST",
+            path: "/_bridge/logs/config",
+            body: ["enabled": enabled]
+        )
+    }
+
+    // MARK: - Console URL Builders
+
+    private static let strictQueryAllowed: CharacterSet = {
+        var cs = CharacterSet.alphanumerics
+        cs.insert(charactersIn: "-._~")
+        return cs
+    }()
+
+    private static func strictEncodeQuery(_ items: [(String, String)]) -> String {
+        items.map { k, v in
+            let ek = k.addingPercentEncoding(withAllowedCharacters: strictQueryAllowed) ?? k
+            let ev = v.addingPercentEncoding(withAllowedCharacters: strictQueryAllowed) ?? v
+            return "\(ek)=\(ev)"
+        }.joined(separator: "&")
+    }
+
+    func buildNoVncURL(targetPath: String, vncPort: Int, vncTicket: String) -> URL? {
+        let query = Self.strictEncodeQuery([
+            ("targetPath", targetPath),
+            ("port", "\(vncPort)"),
+            ("vncticket", vncTicket),
+            ("password", vncTicket),
+            ("token", currentToken),
+            ("scale", "1")
+        ])
+        return URL(string: "\(baseURLString)/_bridge/novnc/index.html?\(query)")
+    }
+
+    func buildXtermURL(targetPath: String, termPort: Int, termTicket: String, user: String) -> URL? {
+        let query = Self.strictEncodeQuery([
+            ("targetPath", targetPath),
+            ("port", "\(termPort)"),
+            ("vncticket", termTicket),
+            ("user", user),
+            ("token", currentToken)
+        ])
+        return URL(string: "\(baseURLString)/_bridge/xterm/index.html?\(query)")
+    }
+
+    // MARK: - Internal HTTP Helper
+
+    private func requestJSON<T: Decodable>(
+        method: String,
+        path: String,
+        body: [String: Any]? = nil,
+        allowRecoveryRetry: Bool = true
+    ) async throws -> T {
+        guard isStarted, let url = URL(string: "\(baseURLString)\(path)") else {
+            throw BridgeError.notStarted
+        }
+        var req = URLRequest(url: url)
+        req.httpMethod = method
+        req.setValue(currentToken, forHTTPHeaderField: "X-Bridge-Token")
+        req.setValue("application/json", forHTTPHeaderField: "Content-Type")
+        if let body {
+            req.httpBody = try JSONSerialization.data(withJSONObject: body)
+        }
+
+        let data: Data
+        let response: URLResponse
+        do {
+            (data, response) = try await session.data(for: req)
+        } catch {
+            if allowRecoveryRetry && isLocalBridgeDisconnectError(error) {
+                AppLogger.shared.warn("bridge", "Loopback socket disconnected on \(method) \(path); recovering and retrying")
+                try ensureRunning()
+                return try await requestJSON(method: method, path: path, body: body, allowRecoveryRetry: false)
+            }
+            throw error
+        }
+
+        let status = (response as? HTTPURLResponse)?.statusCode ?? 0
+        guard (200..<300).contains(status) else {
+            let msg = String(data: data, encoding: .utf8) ?? "Unknown error"
+            throw BridgeError.httpError(status, msg)
+        }
+        return try JSONDecoder().decode(T.self, from: data)
+    }
+}
