@@ -49,11 +49,12 @@ final class UnifiedTailscaleStore: ObservableObject {
 
         let keychainKey = KeychainStore.load(account: "ts_auth_key") ?? ""
         let legacyKey = ud.string(forKey: "settings.tailscale.auth_key") ?? ""
-        self.authKey = !keychainKey.isEmpty ? keychainKey : legacyKey
+        let resolvedAuthKey = !keychainKey.isEmpty ? keychainKey : legacyKey
+        self.authKey = resolvedAuthKey
 
         self.controlUrl = ud.string(forKey: "ts_control_url") ?? ""
         self.acceptRoutes = (ud.object(forKey: "ts_accept_routes") as? Bool) ?? true
-        self.autoStart = (ud.object(forKey: "ts_auto_start") as? Bool) ?? !self.authKey.isEmpty
+        self.autoStart = (ud.object(forKey: "ts_auto_start") as? Bool) ?? !resolvedAuthKey.isEmpty
 
         self.oauthClientID = ud.string(forKey: "settings.tailscale.oauth_client_id") ?? ""
         self.oauthClientSecret = ud.string(forKey: "settings.tailscale.oauth_client_secret") ?? ""
