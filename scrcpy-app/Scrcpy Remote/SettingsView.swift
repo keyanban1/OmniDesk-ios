@@ -314,6 +314,8 @@ class AppSettings: ObservableObject {
 }
 
 struct SettingsView: View {
+    var isEmbeddedInTab: Bool = false
+
     @State private var showingClearAllLogsAlert = false
     @State private var showingPrivacySafari = false
     @State private var tailscaleConnected: Bool = TailscaleManager.shared.uiIsConnected
@@ -375,7 +377,7 @@ struct SettingsView: View {
     }
 
     var body: some View {
-        NavigationView {
+        NavigationStack {
             List {
                 Section(header: Text("General")) {
                     NavigationLink(destination: AppearanceSettingsView()) {
@@ -636,19 +638,29 @@ struct SettingsView: View {
             }
             .listStyle(.insetGrouped)
             .liquidGlassListBackground(accent: .indigo, secondaryAccent: .blue)
-            .navigationBarTitle("Settings", displayMode: .inline)
+            .navigationTitle(LocalizedStringKey("Settings"))
+            .navigationBarTitleDisplayMode(isEmbeddedInTab ? .automatic : .inline)
             .sheet(isPresented: $showingPrivacySafari) {
                 if let url = URL(string: "https://keyanban1.github.io/scrcpy-mobile/privacy.html") {
                     SafariView(url: url)
                 }
             }
-            .navigationBarItems(trailing: Button(action: {
-                presentationMode.wrappedValue.dismiss()
-            }) {
-                Text("Done")
-                    .font(.body.weight(.semibold))
+            .toolbar {
+                if isEmbeddedInTab {
+                    ToolbarItem(placement: .topBarLeading) {
+                        WorkspaceSwitcherButton(compact: true)
+                    }
+                } else {
+                    ToolbarItem(placement: .topBarTrailing) {
+                        Button(action: {
+                            presentationMode.wrappedValue.dismiss()
+                        }) {
+                            Text("Done")
+                                .font(.body.weight(.semibold))
+                        }
+                    }
+                }
             }
-            .buttonStyle(LiquidGlassPressButtonStyle()))
         }
         .onAppear {
             // Initialize log manager state

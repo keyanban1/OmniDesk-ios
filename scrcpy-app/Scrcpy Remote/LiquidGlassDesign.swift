@@ -1,9 +1,9 @@
 //
 //  LiquidGlassDesign.swift
-//  Scrcpy Remote
+//  Scrcpy Remote / OmniDesk
 //
-//  Unified iOS Liquid Glass design system & fluid spring animations
-//  Compatible with iOS 15+ / Xcode 16.4 SDK
+//  Unified NodePilot-aligned design system primitives (clean solid canvas,
+//  crisp elevated cards with 1px hairline border, soft tinted icon badges).
 //
 
 import SwiftUI
@@ -22,72 +22,19 @@ extension EnvironmentValues {
     }
 }
 
-// MARK: - Ambient Breathing Aurora Backdrop
+// MARK: - Unified Canvas Backdrop (NodePilot AppTheme.canvas)
 
 struct LiquidGlassAmbientBackground: View {
     var accent: Color = .blue
     var secondaryAccent: Color = .indigo
 
-    @Environment(\.colorScheme) private var colorScheme
-
-    private var isDark: Bool { colorScheme == .dark }
-
     var body: some View {
-        ZStack {
-            (isDark
-             ? Color(red: 0.045, green: 0.055, blue: 0.095)
-             : Color(red: 0.945, green: 0.960, blue: 0.992))
-                .ignoresSafeArea()
-
-            // Static dual radial aurora backdrop: preserves the full Liquid Glass depth
-            // while letting iOS cache CABackdropLayer (.ultraThinMaterial) blurs at 0% GPU.
-            GeometryReader { geo in
-                let w = geo.size.width
-                let h = geo.size.height
-
-                ZStack {
-                    Circle()
-                        .fill(
-                            RadialGradient(
-                                colors: [
-                                    accent.opacity(isDark ? 0.24 : 0.16),
-                                    accent.opacity(isDark ? 0.06 : 0.04),
-                                    Color.clear
-                                ],
-                                center: .center,
-                                startRadius: 12,
-                                endRadius: max(200, w * 0.62)
-                            )
-                        )
-                        .frame(width: max(300, w * 0.95), height: max(300, w * 0.95))
-                        .offset(x: -w * 0.08, y: -h * 0.12)
-
-                    Circle()
-                        .fill(
-                            RadialGradient(
-                                colors: [
-                                    secondaryAccent.opacity(isDark ? 0.22 : 0.14),
-                                    Color.cyan.opacity(isDark ? 0.06 : 0.04),
-                                    Color.clear
-                                ],
-                                center: .center,
-                                startRadius: 16,
-                                endRadius: max(220, w * 0.65)
-                            )
-                        )
-                        .frame(width: max(320, w * 1.0), height: max(320, w * 1.0))
-                        .offset(x: w * 0.12, y: h * 0.28)
-                }
-                .frame(maxWidth: .infinity, maxHeight: .infinity)
-            }
+        AppTheme.canvas
             .ignoresSafeArea()
-            .allowsHitTesting(false)
-        }
-        .animation(.easeInOut(duration: 0.45), value: isDark)
     }
 }
 
-// MARK: - Refractive Liquid Glass Card Surface
+// MARK: - Unified Card Surface (NodePilot AppTheme.card + AppTheme.border)
 
 struct LiquidGlassCardSurface: View {
     var cornerRadius: CGFloat = 20
@@ -100,82 +47,27 @@ struct LiquidGlassCardSurface: View {
     var body: some View {
         let shape = RoundedRectangle(cornerRadius: cornerRadius, style: .continuous)
         ZStack {
-            shape.fill(.ultraThinMaterial)
+            shape.fill(AppTheme.card)
 
-            // Adaptive luminance base so cards stay crisp and legible in both light & dark modes
-            shape.fill(
-                isDark
-                    ? Color.white.opacity(0.035)
-                    : Color.white.opacity(0.52)
-            )
-
-            if let tint = tint {
-                shape.fill(
-                    LinearGradient(
-                        colors: [
-                            tint.opacity(isDark ? tintOpacity : tintOpacity * 0.85),
-                            tint.opacity(0.01)
-                        ],
-                        startPoint: .topLeading,
-                        endPoint: .bottomTrailing
-                    )
-                )
+            if let tint = tint, tintOpacity > 0 {
+                shape.fill(tint.opacity(isDark ? min(0.08, tintOpacity * 0.45) : min(0.05, tintOpacity * 0.30)))
             }
-
-            // Top curved glass lens reflection
-            shape.fill(
-                LinearGradient(
-                    colors: [
-                        Color.white.opacity(isDark ? 0.20 : 0.62),
-                        Color.white.opacity(isDark ? 0.03 : 0.12),
-                        Color.clear,
-                        Color.white.opacity(isDark ? 0.05 : 0.18)
-                    ],
-                    startPoint: .top,
-                    endPoint: .bottom
-                )
-            )
         }
-        .clipShape(shape)
         .overlay(
-            // Diagonal refractive specular rim
-            shape.strokeBorder(
-                LinearGradient(
-                    colors: [
-                        Color.white.opacity(isDark ? 0.42 : 0.92),
-                        (tint ?? Color.white).opacity(isDark ? 0.12 : 0.24),
-                        Color.white.opacity(isDark ? 0.22 : 0.58)
-                    ],
-                    startPoint: .topLeading,
-                    endPoint: .bottomTrailing
-                ),
-                lineWidth: 1.0
-            )
-        )
-        .shadow(
-            color: (tint ?? Color.black).opacity(isDark ? 0.24 : 0.08),
-            radius: 12,
-            x: 0,
-            y: 6
+            shape.strokeBorder(AppTheme.border, lineWidth: 1)
         )
     }
 }
 
-// MARK: - Form / List Frosted Row Background
+// MARK: - Form / List Card Row Background
 
 struct LiquidGlassRowBackground: View {
-    @Environment(\.colorScheme) private var colorScheme
-
     var body: some View {
-        let isDark = (colorScheme == .dark)
-        ZStack {
-            Rectangle().fill(.ultraThinMaterial)
-            Rectangle().fill(isDark ? Color.white.opacity(0.04) : Color.white.opacity(0.58))
-        }
+        AppTheme.card
     }
 }
 
-// MARK: - 3D Glowing Liquid Glass Icon Badge
+// MARK: - Soft Tinted Icon Badge (NodePilot SettingsHub style)
 
 struct LiquidGlassIconBadge: View {
     let systemName: String
@@ -187,148 +79,43 @@ struct LiquidGlassIconBadge: View {
     var body: some View {
         let shape = RoundedRectangle(cornerRadius: cornerRadius, style: .continuous)
         ZStack {
-            shape.fill(
-                LinearGradient(
-                    colors: [
-                        color.opacity(0.95),
-                        color.opacity(0.70)
-                    ],
-                    startPoint: .topLeading,
-                    endPoint: .bottomTrailing
-                )
-            )
-
-            // Specular lens highlight
-            shape.fill(
-                LinearGradient(
-                    colors: [
-                        Color.white.opacity(0.45),
-                        Color.white.opacity(0.08),
-                        Color.clear,
-                        Color.white.opacity(0.14)
-                    ],
-                    startPoint: .top,
-                    endPoint: .bottom
-                )
-            )
-
+            shape.fill(color.opacity(0.16))
             Image(systemName: systemName)
                 .font(.system(size: iconSize, weight: .semibold))
-                .foregroundColor(.white)
-                .shadow(color: Color.black.opacity(0.18), radius: 1, x: 0, y: 1)
+                .foregroundStyle(color)
         }
         .frame(width: size, height: size)
-        .clipShape(shape)
-        .overlay(
-            shape.strokeBorder(
-                LinearGradient(
-                    colors: [
-                        Color.white.opacity(0.75),
-                        Color.white.opacity(0.16),
-                        Color.white.opacity(0.40)
-                    ],
-                    startPoint: .topLeading,
-                    endPoint: .bottomTrailing
-                ),
-                lineWidth: 0.85
-            )
-        )
-        .shadow(color: color.opacity(0.32), radius: 5, x: 0, y: 3)
     }
 }
 
-// MARK: - Liquid Glass Primary Action Capsule / Pill Button Surface
+// MARK: - Primary Action Capsule / Pill Button Surface
 
 struct LiquidGlassProminentBackground: View {
     var tint: Color = .accentColor
-    var cornerRadius: CGFloat = 16
+    var cornerRadius: CGFloat = 14
     var isCapsule: Bool = false
 
     var body: some View {
         Group {
             if isCapsule {
-                capsuleBody
+                Capsule().fill(tint)
             } else {
-                roundedBody
+                RoundedRectangle(cornerRadius: cornerRadius, style: .continuous).fill(tint)
             }
         }
-        .shadow(color: tint.opacity(0.34), radius: 10, x: 0, y: 5)
-    }
-
-    private var capsuleBody: some View {
-        ZStack {
-            Capsule().fill(.ultraThinMaterial)
-            Capsule().fill(
-                LinearGradient(
-                    colors: [tint.opacity(0.88), tint.opacity(0.64)],
-                    startPoint: .topLeading,
-                    endPoint: .bottomTrailing
-                )
-            )
-            Capsule().fill(
-                LinearGradient(
-                    colors: [Color.white.opacity(0.40), Color.white.opacity(0.06), Color.clear, Color.white.opacity(0.12)],
-                    startPoint: .top,
-                    endPoint: .bottom
-                )
-            )
-        }
-        .clipShape(Capsule())
-        .overlay(
-            Capsule().strokeBorder(
-                LinearGradient(
-                    colors: [Color.white.opacity(0.82), Color.white.opacity(0.18), Color.white.opacity(0.46)],
-                    startPoint: .topLeading,
-                    endPoint: .bottomTrailing
-                ),
-                lineWidth: 1.0
-            )
-        )
-    }
-
-    private var roundedBody: some View {
-        let shape = RoundedRectangle(cornerRadius: cornerRadius, style: .continuous)
-        return ZStack {
-            shape.fill(.ultraThinMaterial)
-            shape.fill(
-                LinearGradient(
-                    colors: [tint.opacity(0.88), tint.opacity(0.64)],
-                    startPoint: .topLeading,
-                    endPoint: .bottomTrailing
-                )
-            )
-            shape.fill(
-                LinearGradient(
-                    colors: [Color.white.opacity(0.40), Color.white.opacity(0.06), Color.clear, Color.white.opacity(0.12)],
-                    startPoint: .top,
-                    endPoint: .bottom
-                )
-            )
-        }
-        .clipShape(shape)
-        .overlay(
-            shape.strokeBorder(
-                LinearGradient(
-                    colors: [Color.white.opacity(0.82), Color.white.opacity(0.18), Color.white.opacity(0.46)],
-                    startPoint: .topLeading,
-                    endPoint: .bottomTrailing
-                ),
-                lineWidth: 1.0
-            )
-        )
     }
 }
 
 // MARK: - Tactile Spring Press ButtonStyle
 
 struct LiquidGlassPressButtonStyle: ButtonStyle {
-    var scaleAmount: CGFloat = 0.96
+    var scaleAmount: CGFloat = 0.97
 
     func makeBody(configuration: Configuration) -> some View {
         configuration.label
             .scaleEffect(configuration.isPressed ? scaleAmount : 1.0)
-            .brightness(configuration.isPressed ? 0.04 : 0.0)
-            .animation(.spring(response: 0.25, dampingFraction: 0.68), value: configuration.isPressed)
+            .opacity(configuration.isPressed ? 0.88 : 1.0)
+            .animation(.easeOut(duration: 0.16), value: configuration.isPressed)
     }
 }
 
@@ -350,15 +137,14 @@ struct LiquidGlassPulseBeacon: View {
         ZStack {
             if shouldAnimate {
                 Circle()
-                    .stroke(color.opacity(0.55), lineWidth: 1.5)
+                    .stroke(color.opacity(0.5), lineWidth: 1.5)
                     .frame(width: size, height: size)
-                    .scaleEffect(pulse ? 2.4 : 1.0)
-                    .opacity(pulse ? 0.0 : 0.85)
+                    .scaleEffect(pulse ? 2.2 : 1.0)
+                    .opacity(pulse ? 0.0 : 0.8)
             }
             Circle()
                 .fill(color)
                 .frame(width: size, height: size)
-                .shadow(color: color.opacity(0.55), radius: 3, x: 0, y: 0)
         }
         .onAppear {
             updatePulseAnimation(active: shouldAnimate)
@@ -388,7 +174,7 @@ struct LiquidGlassPulseBeacon: View {
     }
 }
 
-// MARK: - Staggered Spring Entrance & Liquid Glass List Modifiers
+// MARK: - Entrance & List Background Modifiers
 
 private struct LiquidGlassAppearModifier: ViewModifier {
     let delay: Double
@@ -397,11 +183,10 @@ private struct LiquidGlassAppearModifier: ViewModifier {
     func body(content: Content) -> some View {
         content
             .opacity(visible ? 1.0 : 0.0)
-            .offset(y: visible ? 0 : 12)
-            .scaleEffect(visible ? 1.0 : 0.98)
+            .offset(y: visible ? 0 : 8)
             .onAppear {
                 guard !visible else { return }
-                withAnimation(.spring(response: 0.46, dampingFraction: 0.80).delay(delay)) {
+                withAnimation(.easeOut(duration: 0.25).delay(delay)) {
                     visible = true
                 }
             }
@@ -414,7 +199,7 @@ private struct LiquidGlassListContainerModifier: ViewModifier {
 
     func body(content: Content) -> some View {
         ZStack {
-            LiquidGlassAmbientBackground(accent: accent, secondaryAccent: secondaryAccent)
+            AppTheme.canvas.ignoresSafeArea()
             scrollStyled(content)
         }
     }
@@ -434,7 +219,7 @@ extension View {
     func liquidGlassCard(
         cornerRadius: CGFloat = 20,
         tint: Color? = nil,
-        tintOpacity: Double = 0.12
+        tintOpacity: Double = 0.0
     ) -> some View {
         self.background(
             LiquidGlassCardSurface(

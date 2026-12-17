@@ -166,47 +166,44 @@ struct SessionsView: View {
 
     var body: some View {
         ZStack {
-            LiquidGlassAmbientBackground(accent: .blue, secondaryAccent: .indigo)
+            AppTheme.canvas.ignoresSafeArea()
 
             if savedSessions.isEmpty {
                 emptyStateView
-                    .transition(.opacity.combined(with: .scale(scale: 0.96)))
+                    .transition(.opacity)
             } else {
                 ScrollView {
-                    VStack(spacing: 16) {
+                    LazyVStack(spacing: 14) {
                         searchBarView
-                            .liquidGlassAppear(delay: 0.02)
                         filterPillsView
-                            .liquidGlassAppear(delay: 0.06)
 
                         if filteredSessions.isEmpty {
                             VStack(spacing: 10) {
-                                LiquidGlassIconBadge(systemName: "magnifyingglass", color: .indigo, size: 46, iconSize: 20, cornerRadius: 14)
+                                Image(systemName: "magnifyingglass")
+                                    .font(.title2)
+                                    .foregroundStyle(.secondary)
                                 Text("No matching devices")
                                     .font(.subheadline.weight(.medium))
-                                    .foregroundColor(.secondary)
+                                    .foregroundStyle(.secondary)
                             }
                             .frame(maxWidth: .infinity)
                             .padding(.vertical, 44)
-                            .liquidGlassCard(cornerRadius: 20)
-                            .transition(.opacity.combined(with: .scale(scale: 0.96)))
+                            .pveCard()
                         } else {
                             if !tailscaleSessions.isEmpty {
                                 deviceGroupSection(titleKey: "Tailscale Network", sessions: tailscaleSessions)
-                                    .transition(.opacity.combined(with: .move(edge: .bottom)))
                             }
                             if !lanSessions.isEmpty {
                                 deviceGroupSection(titleKey: "LAN Devices", sessions: lanSessions)
-                                    .transition(.opacity.combined(with: .move(edge: .bottom)))
                             }
                         }
                     }
                     .padding(.horizontal, 16)
                     .padding(.top, 8)
-                    .padding(.bottom, 32)
-                    .animation(.spring(response: 0.38, dampingFraction: 0.82), value: selectedNetworks)
-                    .animation(.spring(response: 0.38, dampingFraction: 0.82), value: selectedProtocols)
-                    .animation(.spring(response: 0.38, dampingFraction: 0.82), value: layoutMode)
+                    .padding(.bottom, 24)
+                    .animation(.easeInOut(duration: 0.22), value: selectedNetworks)
+                    .animation(.easeInOut(duration: 0.22), value: selectedProtocols)
+                    .animation(.easeInOut(duration: 0.22), value: layoutMode)
                 }
                 .refreshable {
                     await performManualRefresh()
@@ -261,72 +258,47 @@ struct SessionsView: View {
         }
     }
 
-    // MARK: - Subviews (Ferry Apple-Native Minimalist Style)
+    // MARK: - Subviews (NodePilot Unified Style)
 
     private var emptyStateView: some View {
-        VStack(spacing: 16) {
+        VStack(spacing: 18) {
             ZStack {
                 Circle()
-                    .fill(
-                        RadialGradient(
-                            colors: [Color.accentColor.opacity(0.28), Color.clear],
-                            center: .center,
-                            startRadius: 6,
-                            endRadius: 64
-                        )
-                    )
-                    .frame(width: 120, height: 120)
-
-                ZStack {
-                    LiquidGlassCardSurface(cornerRadius: 24, tint: .accentColor, tintOpacity: 0.18)
-                        .frame(width: 82, height: 82)
-                    Image(systemName: "desktopcomputer")
-                        .font(.system(size: 32, weight: .semibold))
-                        .foregroundStyle(
-                            LinearGradient(
-                                colors: [Color.accentColor, Color.indigo],
-                                startPoint: .topLeading,
-                                endPoint: .bottomTrailing
-                            )
-                        )
-                }
+                    .fill(Color.accentColor.opacity(0.14))
+                    .frame(width: 84, height: 84)
+                Image(systemName: "desktopcomputer")
+                    .font(.system(size: 36, weight: .semibold))
+                    .foregroundStyle(Color.accentColor)
             }
 
             Text("No Devices")
-                .font(.system(.title3, design: .rounded).weight(.bold))
+                .font(.title2.bold())
 
             Text("Tap + to add your first Android or VNC device.")
                 .font(.subheadline)
-                .foregroundColor(.secondary)
+                .foregroundStyle(.secondary)
                 .multilineTextAlignment(.center)
                 .padding(.horizontal, 28)
 
             if let onCreateSession = onCreateSession {
                 Button(action: onCreateSession) {
                     Label("Add Device", systemImage: "plus")
-                        .font(.subheadline.weight(.semibold))
-                        .foregroundColor(.white)
-                        .padding(.horizontal, 24)
-                        .padding(.vertical, 12)
-                        .background(LiquidGlassProminentBackground(tint: .accentColor, isCapsule: true))
+                        .font(.headline)
+                        .frame(maxWidth: 240)
+                        .padding(.vertical, 4)
                 }
-                .buttonStyle(LiquidGlassPressButtonStyle())
-                .padding(.top, 4)
+                .buttonStyle(.borderedProminent)
+                .controlSize(.large)
             }
         }
-        .padding(.vertical, 36)
-        .padding(.horizontal, 24)
-        .liquidGlassCard(cornerRadius: 28, tint: .accentColor, tintOpacity: 0.08)
-        .padding(.horizontal, 24)
-        .liquidGlassAppear(delay: 0.05)
+        .padding()
     }
 
     private var searchBarView: some View {
         HStack(spacing: 10) {
             Image(systemName: "magnifyingglass")
-                .font(.system(size: 14, weight: .semibold))
-                .foregroundColor(isSearchFocused ? .accentColor : .secondary)
-                .animation(.easeInOut(duration: 0.2), value: isSearchFocused)
+                .font(.subheadline.weight(.semibold))
+                .foregroundStyle(isSearchFocused ? Color.accentColor : .secondary)
 
             TextField("Search devices, IP or domain", text: $searchText)
                 .font(.subheadline)
@@ -335,66 +307,52 @@ struct SessionsView: View {
                 .focused($isSearchFocused)
 
             if !searchText.isEmpty {
-                Button(action: {
-                    withAnimation(.spring(response: 0.28, dampingFraction: 0.75)) {
-                        searchText = ""
-                    }
-                }) {
+                Button {
+                    searchText = ""
+                } label: {
                     Image(systemName: "xmark.circle.fill")
-                        .font(.system(size: 15))
-                        .foregroundColor(.secondary)
+                        .font(.subheadline)
+                        .foregroundStyle(.secondary)
                 }
-                .transition(.scale.combined(with: .opacity))
             }
         }
         .padding(.horizontal, 14)
         .padding(.vertical, 11)
-        .liquidGlassCard(
-            cornerRadius: 15,
-            tint: isSearchFocused ? .accentColor : nil,
-            tintOpacity: 0.14
+        .background(AppTheme.card, in: RoundedRectangle(cornerRadius: 14, style: .continuous))
+        .overlay(
+            RoundedRectangle(cornerRadius: 14, style: .continuous)
+                .stroke(isSearchFocused ? Color.accentColor.opacity(0.55) : AppTheme.border, lineWidth: 1)
         )
-        .animation(.easeInOut(duration: 0.22), value: isSearchFocused)
     }
 
     private var filterPillsView: some View {
         ScrollView(.horizontal, showsIndicators: false) {
             HStack(spacing: 8) {
-                // 网络类型筛选框：Tailscale / WLAN（默认都不选 = 全部，支持多选、再点取消）
-                HStack(spacing: 3) {
-                    ForEach(DeviceNetworkFilter.allCases) { net in
-                        let isSelected = selectedNetworks.contains(net)
-                        filterChip(title: net.rawValue, isSelected: isSelected, tint: .accentColor) {
-                            withAnimation(.spring(response: 0.32, dampingFraction: 0.78)) {
-                                if isSelected {
-                                    selectedNetworks.remove(net)
-                                } else {
-                                    selectedNetworks.insert(net)
-                                }
-                            }
+                ForEach(DeviceNetworkFilter.allCases) { net in
+                    let isSelected = selectedNetworks.contains(net)
+                    filterChip(title: net.rawValue, isSelected: isSelected, tint: .accentColor) {
+                        if isSelected {
+                            selectedNetworks.remove(net)
+                        } else {
+                            selectedNetworks.insert(net)
                         }
                     }
                 }
-                .padding(3)
-                .background(LiquidGlassCardSurface(cornerRadius: 12, tint: nil, tintOpacity: 0))
 
-                // 协议类型筛选框：ADB / VNC / RDP / SSH（默认都不选 = 全部，支持多选、再点取消）
-                HStack(spacing: 3) {
-                    ForEach(DeviceProtocolFilter.allCases) { proto in
-                        let isSelected = selectedProtocols.contains(proto)
-                        filterChip(title: proto.rawValue, isSelected: isSelected, tint: proto.activeTint) {
-                            withAnimation(.spring(response: 0.32, dampingFraction: 0.78)) {
-                                if isSelected {
-                                    selectedProtocols.remove(proto)
-                                } else {
-                                    selectedProtocols.insert(proto)
-                                }
-                            }
+                Divider()
+                    .frame(height: 18)
+                    .padding(.horizontal, 2)
+
+                ForEach(DeviceProtocolFilter.allCases) { proto in
+                    let isSelected = selectedProtocols.contains(proto)
+                    filterChip(title: proto.rawValue, isSelected: isSelected, tint: proto.activeTint) {
+                        if isSelected {
+                            selectedProtocols.remove(proto)
+                        } else {
+                            selectedProtocols.insert(proto)
                         }
                     }
                 }
-                .padding(3)
-                .background(LiquidGlassCardSurface(cornerRadius: 12, tint: nil, tintOpacity: 0))
             }
             .padding(.vertical, 2)
         }
@@ -404,16 +362,18 @@ struct SessionsView: View {
         Button(action: action) {
             Text(title)
                 .font(.caption.weight(.semibold))
-                .foregroundColor(isSelected ? .white : .primary.opacity(0.76))
-                .padding(.horizontal, 10)
-                .padding(.vertical, 6)
+                .foregroundStyle(isSelected ? .white : .secondary)
+                .padding(.horizontal, 13)
+                .padding(.vertical, 7)
                 .background(
-                    RoundedRectangle(cornerRadius: 9, style: .continuous)
-                        .fill(isSelected ? tint : Color.clear)
+                    isSelected ? tint : AppTheme.card,
+                    in: Capsule()
                 )
-                .contentShape(RoundedRectangle(cornerRadius: 9, style: .continuous))
+                .overlay(
+                    Capsule()
+                        .stroke(isSelected ? Color.clear : AppTheme.border, lineWidth: 1)
+                )
         }
-        .buttonStyle(LiquidGlassPressButtonStyle(scaleAmount: 0.94))
     }
 
     @ViewBuilder
@@ -421,20 +381,20 @@ struct SessionsView: View {
         VStack(alignment: .leading, spacing: 10) {
             HStack {
                 Text(LocalizedStringKey(titleKey))
-                    .font(.footnote.weight(.semibold))
-                    .foregroundColor(.secondary)
+                    .font(.subheadline.weight(.bold))
+                    .foregroundStyle(.secondary)
                 Spacer()
                 Text("\(sessions.count)")
-                    .font(.caption.monospacedDigit())
-                    .foregroundColor(Color(.tertiaryLabel))
+                    .font(.caption.weight(.semibold).monospacedDigit())
+                    .foregroundStyle(.secondary)
             }
-            .padding(.horizontal, 4)
+            .padding(.horizontal, 2)
+            .padding(.top, 4)
 
             if layoutMode == "grid" {
                 LazyVGrid(columns: gridColumns, spacing: 12) {
-                    ForEach(Array(sessions.enumerated()), id: \.element.id) { index, session in
+                    ForEach(sessions) { session in
                         deviceGridCard(for: session)
-                            .liquidGlassAppear(delay: min(0.24, Double(index) * 0.04))
                     }
                 }
             } else {
@@ -443,13 +403,15 @@ struct SessionsView: View {
                         deviceListRow(for: session)
                         if index < sessions.count - 1 {
                             Divider()
-                                .opacity(0.45)
                                 .padding(.leading, 66)
                         }
                     }
                 }
-                .liquidGlassCard(cornerRadius: 20)
-                .liquidGlassAppear(delay: 0.06)
+                .background(AppTheme.card, in: RoundedRectangle(cornerRadius: 18, style: .continuous))
+                .overlay(
+                    RoundedRectangle(cornerRadius: 18, style: .continuous)
+                        .stroke(AppTheme.border, lineWidth: 1)
+                )
             }
         }
     }
@@ -499,7 +461,6 @@ struct SessionsView: View {
                     }
 
                     Divider()
-                        .opacity(0.45)
 
                     HStack {
                         compactLatencyBadge(for: session)
@@ -513,10 +474,9 @@ struct SessionsView: View {
                             .clipShape(Capsule())
                     }
                 }
-                .padding(14)
-                .liquidGlassCard(cornerRadius: 20, tint: accent, tintOpacity: 0.10)
+                .pveCard(padding: 14, cornerRadius: 18)
             }
-            .buttonStyle(LiquidGlassPressButtonStyle(scaleAmount: 0.965))
+            .buttonStyle(.plain)
             .contextMenu {
                 sessionMenuItems(for: session)
             }
@@ -590,14 +550,9 @@ struct SessionsView: View {
         } label: {
             Image(systemName: "ellipsis")
                 .font(.system(size: 13, weight: .semibold))
-                .foregroundColor(.primary.opacity(0.70))
+                .foregroundStyle(.secondary)
                 .frame(width: 28, height: 28)
-                .background(.ultraThinMaterial)
-                .clipShape(Circle())
-                .overlay(
-                    Circle()
-                        .strokeBorder(Color.white.opacity(0.35), lineWidth: 0.6)
-                )
+                .background(AppTheme.cardElevated, in: Circle())
         }
     }
 

@@ -76,11 +76,11 @@ struct WorkspaceSwitcherButton: View {
                     .foregroundStyle(.secondary)
             }
             .padding(.horizontal, compact ? 10 : 12)
-            .padding(.vertical, compact ? 6 : 7)
-            .background(.ultraThinMaterial, in: Capsule())
+            .padding(.vertical, compact ? 5.5 : 6.5)
+            .background(AppTheme.cardElevated, in: Capsule())
             .overlay(
                 Capsule()
-                    .strokeBorder(Color.primary.opacity(0.10), lineWidth: 0.75)
+                    .strokeBorder(AppTheme.border, lineWidth: 1)
             )
         }
         .accessibilityLabel("切换工作区，当前：\(current.name)")
