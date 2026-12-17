@@ -180,14 +180,20 @@ final class DemoClusterStore: @unchecked Sendable {
         lock.lock()
         defer { lock.unlock() }
         let n = nodes.first(where: { $0.node == node })
+        let defaultUsed: Int64 = 24 * 1024 * 1024 * 1024
+        let defaultTotal: Int64 = 100 * 1024 * 1024 * 1024
+        let usedDisk: Int64 = n?.disk ?? defaultUsed
+        let totalDisk: Int64 = n?.maxDisk ?? defaultTotal
+        let cpuInfo: [String: Any] = ["model": "AMD Ryzen 9 7950X 16-Core Processor"]
+        let rootfs: [String: Any] = [
+            "used": usedDisk,
+            "total": totalDisk
+        ]
         return [
             "pveversion": "pve-manager/8.3.2/3e76eec21c4a14a7 (Demo Mode)",
             "kversion": "Linux 6.8.12-5-pve #1 SMP PREEMPT_DYNAMIC",
-            "cpuinfo": ["model": "AMD Ryzen 9 7950X 16-Core Processor"],
-            "rootfs": [
-                "used": n?.disk ?? (24 * 1024 * 1024 * 1024),
-                "total": n?.maxDisk ?? (100 * 1024 * 1024 * 1024)
-            ]
+            "cpuinfo": cpuInfo,
+            "rootfs": rootfs
         ]
     }
 
@@ -343,10 +349,15 @@ final class DemoClusterStore: @unchecked Sendable {
         defer { lock.unlock() }
         if let existing = configs[vmid] { return existing }
         let g = guests.first(where: { $0.vmid == vmid })
+        let defaultMemBytes: Int64 = 2 * 1024 * 1024 * 1024
+        let maxMemBytes: Int64 = g?.maxMem ?? defaultMemBytes
+        let memMB = Int(maxMemBytes / (1024 * 1024))
+        let hostname = g?.name ?? "ct-\(vmid)"
+        let cores = g?.cpus ?? 2
         return [
-            "hostname": g?.name ?? "ct-\(vmid)",
-            "cores": g?.cpus ?? 2,
-            "memory": Int((g?.maxMem ?? 2 * 1024 * 1024 * 1024) / (1024 * 1024)),
+            "hostname": hostname,
+            "cores": cores,
+            "memory": memMB,
             "rootfs": "nvme-zfs:subvol-\(vmid)-disk-0,size=40G",
             "net0": "name=eth0,bridge=vmbr0,ip=dhcp"
         ]
