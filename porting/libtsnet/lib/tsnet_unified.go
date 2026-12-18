@@ -318,8 +318,29 @@ func (f *TSNetForwarder) LogoutUnified(ctx context.Context) error {
 	return nil
 }
 
+// HasActiveTunnels reports whether any LinkDesk port-forwards or SOCKS5 proxy are live.
+func (f *TSNetForwarder) HasActiveTunnels() bool {
+	f.mutex.RLock()
+	hasForwards := len(f.forwards) > 0
+	f.mutex.RUnlock()
+	if hasForwards {
+		return true
+	}
+	f.socks5Mu.Lock()
+	hasSocks := f.socks5Listener != nil
+	f.socks5Mu.Unlock()
+	return hasSocks
+}
+
 // EnsureOnline wakes or restarts the shared node (e.g. when returning from iOS background).
 func (f *TSNetForwarder) EnsureOnline(ctx context.Context) UnifiedStatus {
+	return f.EnsureOnlineWithOptions(ctx, false)
+}
+
+// EnsureOnlineWithOptions wakes the shared node and, when forceReconnectIfIdle is true
+// (e.g. returning from iOS background suspension where sockets may have been reclaimed),
+// cleanly rebinds the tsnet.Server if there are no active LinkDesk tunnels.
+func (f *TSNetForwarder) EnsureOnlineWithOptions(ctx context.Context, forceReconnectIfIdle bool) UnifiedStatus {
 	f.mutex.RLock()
 	srv := f.server
 	hostname := f.hostname
@@ -330,7 +351,41 @@ func (f *TSNetForwarder) EnsureOnline(ctx context.Context) UnifiedStatus {
 	dir := f.getStateDir()
 	f.mutex.RUnlock()
 
-	if srv == nil && (authKey != "" || hasSavedTailscaleState(dir)) {
+	canStart := authKey != "" || hasSavedTailscaleState(dir)
+	if srv == nil {
+		if canStart {
+			accept := acceptRoutes
+			_ = f.StartUnified(UnifiedStartConfig{
+				Hostname:     hostname,
+				AuthKey:      authKey,
+				ControlURL:   controlURL,
+				StateDir:     dir,
+				Ephemeral:    ephemeral,
+				AcceptRoutes: &accept,
+			})
+		}
+		return f.UnifiedStatus(ctx)
+	}
+
+	// Check current backend state with a short timeout.
+	_, state := f.quickBackendState(ctx)
+	if state == "NeedsLogin" || state == "NeedsMachineAuth" {
+		return f.UnifiedStatus(ctx)
+	}
+
+	// Never interrupt a node that is already booting (Starting/NoState) unless
+	// the caller explicitly requested a background-wake rebind while idle.
+	if !forceReconnectIfIdle && (state == "Running" || state == "Starting" || state == "NoState") {
+		return f.UnifiedStatus(ctx)
+	}
+
+	shouldReconnect := state == "Stopped" || (forceReconnectIfIdle && !f.HasActiveTunnels())
+	if shouldReconnect && canStart {
+		log.Printf("[UnifiedTSNet] Foreground wake rebinding shared tsnet node (prevState=%s forceIdle=%v)", state, forceReconnectIfIdle)
+		f.connectMu.Lock()
+		f.stopServerLocked()
+		f.connectMu.Unlock()
+
 		accept := acceptRoutes
 		_ = f.StartUnified(UnifiedStartConfig{
 			Hostname:     hostname,

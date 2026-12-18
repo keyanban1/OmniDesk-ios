@@ -34,6 +34,8 @@ struct OmniDeskApp: App {
 
     @AppStorage("app_appearance") private var appearanceRaw: String = AppAppearance.system.rawValue
     @State private var showLaunchSplash: Bool
+    @State private var enteredBackgroundAt: Date?
+    @State private var tailscaleWasActiveBeforeBackground: Bool = false
 
     private var preferredScheme: ColorScheme? {
         (AppAppearance(rawValue: appearanceRaw) ?? .system).colorScheme
@@ -92,6 +94,8 @@ struct OmniDeskApp: App {
             .onChange(of: scenePhase) { newPhase in
                 switch newPhase {
                 case .background:
+                    enteredBackgroundAt = Date()
+                    tailscaleWasActiveBeforeBackground = tailscaleStore.isStarted || tailscaleStore.isRunning
                     if workspaceManager.isMounted(.nodePilot) {
                         pveAppState.handleDidEnterBackground()
                     }
@@ -100,9 +104,20 @@ struct OmniDeskApp: App {
                     if appSettings.loggingEnabled {
                         logManager.startLogging()
                     }
+                    let bgAt = enteredBackgroundAt
+                    let wasBg = (bgAt != nil)
+                    let bgDuration = bgAt.map { Date().timeIntervalSince($0) } ?? 0
+                    let wasTsActive = tailscaleWasActiveBeforeBackground
+                    enteredBackgroundAt = nil
+                    tailscaleWasActiveBeforeBackground = false
+
                     Task {
                         try? BridgeClient.shared.ensureRunning()
-                        await tailscaleStore.wakeOnForeground()
+                        await tailscaleStore.wakeOnForeground(
+                            wasBackgrounded: wasBg,
+                            backgroundDuration: bgDuration,
+                            wasActiveBeforeBackground: wasTsActive
+                        )
                         if workspaceManager.isMounted(.nodePilot) {
                             await pveAppState.handleForegroundResume()
                         }

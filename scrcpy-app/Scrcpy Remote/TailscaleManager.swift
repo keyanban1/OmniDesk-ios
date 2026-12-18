@@ -176,21 +176,16 @@ class TailscaleManager {
             return true
         }()
 
-        // Never invoke Go CGO synchronously on the main thread when returning to foreground.
-        // Also avoid eagerly force-reconnecting tsnet while idle on foreground wake: iOS network
-        // interfaces may still be waking up, and unnecessary reconnects waste battery. Instead,
-        // mark needsReconnectAfterBackground so the next Tailscale session or settings check
-        // cleanly refreshes the existing node state once the network is ready.
+        // UnifiedTailscaleStore handles foreground wake & rebind for the shared node;
+        // refresh LinkDesk's cached UI snapshot once the background queue runs.
         DispatchQueue.global(qos: .utility).async { [weak self] in
             guard let self = self else { return }
-            if wasBackgrounded && self.isStarted() {
+            if wasBackgrounded && self.isStarted() && !self.isConnected() {
                 self.stateLock.lock()
                 self.needsReconnectAfterBackground = true
                 self.stateLock.unlock()
-                print("[TailscaleManager] Returned from background while tsnet started; deferred reconnect until needed")
             }
             self.refreshCachedStatusFromGo()
-            self.notifyStatusChanged()
         }
     }
 

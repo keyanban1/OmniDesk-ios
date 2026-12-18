@@ -100,11 +100,7 @@ final class AppState: ObservableObject {
         } catch {
             AppLogger.shared.error("lifecycle", "Failed to recover bridge listener on resume: \(error.localizedDescription)")
         }
-        if tsStatus.started {
-            if let st = try? await bridge.wakeTailscale() {
-                applyTailscaleStatus(st)
-            }
-        }
+        applyTailscaleStatus(UnifiedTailscaleStore.shared.status)
         guard !isDemoMode, activeServer != nil, !isConnecting else { return }
         if snapshot == nil || routeState.mode == .auto {
             await reprobeRoutes()

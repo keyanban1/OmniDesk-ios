@@ -200,6 +200,15 @@ func tsnet_reconnect_async() {
 //
 //export tsnet_get_connect_status
 func tsnet_get_connect_status() C.int {
+	if !tsnetForwarder.IsStarted() {
+		stateMu.RLock()
+		status := connectStatus
+		stateMu.RUnlock()
+		if status == 1 {
+			return 0
+		}
+		return C.int(status)
+	}
 	stateMu.RLock()
 	status := connectStatus
 	stateMu.RUnlock()

@@ -34,6 +34,7 @@ final class UnifiedTailscaleStore: ObservableObject {
 
     private var pollTask: Task<Void, Never>?
     private var hasBootstrapped = false
+    private var userStoppedExplicitly = false
 
     private init() {
         let ud = UserDefaults.standard
@@ -54,7 +55,8 @@ final class UnifiedTailscaleStore: ObservableObject {
 
         self.controlUrl = ud.string(forKey: "ts_control_url") ?? ""
         self.acceptRoutes = (ud.object(forKey: "ts_accept_routes") as? Bool) ?? true
-        self.autoStart = (ud.object(forKey: "ts_auto_start") as? Bool) ?? !resolvedAuthKey.isEmpty
+        let hasSaved = tsnet_has_saved_state() != 0
+        self.autoStart = (ud.object(forKey: "ts_auto_start") as? Bool) ?? (!resolvedAuthKey.isEmpty || hasSaved)
 
         self.oauthClientID = ud.string(forKey: "settings.tailscale.oauth_client_id") ?? ""
         self.oauthClientSecret = ud.string(forKey: "settings.tailscale.oauth_client_secret") ?? ""
@@ -141,6 +143,10 @@ final class UnifiedTailscaleStore: ObservableObject {
     }
 
     func startNode() async {
+        userStoppedExplicitly = false
+        if UserDefaults.standard.object(forKey: "ts_auto_start") == nil {
+            autoStart = true
+        }
         saveSettings()
         isBusy = true
         defer { isBusy = false }
@@ -162,6 +168,7 @@ final class UnifiedTailscaleStore: ObservableObject {
     }
 
     func stopNode() async {
+        userStoppedExplicitly = true
         pollTask?.cancel()
         isBusy = true
         defer { isBusy = false }
@@ -177,6 +184,7 @@ final class UnifiedTailscaleStore: ObservableObject {
     }
 
     func logoutNode() async {
+        userStoppedExplicitly = true
         pollTask?.cancel()
         isBusy = true
         defer { isBusy = false }
@@ -205,12 +213,36 @@ final class UnifiedTailscaleStore: ObservableObject {
         }
     }
 
-    func wakeOnForeground() async {
+    func wakeOnForeground(
+        wasBackgrounded: Bool = true,
+        backgroundDuration: TimeInterval = 0,
+        wasActiveBeforeBackground: Bool = false
+    ) async {
+        try? BridgeClient.shared.ensureRunning()
         guard BridgeClient.shared.isStarted else { return }
-        if status.started {
-            if let st = try? await BridgeClient.shared.wakeTailscale() {
+
+        if userStoppedExplicitly {
+            await refreshStatus(silent: true)
+            return
+        }
+
+        let hasCredentials = !authKey.isEmpty || tsnet_has_saved_state() != 0
+        let shouldAutoConnect = status.started || wasActiveBeforeBackground || (autoStart && hasCredentials)
+
+        if shouldAutoConnect && hasCredentials {
+            if !status.started {
+                await startNode()
+                return
+            }
+
+            // If returning after iOS background suspension (> 2s), rebind idle tsnet sockets
+            // cleanly so WireGuard/DERP reconnects immediately instead of hanging on stale FDs.
+            let shouldRebindIfIdle = wasBackgrounded && backgroundDuration >= 2.0
+            if let st = try? await BridgeClient.shared.wakeTailscale(forceReconnectIfIdle: shouldRebindIfIdle) {
                 applyStatus(st)
                 startPolling()
+            } else {
+                await startNode()
             }
         } else {
             await refreshStatus(silent: true)
@@ -305,7 +337,7 @@ final class UnifiedTailscaleStore: ObservableObject {
         pollTask = Task {
             while !Task.isCancelled {
                 let fast = !status.isRunning
-                try? await Task.sleep(nanoseconds: fast ? 1_200_000_000 : 15_000_000_000)
+                try? await Task.sleep(nanoseconds: fast ? 600_000_000 : 15_000_000_000)
                 if Task.isCancelled { break }
                 await refreshStatus(silent: true)
                 if !status.started { break }

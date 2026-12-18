@@ -146,8 +146,12 @@ final class BridgeClient {
         return try await requestJSON(method: "POST", path: "/_bridge/ts/logout")
     }
 
-    func wakeTailscale() async throws -> TsStatus {
-        try await requestJSON(method: "POST", path: "/_bridge/ts/wake")
+    func wakeTailscale(forceReconnectIfIdle: Bool = false) async throws -> TsStatus {
+        try await requestJSON(
+            method: "POST",
+            path: "/_bridge/ts/wake",
+            body: ["forceReconnectIfIdle": forceReconnectIfIdle]
+        )
     }
 
     func fetchTailscaleStatus() async throws -> TsStatus {

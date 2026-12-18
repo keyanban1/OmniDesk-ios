@@ -481,7 +481,13 @@ func (s *BridgeServer) handleTSWake(w http.ResponseWriter, r *http.Request) {
 		writeJSON(w, http.StatusMethodNotAllowed, map[string]any{"error": "POST required"})
 		return
 	}
-	writeJSON(w, http.StatusOK, s.tsMgr.EnsureOnline(r.Context()))
+	var payload struct {
+		ForceReconnectIfIdle bool `json:"forceReconnectIfIdle"`
+	}
+	if r.Body != nil {
+		_ = json.NewDecoder(r.Body).Decode(&payload)
+	}
+	writeJSON(w, http.StatusOK, s.tsMgr.EnsureOnlineWithOptions(r.Context(), payload.ForceReconnectIfIdle))
 }
 
 func (s *BridgeServer) handleTargetConfigure(w http.ResponseWriter, r *http.Request) {

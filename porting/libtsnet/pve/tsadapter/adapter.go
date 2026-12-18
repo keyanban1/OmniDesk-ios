@@ -32,6 +32,7 @@ type Controller interface {
 	Logout(ctx context.Context) error
 	Status(ctx context.Context) Status
 	EnsureOnline(ctx context.Context) Status
+	EnsureOnlineWithOptions(ctx context.Context, forceReconnectIfIdle bool) Status
 	IsStarting() bool
 	WaitUntilRunning(ctx context.Context) bool
 }
@@ -95,6 +96,10 @@ func (c *SharedController) Status(ctx context.Context) Status {
 
 func (c *SharedController) EnsureOnline(ctx context.Context) Status {
 	return c.fwd.EnsureOnline(ctx)
+}
+
+func (c *SharedController) EnsureOnlineWithOptions(ctx context.Context, forceReconnectIfIdle bool) Status {
+	return c.fwd.EnsureOnlineWithOptions(ctx, forceReconnectIfIdle)
 }
 
 func (c *SharedController) DialContext(ctx context.Context, network, address string) (net.Conn, error) {

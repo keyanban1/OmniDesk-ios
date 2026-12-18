@@ -46,6 +46,16 @@ func TestUnifiedStateDetectionAndControlURL(t *testing.T) {
 		t.Fatalf("expected HasSavedState()=true once non-empty tailscaled.state exists")
 	}
 
+	// HasActiveTunnels is false on a fresh forwarder and true when a forward exists.
+	if fwd.HasActiveTunnels() {
+		t.Fatalf("expected HasActiveTunnels()=false initially")
+	}
+	fwd.forwards["100.64.0.1:8006->18006"] = &ForwardInfo{Cancel: func() {}}
+	if !fwd.HasActiveTunnels() {
+		t.Fatalf("expected HasActiveTunnels()=true when forward is registered")
+	}
+	delete(fwd.forwards, "100.64.0.1:8006->18006")
+
 	// DialContext must return a clear error while stopped.
 	if _, err := fwd.DialContext(context.Background(), "tcp", "100.64.0.1:8006"); err == nil {
 		t.Fatalf("expected DialContext error when server is stopped")
