@@ -5,11 +5,11 @@ import Network
 import QuickLook
 
 struct ProxyWebRootView: View {
-    private enum Section: Hashable { case browse, profiles, downloads }
+    private enum ProxyWebSection: Hashable { case browse, profiles, downloads }
 
     @StateObject private var store = ProxyWebStore.shared
     @StateObject private var browser = ProxyWebBrowserModel()
-    @State private var selectedSection: Section = .browse
+    @State private var selectedSection: ProxyWebSection = .browse
     @State private var editingProfile: ProxyProfile?
     @State private var showProfileEditor = false
     @State private var previewURL: URL?
@@ -221,7 +221,7 @@ struct ProxyWebRootView: View {
             Button { selectedSection = .downloads } label: {
                 VStack(alignment: .leading, spacing: 7) {
                     HStack(spacing: 8) {
-                        Image(systemName: "arrow.down.circle.fill").foregroundStyle(.accent)
+                        Image(systemName: "arrow.down.circle.fill").foregroundStyle(Color.accentColor)
                         Text(download.fileName).font(.subheadline.weight(.semibold)).lineLimit(1)
                         Spacer()
                         Text("\(Int(download.progressFraction * 100))%").font(.caption.monospacedDigit().weight(.bold))
