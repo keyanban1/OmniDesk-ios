@@ -97,7 +97,7 @@ struct ProxyWebRootView: View {
 
             HStack(spacing: 6) {
                 Circle().fill(store.relayState?.listening == true ? .green : .orange).frame(width: 8, height: 8)
-                Text(browser.proxyWarning ?? store.statusMessage).font(.caption).foregroundStyle(browser.proxyWarning == nil ? .secondary : .orange).lineLimit(1)
+                Text(browser.proxyWarning ?? store.statusMessage).font(.caption).foregroundStyle(browser.proxyWarning == nil ? Color.secondary : Color.orange).lineLimit(1)
                 Spacer()
                 if let profile = store.selectedProfile { Text(profile.name).font(.caption.weight(.semibold)).lineLimit(1) }
             }.padding(.horizontal)
