@@ -17,6 +17,7 @@ import (
 	"strings"
 	"sync"
 	"time"
+	"unicode"
 
 	"me.wsen.scrcpy-tsnet/pve/applog"
 	"me.wsen.scrcpy-tsnet/pve/tsadapter"
@@ -875,6 +876,9 @@ func normalizeConfig(cfg RelayConfig) (RelayConfig, error) {
 	if mode != ModeBuiltin {
 		if host == "" {
 			return cfg, errors.New("代理服务器地址不能为空")
+		}
+		if strings.IndexFunc(host, func(r rune) bool { return unicode.IsControl(r) || unicode.IsSpace(r) }) >= 0 {
+			return cfg, errors.New("代理服务器地址不能包含空白或控制字符")
 		}
 		if port <= 0 || port > 65535 {
 			return cfg, errors.New("代理端口必须在 1–65535 之间")

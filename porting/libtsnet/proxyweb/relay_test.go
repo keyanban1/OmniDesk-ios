@@ -386,6 +386,9 @@ func TestRelayRejectsInvalidConfig(t *testing.T) {
 	if _, err := relay.Configure(RelayConfig{Mode: ModeHTTP, Host: "1.2.3.4", Port: 70000}); err == nil {
 		t.Fatalf("expected invalid port error")
 	}
+	if _, err := relay.Configure(RelayConfig{Mode: ModeHTTP, Host: "proxy.example\r\nX-Injected: true", Port: 3128}); err == nil {
+		t.Fatalf("expected control-character host error")
+	}
 	if _, err := relay.Configure(RelayConfig{Mode: "ftp", Host: "1.2.3.4", Port: 80}); err == nil {
 		t.Fatalf("expected unsupported mode error")
 	}
