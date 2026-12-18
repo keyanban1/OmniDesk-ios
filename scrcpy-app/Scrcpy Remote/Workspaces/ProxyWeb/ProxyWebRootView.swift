@@ -66,6 +66,39 @@ struct ProxyWebRootView: View {
 
     private var profilesTab: some View {
         List {
+            Section {
+                Button {
+                    editingProfile = nil
+                    showProfileEditor = true
+                } label: {
+                    Label("新建代理配置", systemImage: "plus.circle.fill")
+                        .font(.headline)
+                        .frame(maxWidth: .infinity)
+                }
+                .buttonStyle(.borderedProminent)
+                .listRowBackground(Color.clear)
+            }
+
+            if store.profiles.isEmpty {
+                Section {
+                    VStack(spacing: 12) {
+                        Image(systemName: "network.slash")
+                            .font(.system(size: 38))
+                            .foregroundStyle(.secondary)
+                        Text("暂无代理配置")
+                            .font(.headline)
+                        Text("新建代理，或恢复内置直连配置。")
+                            .font(.caption)
+                            .foregroundStyle(.secondary)
+                        Button("恢复内置配置") { store.restoreBuiltins() }
+                            .buttonStyle(.bordered)
+                    }
+                    .frame(maxWidth: .infinity)
+                    .padding(.vertical, 18)
+                    .listRowBackground(Color.clear)
+                }
+            }
+
             ForEach(store.profiles) { profile in
                 HStack {
                     Button {

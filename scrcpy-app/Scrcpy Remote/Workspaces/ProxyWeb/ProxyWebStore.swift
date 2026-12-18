@@ -37,6 +37,7 @@ final class ProxyWebStore: ObservableObject {
     func persist() {
         if let data = try? JSONEncoder().encode(profiles) { UserDefaults.standard.set(data, forKey: profilesKey) }
         if let id = selectedProfileID { UserDefaults.standard.set(id.uuidString, forKey: selectedKey) }
+        else { UserDefaults.standard.removeObject(forKey: selectedKey) }
     }
 
     func savePassword(_ password: String, for profile: ProxyProfile) { KeychainStore.save(password, account: "proxyweb.password.\(profile.id.uuidString)") }
@@ -52,6 +53,19 @@ final class ProxyWebStore: ObservableObject {
         profiles.removeAll(where: { $0.id == profile.id })
         KeychainStore.delete(account: "proxyweb.password.\(profile.id.uuidString)")
         if selectedProfileID == profile.id { selectedProfileID = profiles.first?.id }
+        persist()
+    }
+
+    func restoreBuiltins() {
+        let builtins = [
+            ProxyProfile(name: "内置自动", mode: .builtin, transport: .auto, host: "", port: 0),
+            ProxyProfile(name: "内置直连", mode: .builtin, transport: .direct, host: "", port: 0),
+            ProxyProfile(name: "内置 Tailscale", mode: .builtin, transport: .tailscale, host: "", port: 0)
+        ]
+        for profile in builtins where !profiles.contains(where: { $0.mode == profile.mode && $0.transport == profile.transport }) {
+            profiles.append(profile)
+        }
+        selectedProfileID = profiles.first?.id
         persist()
     }
 
