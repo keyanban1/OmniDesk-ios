@@ -70,6 +70,8 @@ final class WorkspaceManager: ObservableObject {
             initial = .linkDesk
         case .nodePilot:
             initial = .nodePilot
+        case .proxyWeb:
+            initial = .proxyWeb
         }
 
         self.activeWorkspace = initial

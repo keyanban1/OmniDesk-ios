@@ -27,10 +27,18 @@
 	<array>
 		<string>audio</string>
 	</array>
+	<key>UIFileSharingEnabled</key>
+	<true/>
+	<key>LSSupportsOpeningDocumentsInPlace</key>
+	<true/>
+	<key>NSPhotoLibraryUsageDescription</key>
+	<string>ProxyWeb needs photo library access so you can upload and save images from web pages.</string>
+	<key>NSPhotoLibraryAddUsageDescription</key>
+	<string>ProxyWeb saves downloaded images to your photo library when you choose to save them.</string>
 	<key>UIDeviceFamily</key>
 	<array>
-		<string>1</string>
-		<string>2</string>
+		<integer>1</integer>
+		<integer>2</integer>
 	</array>
 	<key>UILaunchScreen</key>
 	<dict>

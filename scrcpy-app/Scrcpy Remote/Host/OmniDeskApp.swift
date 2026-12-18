@@ -113,6 +113,9 @@ struct OmniDeskApp: App {
 
                     Task {
                         try? BridgeClient.shared.ensureRunning()
+                        if let profile = ProxyWebStore.shared.selectedProfile {
+                            await ProxyWebStore.shared.configure(profile)
+                        }
                         await tailscaleStore.wakeOnForeground(
                             wasBackgrounded: wasBg,
                             backgroundDuration: bgDuration,

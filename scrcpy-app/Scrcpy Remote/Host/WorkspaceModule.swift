@@ -13,6 +13,7 @@ import SwiftUI
 enum WorkspaceID: String, CaseIterable, Identifiable, Codable {
     case linkDesk = "linkdesk"
     case nodePilot = "nodepilot"
+    case proxyWeb = "proxyweb"
 
     var id: String { rawValue }
 }
@@ -22,6 +23,7 @@ enum WorkspaceLaunchBehavior: String, CaseIterable, Identifiable, Codable {
     case rememberLast = "remember_last"
     case linkDesk = "linkdesk"
     case nodePilot = "nodepilot"
+    case proxyWeb = "proxyweb"
 
     var id: String { rawValue }
 
@@ -33,6 +35,8 @@ enum WorkspaceLaunchBehavior: String, CaseIterable, Identifiable, Codable {
             return "始终启动到 LinkDesk（远程控制）"
         case .nodePilot:
             return "始终启动到 NodePilot（PVE 集群）"
+        case .proxyWeb:
+            return "始终启动到 ProxyWeb（代理网页）"
         }
     }
 }
@@ -90,7 +94,20 @@ struct NodePilotWorkspaceDescriptor: WorkspaceDescriptor {
     }
 }
 
-/// Concrete type-erased wrapper so SwiftUI `ForEach` works cleanly across all Swift versions.
+struct ProxyWebWorkspaceDescriptor: WorkspaceDescriptor {
+    let id: WorkspaceID = .proxyWeb
+    let name: String = "ProxyWeb"
+    let shortName: String = "代理网页"
+    let subtitle: String = "代理浏览 · SOCKS5 · HTTP · HTTPS"
+    let systemImage: String = "network"
+    let accentColor: Color = .teal
+
+    @MainActor
+    func makeRootView() -> AnyView {
+        AnyView(ProxyWebRootView())
+    }
+}
+
 struct AnyWorkspaceDescriptor: Identifiable {
     let id: WorkspaceID
     let name: String
@@ -123,7 +140,8 @@ enum WorkspaceRegistry {
     static func defaultWorkspaces() -> [AnyWorkspaceDescriptor] {
         [
             AnyWorkspaceDescriptor(LinkDeskWorkspaceDescriptor()),
-            AnyWorkspaceDescriptor(NodePilotWorkspaceDescriptor())
+            AnyWorkspaceDescriptor(NodePilotWorkspaceDescriptor()),
+            AnyWorkspaceDescriptor(ProxyWebWorkspaceDescriptor())
         ]
     }
 }

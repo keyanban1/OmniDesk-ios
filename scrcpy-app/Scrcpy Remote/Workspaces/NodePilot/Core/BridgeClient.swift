@@ -220,6 +220,20 @@ final class BridgeClient {
         try await requestJSON(method: "GET", path: "/_bridge/route/state")
     }
 
+    // MARK: - ProxyWeb
+
+    func configureProxyWeb(_ body: [String: Any]) async throws -> ProxyRelayState {
+        try await requestJSON(method: "POST", path: "/_bridge/proxyweb/configure", body: body)
+    }
+
+    func fetchProxyWebState() async throws -> ProxyRelayState {
+        try await requestJSON(method: "GET", path: "/_bridge/proxyweb/state")
+    }
+
+    func testProxyWeb(_ body: [String: Any]) async throws -> ProxyTestResult {
+        try await requestJSON(method: "POST", path: "/_bridge/proxyweb/test", body: body)
+    }
+
     // MARK: - Logs
 
     func fetchGoLogs(limit: Int = 500) async throws -> GoLogSnapshot {

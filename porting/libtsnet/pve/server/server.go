@@ -20,6 +20,7 @@ import (
 	"me.wsen.scrcpy-tsnet/pve/router"
 	"me.wsen.scrcpy-tsnet/pve/tsadapter"
 	"me.wsen.scrcpy-tsnet/pve/webassets"
+	"me.wsen.scrcpy-tsnet/proxyweb"
 )
 
 // Config holds initialization options for the local bridge server.
@@ -51,6 +52,7 @@ type BridgeServer struct {
 	tsMgr    tsadapter.Controller
 	router   *router.Router
 	pveProxy *proxy.PVEProxy
+	proxyWeb *proxyweb.Relay
 }
 
 // New creates a BridgeServer with default tsnet manager and rotating file logger.
@@ -82,6 +84,7 @@ func NewWithDialer(tsMgr tsadapter.Controller, dialer tsadapter.Dialer, logger *
 	}
 	r := router.NewRouter(dialer)
 	p := proxy.NewPVEProxy(r, logger)
+	pw := proxyweb.NewRelay(dialer, logger)
 
 	return &BridgeServer{
 		token:    tok,
@@ -89,6 +92,7 @@ func NewWithDialer(tsMgr tsadapter.Controller, dialer tsadapter.Dialer, logger *
 		tsMgr:    tsMgr,
 		router:   r,
 		pveProxy: p,
+		proxyWeb: pw,
 	}, nil
 }
 
@@ -301,6 +305,10 @@ func (s *BridgeServer) Stop(ctx context.Context) error {
 		_ = ln.Close()
 	}
 
+	if s.proxyWeb != nil {
+		s.proxyWeb.Stop()
+	}
+
 	if s.tsMgr != nil {
 		if err := s.tsMgr.Stop(); err != nil && firstErr == nil {
 			firstErr = err
@@ -347,6 +355,10 @@ func (s *BridgeServer) buildMux() http.Handler {
 
 	mux.Handle("/_bridge/ws/pve", s.requireAuth(http.HandlerFunc(s.pveProxy.ServeWebSocket)))
 	mux.Handle("/_bridge/pve/", s.requireAuth(s.pveProxy))
+
+	mux.Handle("/_bridge/proxyweb/configure", s.requireAuth(http.HandlerFunc(s.handleProxyWebConfigure)))
+	mux.Handle("/_bridge/proxyweb/state", s.requireAuth(http.HandlerFunc(s.handleProxyWebState)))
+	mux.Handle("/_bridge/proxyweb/test", s.requireAuth(http.HandlerFunc(s.handleProxyWebTest)))
 
 	return withLoopbackCORS(mux)
 }
@@ -563,6 +575,46 @@ func (s *BridgeServer) handleRouteMode(w http.ResponseWriter, r *http.Request) {
 
 func (s *BridgeServer) handleRouteState(w http.ResponseWriter, r *http.Request) {
 	writeJSON(w, http.StatusOK, s.router.State())
+}
+
+func (s *BridgeServer) handleProxyWebConfigure(w http.ResponseWriter, r *http.Request) {
+	if r.Method != http.MethodPost {
+		writeJSON(w, http.StatusMethodNotAllowed, map[string]any{"error": "POST required"})
+		return
+	}
+	var cfg proxyweb.RelayConfig
+	if err := json.NewDecoder(r.Body).Decode(&cfg); err != nil {
+		writeJSON(w, http.StatusBadRequest, map[string]any{"error": err.Error()})
+		return
+	}
+	state, err := s.proxyWeb.Configure(cfg)
+	if err != nil {
+		writeJSON(w, http.StatusBadRequest, map[string]any{"error": err.Error(), "state": state})
+		return
+	}
+	writeJSON(w, http.StatusOK, state)
+}
+
+func (s *BridgeServer) handleProxyWebState(w http.ResponseWriter, r *http.Request) {
+	state, err := s.proxyWeb.EnsureListening()
+	if err != nil {
+		writeJSON(w, http.StatusInternalServerError, map[string]any{"error": err.Error(), "state": state})
+		return
+	}
+	writeJSON(w, http.StatusOK, state)
+}
+
+func (s *BridgeServer) handleProxyWebTest(w http.ResponseWriter, r *http.Request) {
+	if r.Method != http.MethodPost {
+		writeJSON(w, http.StatusMethodNotAllowed, map[string]any{"error": "POST required"})
+		return
+	}
+	var cfg proxyweb.RelayConfig
+	if err := json.NewDecoder(r.Body).Decode(&cfg); err != nil {
+		writeJSON(w, http.StatusBadRequest, map[string]any{"error": err.Error()})
+		return
+	}
+	writeJSON(w, http.StatusOK, s.proxyWeb.TestUpstream(r.Context(), cfg))
 }
 
 func writeJSON(w http.ResponseWriter, code int, v any) {
