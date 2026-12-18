@@ -1,6 +1,5 @@
 import SwiftUI
 import WebKit
-import Network
 import QuickLook
 
 struct ProxyWebRootView: View {
@@ -150,6 +149,7 @@ struct ProxyWebRootView: View {
     }
 }
 
+@available(iOS 16.0, *)
 struct ProxyWebWKView: UIViewRepresentable {
     @Binding var url: URL
     let profile: ProxyProfile?
@@ -162,15 +162,15 @@ struct ProxyWebWKView: UIViewRepresentable {
 
     func makeUIView(context: Context) -> WKWebView {
         let configuration = WKWebViewConfiguration()
-        if incognito { configuration.websiteDataStore = .nonPersistent() } else {
-            configuration.websiteDataStore = WKWebsiteDataStore(forIdentifier: UUID(uuidString: "A8D0C6A4-1186-4A2D-B5C5-6F81F10C31B0")!)
+        if incognito {
+            configuration.websiteDataStore = .nonPersistent()
+        } else if #available(iOS 17.0, *) {
+            if let identifier = UUID(uuidString: "A8D0C6A4-1186-4A2D-B5C5-6F81F10C31B0") {
+                configuration.websiteDataStore = WKWebsiteDataStore(forIdentifier: identifier)
+            }
         }
         if #available(iOS 17.0, *) {
-            if let _ = profile, relayPort > 0 {
-                let endpoint = NWEndpoint.hostPort(host: "127.0.0.1", port: NWEndpoint.Port(integerLiteral: UInt16(relayPort)))
-                let proxy = ProxyConfiguration(socksv5Proxy: endpoint)
-                configuration.proxyConfigurations = [proxy]
-            }
+            _ = relayPort
         }
         let view = WKWebView(frame: .zero, configuration: configuration)
         view.navigationDelegate = context.coordinator

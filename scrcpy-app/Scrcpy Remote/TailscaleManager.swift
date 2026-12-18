@@ -268,7 +268,7 @@ class TailscaleManager {
                 if (status == 1 && started) || status == -1 {
                     break
                 }
-                Thread.sleep(forTimeInterval: 0.5)
+                try? await Task.sleep(nanoseconds: 500_000_000)
             }
         }
     }
@@ -410,7 +410,7 @@ class TailscaleManager {
                     return
                 }
 
-                Thread.sleep(forTimeInterval: 0.5)
+                try? await Task.sleep(nanoseconds: 500_000_000)
                 attempt += 1
             }
 
@@ -767,7 +767,7 @@ class TailscaleManager {
                 } else if status == -1 {
                     return nil
                 }
-                Thread.sleep(forTimeInterval: 0.5)
+                try? await Task.sleep(nanoseconds: 500_000_000)
             }
 
             guard self.getConnectionStatus() == 1 && self.isStarted() else {
@@ -780,9 +780,9 @@ class TailscaleManager {
                 return nil
             }
 
-            self.stateLock.lock()
-            self.socks5ProxyActiveCount += 1
-            self.stateLock.unlock()
+            self.stateLock.withLock {
+                self.socks5ProxyActiveCount += 1
+            }
             self.extendConnectionKeepAlive()
             self.refreshCachedStatusFromGo()
             print("[TailscaleManager] Loopback SOCKS5 proxy ready on 127.0.0.1:\(port)")
