@@ -20,6 +20,7 @@ struct ProxyWebRootView: View {
             }
             .navigationTitle("ProxyWeb")
             .navigationBarTitleDisplayMode(.inline)
+            .workspaceSwitcherToolbar(placement: .topBarLeading, compact: true)
             .toolbar { ToolbarItem(placement: .topBarTrailing) { relayStatus } }
             .sheet(isPresented: $showProfileEditor) {
                 ProxyProfileEditSheet(store: store, profile: editingProfile)
