@@ -43,6 +43,22 @@ struct ProxyProfile: Codable, Identifiable, Equatable {
     }
 }
 
+extension ProxyProfile {
+    var validationError: String? {
+        guard mode != .builtin else { return nil }
+
+        let normalizedHost = host.trimmingCharacters(in: .whitespacesAndNewlines)
+        guard !normalizedHost.isEmpty else { return "请输入代理服务器地址" }
+        guard !normalizedHost.unicodeScalars.contains(where: { CharacterSet.whitespacesAndNewlines.contains($0) || CharacterSet.controlCharacters.contains($0) }) else {
+            return "代理服务器地址不能包含空白或控制字符"
+        }
+        guard (1...65535).contains(port) else { return "端口必须在 1–65535 之间" }
+        return nil
+    }
+
+    var isActivatable: Bool { validationError == nil }
+}
+
 struct ProxyRelayState: Codable, Equatable {
     let listening: Bool
     let localPort: Int

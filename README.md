@@ -42,3 +42,22 @@ cd porting/libtsnet
 go vet ./lib/... ./pve/...
 go test -v ./lib/... ./pve/...
 ```
+
+## ProxyWeb
+
+ProxyWeb is an isolated in-app browser and download workspace for an existing
+SOCKS5, HTTP CONNECT, or HTTPS CONNECT proxy inside your Tailnet. It reuses the
+same embedded Tailscale node as the other OmniDesk workspaces and never changes
+the system proxy.
+
+1. Start the shared Tailscale node in OmniDesk settings and wait until it is
+   connected.
+2. Open **ProxyWeb → 代理配置 → 新建代理配置**.
+3. Select SOCKS5, HTTP, or HTTPS. Enter the Tailnet IP or MagicDNS hostname and
+   port; enter credentials only when the upstream proxy requires them.
+4. Run **测试连接**, then select **保存并应用**. Passwords are stored in the
+   iOS Keychain and are not included in profile JSON or logs.
+5. On iOS 17 or later, browse and download in ProxyWeb. Downloads appear in
+   the **下载** tab and can be previewed or shared to Files. iOS 16 keeps proxy
+   profile management and testing available, but deliberately blocks proxied
+   WebKit navigation instead of silently falling back to direct traffic.

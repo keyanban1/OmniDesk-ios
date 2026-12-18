@@ -34,6 +34,11 @@ final class ProxyWebStore: ObservableObject {
 
     var selectedProfile: ProxyProfile? { profiles.first(where: { $0.id == selectedProfileID }) }
 
+    static func sanitizedMessage(for message: String, secret: String) -> String {
+        guard !secret.isEmpty else { return message }
+        return message.replacingOccurrences(of: secret, with: "[REDACTED]")
+    }
+
     func persist() {
         if let data = try? JSONEncoder().encode(profiles) { UserDefaults.standard.set(data, forKey: profilesKey) }
         if let id = selectedProfileID { UserDefaults.standard.set(id.uuidString, forKey: selectedKey) }
@@ -43,10 +48,15 @@ final class ProxyWebStore: ObservableObject {
     func savePassword(_ password: String, for profile: ProxyProfile) { KeychainStore.save(password, account: "proxyweb.password.\(profile.id.uuidString)") }
     func loadPassword(for profile: ProxyProfile) -> String { KeychainStore.load(account: "proxyweb.password.\(profile.id.uuidString)") ?? "" }
 
-    func upsert(_ profile: ProxyProfile) {
+    @discardableResult
+    func upsert(_ profile: ProxyProfile) -> Bool {
+        guard profile.isActivatable else {
+            statusMessage = profile.validationError ?? "配置无效"
+            return false
+        }
         if let index = profiles.firstIndex(where: { $0.id == profile.id }) { profiles[index] = profile } else { profiles.append(profile) }
-        selectedProfileID = profile.id
         persist()
+        return true
     }
 
     func delete(_ profile: ProxyProfile) {
@@ -69,24 +79,43 @@ final class ProxyWebStore: ObservableObject {
         persist()
     }
 
-    func configure(_ profile: ProxyProfile) async {
+    @discardableResult
+    func activate(_ profile: ProxyProfile, password: String? = nil) async -> Bool {
+        guard profile.isActivatable else {
+            statusMessage = profile.validationError ?? "Invalid proxy profile"
+            return false
+        }
         statusMessage = "代理中继正在连接…"
+        let secret = password ?? loadPassword(for: profile)
         let bodyProfile = [
             "mode": profile.mode.rawValue,
             "transport": profile.transport.rawValue,
             "host": profile.host,
             "port": profile.port,
             "username": profile.username,
-            "password": loadPassword(for: profile),
+            "password": secret,
             "allowInsecureTls": profile.allowInsecureTls
         ] as [String : Any]
         do {
-            relayState = try await BridgeClient.shared.configureProxyWeb(bodyProfile)
-            statusMessage = relayState?.listening == true ? "代理中继已连接" : "代理中继不可用"
+            let state = try await BridgeClient.shared.configureProxyWeb(bodyProfile)
+            guard state.listening else {
+                statusMessage = Self.sanitizedMessage(for: state.lastError ?? "代理中继不可用", secret: secret)
+                return false
+            }
+            relayState = state
+            statusMessage = "代理中继已连接"
+            selectedProfileID = profile.id
+            persist()
+            return true
         } catch {
-            relayState = nil
-            statusMessage = "代理中继连接失败: \(error.localizedDescription)"
+            statusMessage = "代理中继连接失败: \(Self.sanitizedMessage(for: error.localizedDescription, secret: secret))"
+            return false
         }
+    }
+
+    @discardableResult
+    func configure(_ profile: ProxyProfile) async -> Bool {
+        await activate(profile)
     }
 
     func refresh() async {
@@ -94,12 +123,21 @@ final class ProxyWebStore: ObservableObject {
         catch { relayState = nil; statusMessage = "代理中继未连接" }
     }
 
-    func test(_ profile: ProxyProfile) async {
+    func test(_ profile: ProxyProfile, password: String? = nil) async {
+        guard profile.isActivatable else {
+            testResult = ProxyTestResult(reachable: false, latencyMs: 0, usedRoute: nil, message: nil, error: profile.validationError, sites: nil)
+            return
+        }
+        let secret = password ?? loadPassword(for: profile)
         let body = [
             "mode": profile.mode.rawValue, "transport": profile.transport.rawValue,
             "host": profile.host, "port": profile.port, "username": profile.username,
-            "password": loadPassword(for: profile), "allowInsecureTls": profile.allowInsecureTls
+            "password": secret, "allowInsecureTls": profile.allowInsecureTls
         ] as [String : Any]
-        testResult = try? await BridgeClient.shared.testProxyWeb(body)
+        do {
+            testResult = try await BridgeClient.shared.testProxyWeb(body)
+        } catch {
+            testResult = ProxyTestResult(reachable: false, latencyMs: 0, usedRoute: nil, message: nil, error: Self.sanitizedMessage(for: error.localizedDescription, secret: secret), sites: nil)
+        }
     }
 }

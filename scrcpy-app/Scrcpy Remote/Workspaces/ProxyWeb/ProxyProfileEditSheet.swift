@@ -69,9 +69,9 @@ struct ProxyProfileEditSheet: View {
 
                 Section {
                     Button("保存并应用") { save(); dismiss() }
-                        .disabled(draft.mode != .builtin && (!validPort || draft.host.trimmingCharacters(in: .whitespaces).isEmpty))
+                        .disabled(!draft.isActivatable)
                     Button("测试连接") { Task { await test() } }
-                        .disabled(draft.mode != .builtin && (!validPort || draft.host.trimmingCharacters(in: .whitespaces).isEmpty))
+                        .disabled(!draft.isActivatable)
                 }
             }
             .navigationTitle("代理配置")
@@ -92,7 +92,6 @@ struct ProxyProfileEditSheet: View {
         var copy = draft
         if let port = Int(portText), (1...65535).contains(port) { copy.port = port }
         copy.updatedAt = Date()
-        store.savePassword(password, for: copy)
-        await store.test(copy)
+        await store.test(copy, password: password)
     }
 }

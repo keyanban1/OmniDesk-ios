@@ -11,7 +11,7 @@ struct ProxyDownloadRecord: Identifiable, Codable, Equatable {
     var state: String
     var createdAt: Date
 
-    var fileURL: URL? { URL(string: fileURLString) }
+    var fileURL: URL? { fileURLString.isEmpty ? nil : URL(string: fileURLString) }
 }
 
 @MainActor
@@ -19,16 +19,19 @@ final class ProxyDownloadManager: ObservableObject {
     static let shared = ProxyDownloadManager()
 
     @Published private(set) var downloads: [ProxyDownloadRecord] = []
-    private let historyKey = "omnidesk.proxyweb.downloads.v1"
+    private let historyKey: String
+    let storageDirectory: URL
+    private var reservedDestinationPaths = Set<String>()
 
     var downloadDirectory: URL {
-        let documents = FileManager.default.urls(for: .documentDirectory, in: .userDomainMask)[0]
-        let directory = documents.appendingPathComponent("OmniDesk Downloads", isDirectory: true)
-        try? FileManager.default.createDirectory(at: directory, withIntermediateDirectories: true)
-        return directory
+        try? FileManager.default.createDirectory(at: storageDirectory, withIntermediateDirectories: true)
+        return storageDirectory
     }
 
-    init() {
+    init(storageDirectory: URL? = nil, historyKey: String = "omnidesk.proxyweb.downloads.v1") {
+        let documents = FileManager.default.urls(for: .documentDirectory, in: .userDomainMask)[0]
+        self.storageDirectory = storageDirectory ?? documents.appendingPathComponent("OmniDesk Downloads", isDirectory: true)
+        self.historyKey = historyKey
         if let data = UserDefaults.standard.data(forKey: historyKey),
            let records = try? JSONDecoder().decode([ProxyDownloadRecord].self, from: data) {
             downloads = records
@@ -36,7 +39,8 @@ final class ProxyDownloadManager: ObservableObject {
     }
 
     func begin(fileName: String) -> ProxyDownloadRecord {
-        var safeName = fileName
+        var safeName = URL(fileURLWithPath: fileName.replacingOccurrences(of: "\\", with: "/")).lastPathComponent
+        safeName = safeName
             .components(separatedBy: CharacterSet(charactersIn: "/\\")).joined(separator: "_")
         if safeName.isEmpty { safeName = "download" }
         let record = ProxyDownloadRecord(id: UUID(), fileName: safeName, fileURLString: "", state: "下载中", createdAt: Date())
@@ -50,15 +54,17 @@ final class ProxyDownloadManager: ObservableObject {
         var suffix = 1
         let base = destination.deletingPathExtension().lastPathComponent
         let ext = destination.pathExtension
-        while FileManager.default.fileExists(atPath: destination.path) {
+        while FileManager.default.fileExists(atPath: destination.path) || reservedDestinationPaths.contains(destination.path) {
             let name = ext.isEmpty ? "\(base) (\(suffix))" : "\(base) (\(suffix)).\(ext)"
             destination = downloadDirectory.appendingPathComponent(name)
             suffix += 1
         }
+        reservedDestinationPaths.insert(destination.path)
         return destination
     }
 
     func completed(_ record: ProxyDownloadRecord, destination: URL) {
+        reservedDestinationPaths.remove(destination.path)
         update(record.id) { item in
             item.fileURLString = destination.absoluteString
             item.fileName = destination.lastPathComponent
@@ -66,7 +72,9 @@ final class ProxyDownloadManager: ObservableObject {
         }
     }
 
-    func failed(_ record: ProxyDownloadRecord, error: Error) {
+    func failed(_ record: ProxyDownloadRecord, destination: URL, error: Error) {
+        reservedDestinationPaths.remove(destination.path)
+        try? FileManager.default.removeItem(at: destination)
         update(record.id) { item in
             item.state = "失败: \(error.localizedDescription)"
         }
@@ -144,7 +152,7 @@ final class ProxyWebBrowserCoordinator: NSObject, WKNavigationDelegate, WKDownlo
 
     func download(_ download: WKDownload, didFailWithError error: Error, resumeData: Data?) {
         if let pair = downloadDestinationRecords.removeValue(forKey: ObjectIdentifier(download)) {
-            downloadManager.failed(pair.record, error: error)
+            downloadManager.failed(pair.record, destination: pair.destination, error: error)
         }
     }
 

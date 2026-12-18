@@ -164,9 +164,7 @@ struct ProxyWebRootView: View {
             ForEach(store.profiles) { profile in
                 HStack {
                     Button {
-                        store.selectedProfileID = profile.id
-                        store.persist()
-                        Task { await store.configure(profile) }
+                        Task { _ = await store.activate(profile) }
                     } label: {
                         HStack {
                             VStack(alignment: .leading, spacing: 4) {
@@ -272,6 +270,12 @@ final class ProxyWebTab: ObservableObject, Identifiable {
 
 @MainActor
 final class ProxyWebBrowserModel: NSObject, ObservableObject, WKNavigationDelegate, WKUIDelegate, WKDownloadDelegate {
+    enum NavigationPolicy: Equatable {
+        case allowed
+        case blockedRelayUnavailable
+        case blockedUnsupportedOS
+    }
+
     private static let desktopUA = "Mozilla/5.0 (Macintosh; Intel Mac OS X 10_15_7) AppleWebKit/605.1.15 (KHTML, like Gecko) Version/17.6 Safari/605.1.15"
     private static let websiteStoreID = UUID(uuidString: "A8D0C6A4-1186-4A2D-B5C5-6F81F10C31B0")!
     private static var persistentStore: WKWebsiteDataStore?
@@ -289,6 +293,17 @@ final class ProxyWebBrowserModel: NSObject, ObservableObject, WKNavigationDelega
     private var downloadDestinationRecords: [ObjectIdentifier: (record: ProxyDownloadRecord, destination: URL)] = [:]
 
     var activeTab: ProxyWebTab? { tabs.first(where: { $0.id == activeTabID }) }
+
+    private var isNavigationAllowed: Bool {
+        Self.navigationPolicy(profile: profile, relayPort: relayPort, iosMajorVersion: ProcessInfo.processInfo.operatingSystemVersion.majorVersion) == .allowed
+    }
+
+    static func navigationPolicy(profile: ProxyProfile?, relayPort: Int, iosMajorVersion: Int) -> NavigationPolicy {
+        guard let profile else { return .blockedRelayUnavailable }
+        if profile.mode == .builtin && profile.transport == .direct { return .allowed }
+        guard iosMajorVersion >= 17 else { return .blockedUnsupportedOS }
+        return relayPort > 0 ? .allowed : .blockedRelayUnavailable
+    }
 
     override init() {
         super.init()
@@ -309,6 +324,15 @@ final class ProxyWebBrowserModel: NSObject, ObservableObject, WKNavigationDelega
             proxyWarning = "当前系统为 iOS 16，WKWebView 不支持自定义代理。为避免请求绕过代理，浏览已暂停；请升级到 iOS 17 或更高版本。"
         } else {
             proxyWarning = nil
+        }
+        let policy = Self.navigationPolicy(profile: profile, relayPort: relayPort, iosMajorVersion: ProcessInfo.processInfo.operatingSystemVersion.majorVersion)
+        switch policy {
+        case .allowed:
+            proxyWarning = nil
+        case .blockedRelayUnavailable:
+            proxyWarning = "本地代理中继尚未就绪；不会以直连方式加载网页。"
+        case .blockedUnsupportedOS:
+            proxyWarning = "iOS 17 或更高版本才能将内置浏览器绑定到自定义代理。"
         }
         guard changed else { return }
         let saved = tabs.map { ($0.webView.url, $0.isDesktopMode) }
@@ -351,6 +375,7 @@ final class ProxyWebBrowserModel: NSObject, ObservableObject, WKNavigationDelega
     }
 
     func openAddress() {
+        guard Self.navigationPolicy(profile: profile, relayPort: relayPort, iosMajorVersion: ProcessInfo.processInfo.operatingSystemVersion.majorVersion) == .allowed else { return }
         var text = address.trimmingCharacters(in: .whitespacesAndNewlines)
         guard !text.isEmpty else { return }
         if !text.contains("://") {
@@ -360,14 +385,16 @@ final class ProxyWebBrowserModel: NSObject, ObservableObject, WKNavigationDelega
         tab.webView.load(URLRequest(url: url))
     }
 
-    func goBack() { if activeTab?.webView.canGoBack == true { activeTab?.webView.goBack() } }
-    func goForward() { if activeTab?.webView.canGoForward == true { activeTab?.webView.goForward() } }
+    func goBack() { guard isNavigationAllowed else { return }; if activeTab?.webView.canGoBack == true { activeTab?.webView.goBack() } }
+    func goForward() { guard isNavigationAllowed else { return }; if activeTab?.webView.canGoForward == true { activeTab?.webView.goForward() } }
     func reloadOrStop() {
+        guard isNavigationAllowed else { return }
         guard let webView = activeTab?.webView else { return }
         if webView.isLoading { webView.stopLoading() } else { webView.reload() }
     }
 
     func toggleDesktopMode() {
+        guard isNavigationAllowed else { return }
         guard let tab = activeTab else { return }
         tab.isDesktopMode.toggle()
         tab.webView.customUserAgent = tab.isDesktopMode ? Self.desktopUA : nil
@@ -420,6 +447,8 @@ final class ProxyWebBrowserModel: NSObject, ObservableObject, WKNavigationDelega
             Self.persistentStore = store
             if relayPort > 0, let port = NWEndpoint.Port(rawValue: UInt16(relayPort)) {
                 store.proxyConfigurations = [ProxyConfiguration(socksv5Proxy: NWEndpoint.hostPort(host: .ipv4(.loopback), port: port))]
+            } else {
+                store.proxyConfigurations = []
             }
             return store
         }
@@ -490,7 +519,7 @@ final class ProxyWebBrowserModel: NSObject, ObservableObject, WKNavigationDelega
         if let pair = downloadDestinationRecords.removeValue(forKey: ObjectIdentifier(download)) { ProxyDownloadManager.shared.completed(pair.record, destination: pair.destination) }
     }
     func download(_ download: WKDownload, didFailWithError error: Error, resumeData: Data?) {
-        if let pair = downloadDestinationRecords.removeValue(forKey: ObjectIdentifier(download)) { ProxyDownloadManager.shared.failed(pair.record, error: error) }
+        if let pair = downloadDestinationRecords.removeValue(forKey: ObjectIdentifier(download)) { ProxyDownloadManager.shared.failed(pair.record, destination: pair.destination, error: error) }
     }
 }
 
