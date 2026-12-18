@@ -64,4 +64,18 @@ struct ProxyWebTests {
 
         #expect(!FileManager.default.fileExists(atPath: destination.path))
     }
+
+    @Test func downloadProgressTracksBytesAndClampsFraction() {
+        let directory = FileManager.default.temporaryDirectory.appendingPathComponent(UUID().uuidString, isDirectory: true)
+        defer { try? FileManager.default.removeItem(at: directory) }
+        let manager = ProxyDownloadManager(storageDirectory: directory, historyKey: UUID().uuidString)
+        let record = manager.begin(fileName: "movie.mp4")
+
+        manager.updateProgress(record, completedUnitCount: 125, totalUnitCount: 100)
+
+        let updated = try! #require(manager.downloads.first)
+        #expect(updated.bytesWritten == 125)
+        #expect(updated.bytesExpected == 100)
+        #expect(updated.progressFraction == 1)
+    }
 }

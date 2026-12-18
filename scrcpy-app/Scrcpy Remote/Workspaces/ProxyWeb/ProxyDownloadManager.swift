@@ -1,8 +1,5 @@
 import Foundation
 import SwiftUI
-import QuickLook
-import WebKit
-import UniformTypeIdentifiers
 
 struct ProxyDownloadRecord: Identifiable, Codable, Equatable {
     let id: UUID
@@ -10,8 +7,25 @@ struct ProxyDownloadRecord: Identifiable, Codable, Equatable {
     var fileURLString: String
     var state: String
     var createdAt: Date
+    var progress: Double?
+    var bytesWritten: Int64?
+    var bytesExpected: Int64?
 
     var fileURL: URL? { fileURLString.isEmpty ? nil : URL(string: fileURLString) }
+
+    var progressFraction: Double {
+        guard let progress else { return state == "已完成" ? 1 : 0 }
+        return min(max(progress, 0), 1)
+    }
+
+    var byteProgressText: String {
+        let formatter = ByteCountFormatter()
+        formatter.countStyle = .file
+        guard let bytesWritten else { return "等待下载…" }
+        let written = formatter.string(fromByteCount: bytesWritten)
+        guard let bytesExpected, bytesExpected > 0 else { return written }
+        return "\(written) / \(formatter.string(fromByteCount: bytesExpected))"
+    }
 }
 
 @MainActor
@@ -43,7 +57,7 @@ final class ProxyDownloadManager: ObservableObject {
         safeName = safeName
             .components(separatedBy: CharacterSet(charactersIn: "/\\")).joined(separator: "_")
         if safeName.isEmpty { safeName = "download" }
-        let record = ProxyDownloadRecord(id: UUID(), fileName: safeName, fileURLString: "", state: "下载中", createdAt: Date())
+        let record = ProxyDownloadRecord(id: UUID(), fileName: safeName, fileURLString: "", state: "下载中", createdAt: Date(), progress: 0, bytesWritten: 0, bytesExpected: nil)
         downloads.insert(record, at: 0)
         persist()
         return record
@@ -69,6 +83,16 @@ final class ProxyDownloadManager: ObservableObject {
             item.fileURLString = destination.absoluteString
             item.fileName = destination.lastPathComponent
             item.state = "已完成"
+            item.progress = 1
+        }
+    }
+
+    func updateProgress(_ record: ProxyDownloadRecord, completedUnitCount: Int64, totalUnitCount: Int64) {
+        update(record.id) { item in
+            let completed = max(0, completedUnitCount)
+            item.bytesWritten = completed
+            item.bytesExpected = totalUnitCount > 0 ? totalUnitCount : nil
+            item.progress = totalUnitCount > 0 ? Double(completed) / Double(totalUnitCount) : nil
         }
     }
 
@@ -106,55 +130,4 @@ final class ProxyDownloadManager: ObservableObject {
             UserDefaults.standard.set(data, forKey: historyKey)
         }
     }
-}
-
-@MainActor
-final class ProxyWebBrowserCoordinator: NSObject, WKNavigationDelegate, WKDownloadDelegate {
-    let allowInsecure: Bool
-    let downloadManager: ProxyDownloadManager
-
-    init(allowInsecure: Bool) {
-        self.allowInsecure = allowInsecure
-        self.downloadManager = .shared
-        super.init()
-    }
-
-    func webView(_ webView: WKWebView, didReceive challenge: URLAuthenticationChallenge, completionHandler: @escaping (URLSession.AuthChallengeDisposition, URLCredential?) -> Void) {
-        if allowInsecure,
-           challenge.protectionSpace.authenticationMethod == NSURLAuthenticationMethodServerTrust,
-           let trust = challenge.protectionSpace.serverTrust {
-            completionHandler(.useCredential, URLCredential(trust: trust))
-        } else {
-            completionHandler(.performDefaultHandling, nil)
-        }
-    }
-
-    func webView(_ webView: WKWebView, navigationAction: WKNavigationAction, didBecome download: WKDownload) {
-        download.delegate = self
-    }
-
-    func webView(_ webView: WKWebView, navigationResponse: WKNavigationResponse, didBecome download: WKDownload) {
-        download.delegate = self
-    }
-
-    func download(_ download: WKDownload, decideDestinationUsing response: URLResponse, suggestedFilename: String, completionHandler: @escaping (URL?) -> Void) {
-        let record = downloadManager.begin(fileName: suggestedFilename)
-        let destination = downloadManager.destination(for: record)
-        completionHandler(destination)
-        downloadDestinationRecords[ObjectIdentifier(download)] = (record, destination)
-    }
-
-    func downloadDidFinish(_ download: WKDownload) {
-        if let pair = downloadDestinationRecords.removeValue(forKey: ObjectIdentifier(download)) {
-            downloadManager.completed(pair.record, destination: pair.destination)
-        }
-    }
-
-    func download(_ download: WKDownload, didFailWithError error: Error, resumeData: Data?) {
-        if let pair = downloadDestinationRecords.removeValue(forKey: ObjectIdentifier(download)) {
-            downloadManager.failed(pair.record, destination: pair.destination, error: error)
-        }
-    }
-
-    private var downloadDestinationRecords: [ObjectIdentifier: (record: ProxyDownloadRecord, destination: URL)] = [:]
 }

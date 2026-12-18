@@ -5,18 +5,22 @@ import Network
 import QuickLook
 
 struct ProxyWebRootView: View {
+    private enum Section: Hashable { case browse, profiles, downloads }
+
     @StateObject private var store = ProxyWebStore.shared
     @StateObject private var browser = ProxyWebBrowserModel()
+    @State private var selectedSection: Section = .browse
     @State private var editingProfile: ProxyProfile?
     @State private var showProfileEditor = false
     @State private var previewURL: URL?
+    @State private var switchingProfileID: UUID?
 
     var body: some View {
         NavigationStack {
-            TabView {
-                browseTab.tabItem { Label("浏览", systemImage: "safari") }
-                profilesTab.tabItem { Label("代理配置", systemImage: "slider.horizontal.3") }
-                downloadsTab.tabItem { Label("下载", systemImage: "arrow.down.circle") }
+            TabView(selection: $selectedSection) {
+                browseTab.tabItem { Label("浏览", systemImage: "safari") }.tag(Section.browse)
+                profilesTab.tabItem { Label("代理配置", systemImage: "slider.horizontal.3") }.tag(Section.profiles)
+                downloadsTab.tabItem { Label("下载", systemImage: "arrow.down.circle") }.tag(Section.downloads)
             }
             .navigationTitle("ProxyWeb")
             .navigationBarTitleDisplayMode(.inline)
@@ -47,14 +51,25 @@ struct ProxyWebRootView: View {
     }
 
     private var browseTab: some View {
-        VStack(spacing: 8) {
+        VStack(spacing: 12) {
+            proxyControlDeck
+                .padding(.horizontal)
+                .padding(.top, 4)
+
             HStack(spacing: 8) {
                 TextField("输入网址或搜索", text: $browser.address)
                     .textInputAutocapitalization(.never).keyboardType(.URL)
                     .submitLabel(.go).onSubmit { browser.openAddress() }
-                    .padding(10).background(AppTheme.cardElevated).cornerRadius(12)
-                Button { browser.openAddress() } label: { Image(systemName: "arrow.right.circle.fill").font(.title2) }
-            }.padding(.horizontal)
+                    .padding(.horizontal, 14).padding(.vertical, 12)
+                    .background(AppTheme.cardElevated, in: Capsule())
+                    .overlay(Capsule().stroke(AppTheme.border))
+                Button { browser.openAddress() } label: {
+                    Image(systemName: "arrow.up.right.circle.fill")
+                        .font(.system(size: 30, weight: .semibold))
+                }
+                .accessibilityLabel("打开地址")
+            }
+            .padding(.horizontal)
 
             if let activeTab = browser.activeTab {
                 ProxyWebProgressBar(tab: activeTab)
@@ -63,7 +78,7 @@ struct ProxyWebRootView: View {
                 Color.clear.frame(height: 2).padding(.horizontal)
             }
 
-            HStack(spacing: 16) {
+            HStack(spacing: 18) {
                 Button { browser.goBack() } label: { Image(systemName: "chevron.left") }.disabled(!(browser.activeTab?.canGoBack ?? false))
                 Button { browser.goForward() } label: { Image(systemName: "chevron.right") }.disabled(!(browser.activeTab?.canGoForward ?? false))
                 Button { browser.reloadOrStop() } label: { Image(systemName: browser.activeTab?.isLoading == true ? "xmark" : "arrow.clockwise") }
@@ -75,7 +90,14 @@ struct ProxyWebRootView: View {
                 Button { browser.toggleIncognito() } label: { Image(systemName: browser.incognito ? "eye.slash.fill" : "eye.fill") }
                 Button { browser.openNewTab() } label: { Image(systemName: "plus.square") }
                 Button { browser.showingTabs.toggle() } label: { Text("\(browser.tabs.count)").font(.caption.weight(.bold)).padding(6).background(AppTheme.cardElevated, in: Circle()) }
-            }.buttonStyle(.plain).padding(.horizontal).id(browser.navigationRevision)
+            }
+            .buttonStyle(.plain)
+            .font(.body.weight(.semibold))
+            .padding(.horizontal, 16).padding(.vertical, 11)
+            .background(AppTheme.cardElevated, in: RoundedRectangle(cornerRadius: 15, style: .continuous))
+            .overlay(RoundedRectangle(cornerRadius: 15, style: .continuous).stroke(AppTheme.border))
+            .padding(.horizontal)
+            .id(browser.navigationRevision)
 
             if browser.showingTabs {
                 ScrollView(.horizontal, showsIndicators: false) {
@@ -102,6 +124,8 @@ struct ProxyWebRootView: View {
                 if let profile = store.selectedProfile { Text(profile.name).font(.caption.weight(.semibold)).lineLimit(1) }
             }.padding(.horizontal)
 
+            downloadShelf
+
             if let warning = browser.proxyWarning {
                 VStack(spacing: 12) {
                     Image(systemName: "network.slash")
@@ -124,6 +148,109 @@ struct ProxyWebRootView: View {
                     .padding(.horizontal).padding(.bottom, 8)
             }
         }.background(AppTheme.canvas)
+    }
+
+    private var proxyControlDeck: some View {
+        VStack(alignment: .leading, spacing: 12) {
+            HStack(spacing: 10) {
+                ZStack {
+                    Circle().fill((store.relayState?.listening == true ? Color.green : Color.orange).opacity(0.16))
+                    Image(systemName: store.relayState?.listening == true ? "shield.checkered" : "network.badge.exclamationmark")
+                        .foregroundStyle(store.relayState?.listening == true ? .green : .orange)
+                }
+                .frame(width: 38, height: 38)
+
+                VStack(alignment: .leading, spacing: 2) {
+                    Text(store.selectedProfile?.name ?? "选择代理")
+                        .font(.headline)
+                    Text(store.selectedProfile.map { "\($0.mode.label) · \($0.transport.label)" } ?? "未选择配置")
+                        .font(.caption).foregroundStyle(.secondary)
+                }
+                Spacer()
+                Button { selectedSection = .profiles } label: {
+                    Label("管理", systemImage: "slider.horizontal.3")
+                        .font(.caption.weight(.semibold))
+                }
+                .buttonStyle(.bordered)
+            }
+
+            ScrollView(.horizontal, showsIndicators: false) {
+                HStack(spacing: 8) {
+                    ForEach(store.profiles) { profile in
+                        Button { activateQuickProfile(profile) } label: {
+                            HStack(spacing: 6) {
+                                if switchingProfileID == profile.id {
+                                    ProgressView().controlSize(.small)
+                                } else {
+                                    Image(systemName: profile.mode == .builtin ? "network" : "shield.lefthalf.filled")
+                                }
+                                Text(profile.name).lineLimit(1)
+                            }
+                            .font(.caption.weight(.semibold))
+                            .padding(.horizontal, 11).padding(.vertical, 8)
+                            .background(store.selectedProfileID == profile.id ? Color.accentColor.opacity(0.18) : AppTheme.cardElevated, in: Capsule())
+                            .overlay(Capsule().stroke(store.selectedProfileID == profile.id ? Color.accentColor.opacity(0.55) : AppTheme.border))
+                        }
+                        .buttonStyle(.plain)
+                        .disabled(switchingProfileID != nil)
+                    }
+                    Button {
+                        editingProfile = nil
+                        showProfileEditor = true
+                    } label: {
+                        Image(systemName: "plus")
+                            .font(.caption.weight(.bold))
+                            .padding(9)
+                            .background(AppTheme.cardElevated, in: Circle())
+                            .overlay(Circle().stroke(AppTheme.border))
+                    }
+                    .buttonStyle(.plain)
+                    .accessibilityLabel("新建代理配置")
+                }
+            }
+        }
+        .padding(14)
+        .background(AppTheme.cardElevated, in: RoundedRectangle(cornerRadius: 20, style: .continuous))
+        .overlay(RoundedRectangle(cornerRadius: 20, style: .continuous).stroke(AppTheme.border))
+    }
+
+    @ViewBuilder
+    private var downloadShelf: some View {
+        let active = ProxyDownloadManager.shared.downloads.filter { $0.state == "下载中" }
+        if let download = active.first {
+            Button { selectedSection = .downloads } label: {
+                VStack(alignment: .leading, spacing: 7) {
+                    HStack(spacing: 8) {
+                        Image(systemName: "arrow.down.circle.fill").foregroundStyle(.accent)
+                        Text(download.fileName).font(.subheadline.weight(.semibold)).lineLimit(1)
+                        Spacer()
+                        Text("\(Int(download.progressFraction * 100))%").font(.caption.monospacedDigit().weight(.bold))
+                    }
+                    ProgressView(value: download.progressFraction).tint(.accentColor)
+                    HStack {
+                        Text(download.byteProgressText).font(.caption).foregroundStyle(.secondary)
+                        Spacer()
+                        if active.count > 1 { Text("另有 \(active.count - 1) 个下载").font(.caption).foregroundStyle(.secondary) }
+                    }
+                }
+                .padding(12)
+                .background(AppTheme.cardElevated, in: RoundedRectangle(cornerRadius: 16, style: .continuous))
+                .overlay(RoundedRectangle(cornerRadius: 16, style: .continuous).stroke(AppTheme.border))
+            }
+            .buttonStyle(.plain)
+            .padding(.horizontal)
+        }
+    }
+
+    private func activateQuickProfile(_ profile: ProxyProfile) {
+        switchingProfileID = profile.id
+        Task { @MainActor in
+            let activated = await store.activate(profile)
+            if activated {
+                browser.configure(profile: store.selectedProfile, relayPort: store.relayState?.localPort ?? 0)
+            }
+            switchingProfileID = nil
+        }
     }
 
     private var profilesTab: some View {
@@ -194,33 +321,27 @@ struct ProxyWebRootView: View {
     }
 
     private var downloadsTab: some View {
-        List {
+        ScrollView {
             if ProxyDownloadManager.shared.downloads.isEmpty {
                 VStack(spacing: 12) {
-                    Spacer(minLength: 40)
-                    Image(systemName: "arrow.down.circle").font(.system(size: 44)).foregroundStyle(.secondary)
+                    Image(systemName: "arrow.down.circle")
+                        .font(.system(size: 44))
+                        .foregroundStyle(.secondary)
                     Text("暂无下载").font(.headline)
-                    Text("文件保存在 OmniDesk Downloads，可在 Files 中访问。")
-                        .font(.caption).foregroundStyle(.secondary).multilineTextAlignment(.center)
-                }.frame(maxWidth: .infinity).listRowBackground(Color.clear)
+                    Text("通过代理下载的文件会显示在这里，并保存在 OmniDesk Downloads。")
+                        .font(.caption)
+                        .foregroundStyle(.secondary)
+                        .multilineTextAlignment(.center)
+                }
+                .frame(maxWidth: .infinity)
+                .padding(.top, 88)
             } else {
-                ForEach(ProxyDownloadManager.shared.downloads) { record in
-                    HStack(spacing: 12) {
-                        Image(systemName: record.state == "已完成" ? "doc.fill" : "arrow.down.doc.fill")
-                            .foregroundStyle(record.state == "已完成" ? .green : .orange)
-                        VStack(alignment: .leading, spacing: 3) {
-                            Text(record.fileName).font(.subheadline.weight(.semibold)).lineLimit(1)
-                            Text(record.state).font(.caption).foregroundStyle(.secondary)
-                        }
-                        Spacer()
-                        if let url = record.fileURL {
-                            Button { previewURL = url } label: { Image(systemName: "eye") }.buttonStyle(.plain)
-                            ShareLink(item: url) { Image(systemName: "square.and.arrow.up") }
-                        }
-                    }.swipeActions {
-                        Button(role: .destructive) { ProxyDownloadManager.shared.delete(record) } label: { Label("删除", systemImage: "trash") }
+                LazyVStack(spacing: 12) {
+                    ForEach(ProxyDownloadManager.shared.downloads) { record in
+                        downloadCard(record)
                     }
                 }
+                .padding()
             }
         }
         .toolbar {
@@ -233,6 +354,69 @@ struct ProxyWebRootView: View {
         .scrollContentBackground(.hidden)
         .background(AppTheme.canvas)
         .quickLookPreview($previewURL)
+    }
+
+    private func downloadCard(_ record: ProxyDownloadRecord) -> some View {
+        let isActive = record.state == "下载中"
+        let isCompleted = record.state == "已完成"
+        let tint: Color = isCompleted ? .green : (isActive ? .accentColor : .orange)
+        let symbol = isCompleted ? "checkmark.circle.fill" : (isActive ? "arrow.down.circle.fill" : "exclamationmark.triangle.fill")
+
+        return VStack(alignment: .leading, spacing: 10) {
+            HStack(alignment: .top, spacing: 11) {
+                Image(systemName: symbol)
+                    .font(.title3)
+                    .foregroundStyle(tint)
+                    .frame(width: 28)
+                VStack(alignment: .leading, spacing: 3) {
+                    Text(record.fileName)
+                        .font(.subheadline.weight(.semibold))
+                        .lineLimit(2)
+                    Text(isActive ? "正在通过当前代理下载" : record.state)
+                        .font(.caption)
+                        .foregroundStyle(.secondary)
+                }
+                Spacer(minLength: 4)
+                if isActive {
+                    Text("\(Int(record.progressFraction * 100))%")
+                        .font(.caption.monospacedDigit().weight(.bold))
+                        .foregroundStyle(tint)
+                }
+            }
+
+            if isActive {
+                ProgressView(value: record.progressFraction)
+                    .tint(tint)
+                Text(record.byteProgressText)
+                    .font(.caption.monospacedDigit())
+                    .foregroundStyle(.secondary)
+            }
+
+            HStack(spacing: 10) {
+                if let url = record.fileURL, isCompleted {
+                    Button { previewURL = url } label: {
+                        Label("预览", systemImage: "eye")
+                    }
+                    .buttonStyle(.bordered)
+
+                    ShareLink(item: url) {
+                        Label("分享", systemImage: "square.and.arrow.up")
+                    }
+                    .buttonStyle(.bordered)
+                }
+                Spacer()
+                Button(role: .destructive) {
+                    ProxyDownloadManager.shared.delete(record)
+                } label: {
+                    Image(systemName: "trash")
+                }
+                .buttonStyle(.bordered)
+                .accessibilityLabel("删除 \(record.fileName)")
+            }
+        }
+        .padding(14)
+        .background(AppTheme.cardElevated, in: RoundedRectangle(cornerRadius: 18, style: .continuous))
+        .overlay(RoundedRectangle(cornerRadius: 18, style: .continuous).stroke(AppTheme.border))
     }
 
     @MainActor
@@ -290,7 +474,12 @@ final class ProxyWebBrowserModel: NSObject, ObservableObject, WKNavigationDelega
 
     private var profile: ProxyProfile?
     private var relayPort = 0
-    private var downloadDestinationRecords: [ObjectIdentifier: (record: ProxyDownloadRecord, destination: URL)] = [:]
+    private struct ActiveDownload {
+        let record: ProxyDownloadRecord
+        let destination: URL
+        let progressObservation: NSKeyValueObservation
+    }
+    private var downloadDestinationRecords: [ObjectIdentifier: ActiveDownload] = [:]
 
     var activeTab: ProxyWebTab? { tabs.first(where: { $0.id == activeTabID }) }
 
@@ -512,7 +701,17 @@ final class ProxyWebBrowserModel: NSObject, ObservableObject, WKNavigationDelega
     func download(_ download: WKDownload, decideDestinationUsing response: URLResponse, suggestedFilename: String, completionHandler: @escaping (URL?) -> Void) {
         let record = ProxyDownloadManager.shared.begin(fileName: suggestedFilename)
         let destination = ProxyDownloadManager.shared.destination(for: record)
-        downloadDestinationRecords[ObjectIdentifier(download)] = (record, destination)
+        let identifier = ObjectIdentifier(download)
+        let observation = download.progress.observe(\.fractionCompleted, options: [.initial, .new]) { [weak self] progress, _ in
+            let completed = progress.completedUnitCount
+            let total = progress.totalUnitCount
+            Task { @MainActor [weak self] in
+                guard self?.downloadDestinationRecords[identifier] != nil else { return }
+                ProxyDownloadManager.shared.updateProgress(record, completedUnitCount: completed, totalUnitCount: total)
+            }
+        }
+        downloadDestinationRecords[identifier] = ActiveDownload(record: record, destination: destination, progressObservation: observation)
+        ProxyDownloadManager.shared.updateProgress(record, completedUnitCount: download.progress.completedUnitCount, totalUnitCount: download.progress.totalUnitCount)
         completionHandler(destination)
     }
     func downloadDidFinish(_ download: WKDownload) {
