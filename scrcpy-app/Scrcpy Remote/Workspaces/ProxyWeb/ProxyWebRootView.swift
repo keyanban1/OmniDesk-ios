@@ -17,11 +17,7 @@ struct ProxyWebRootView: View {
 
     var body: some View {
         NavigationStack {
-            TabView(selection: $selectedSection) {
-                browseTab.tabItem { Label("浏览", systemImage: "safari") }.tag(Section.browse)
-                profilesTab.tabItem { Label("代理配置", systemImage: "slider.horizontal.3") }.tag(Section.profiles)
-                downloadsTab.tabItem { Label("下载", systemImage: "arrow.down.circle") }.tag(Section.downloads)
-            }
+            proxyWebTabs
             .navigationTitle("ProxyWeb")
             .navigationBarTitleDisplayMode(.inline)
             .workspaceSwitcherToolbar(placement: .topBarLeading, compact: true)
@@ -39,6 +35,20 @@ struct ProxyWebRootView: View {
             .onChange(of: store.relayState?.localPort) { _ in
                 browser.configure(profile: store.selectedProfile, relayPort: store.relayState?.localPort ?? 0)
             }
+        }
+    }
+
+    private var proxyWebTabs: some View {
+        TabView(selection: $selectedSection) {
+            browseTab
+                .tabItem { Label("浏览", systemImage: "safari") }
+                .tag(ProxyWebSection.browse)
+            profilesTab
+                .tabItem { Label("代理配置", systemImage: "slider.horizontal.3") }
+                .tag(ProxyWebSection.profiles)
+            downloadsTab
+                .tabItem { Label("下载", systemImage: "arrow.down.circle") }
+                .tag(ProxyWebSection.downloads)
         }
     }
 
