@@ -5,12 +5,19 @@ struct ProxyProfileEditSheet: View {
     @ObservedObject var store: ProxyWebStore
     @State var draft: ProxyProfile
     @State private var password: String
+    @State private var portText: String
 
     init(store: ProxyWebStore, profile: ProxyProfile?) {
         self.store = store
         let initial = profile ?? ProxyProfile(name: "新代理", mode: .socks5, transport: .auto, host: "", port: 1080)
         _draft = State(initialValue: initial)
         _password = State(initialValue: profile.map { store.loadPassword(for: $0) } ?? "")
+        _portText = State(initialValue: String(initial.port))
+    }
+
+    private var validPort: Bool {
+        guard let port = Int(portText) else { return false }
+        return (1...65535).contains(port)
     }
 
     var body: some View {
@@ -22,7 +29,17 @@ struct ProxyProfileEditSheet: View {
                     Picker("路由", selection: $draft.transport) { ForEach(ProxyWebTransport.allCases) { route in Text(route.label).tag(route) } }
                     if draft.mode != .builtin {
                         TextField("代理地址", text: $draft.host).textInputAutocapitalization(.never).keyboardType(.URL)
-                        Stepper("端口：\(draft.port)", value: $draft.port, in: 1...65535)
+                        TextField("端口", text: $portText)
+                            .keyboardType(.numberPad)
+                            .textInputAutocapitalization(.never)
+                            .onChange(of: portText) { value in
+                                draft.port = Int(value.filter { $0.isNumber }) ?? 0
+                            }
+                            if !validPort {
+                                Text("端口范围：1–65535")
+                                    .font(.caption)
+                                    .foregroundStyle(.red)
+                            }
                         TextField("用户名（可选）", text: $draft.username).textInputAutocapitalization(.never)
                         SecureField("密码（可选）", text: $password)
                         Toggle("允许不安全上游 TLS", isOn: $draft.allowInsecureTls)
@@ -40,8 +57,9 @@ struct ProxyProfileEditSheet: View {
 
                 Section {
                     Button("保存并应用") { save(); dismiss() }
+                        .disabled(draft.mode != .builtin && (!validPort || draft.host.trimmingCharacters(in: .whitespaces).isEmpty))
                     Button("测试连接") { Task { await test() } }
-                        .disabled(draft.mode != .builtin && draft.host.trimmingCharacters(in: .whitespaces).isEmpty)
+                        .disabled(draft.mode != .builtin && (!validPort || draft.host.trimmingCharacters(in: .whitespaces).isEmpty))
                 }
             }
             .navigationTitle("代理配置")
@@ -51,6 +69,7 @@ struct ProxyProfileEditSheet: View {
     }
 
     private func save() {
+        if let port = Int(portText), (1...65535).contains(port) { draft.port = port }
         draft.updatedAt = Date()
         store.upsert(draft)
         store.savePassword(password, for: draft)
@@ -59,6 +78,7 @@ struct ProxyProfileEditSheet: View {
 
     private func test() async {
         var copy = draft
+        if let port = Int(portText), (1...65535).contains(port) { copy.port = port }
         copy.updatedAt = Date()
         store.savePassword(password, for: copy)
         await store.test(copy)
