@@ -1,4 +1,5 @@
 import SwiftUI
+import UIKit
 import WebKit
 import QuickLook
 
@@ -185,6 +186,12 @@ struct ProxyWebRootView: View {
 
 @available(iOS 16.0, *)
 struct ProxyWebWKView: UIViewRepresentable {
+    private static let canvasUIColor = UIColor { traits in
+        traits.userInterfaceStyle == .dark
+            ? UIColor(red: 0.043, green: 0.055, blue: 0.078, alpha: 1)
+            : UIColor(red: 0.949, green: 0.961, blue: 0.976, alpha: 1)
+    }
+
     @Binding var url: URL
     let profile: ProxyProfile?
     let relayPort: Int
@@ -208,10 +215,20 @@ struct ProxyWebWKView: UIViewRepresentable {
         }
         let view = WKWebView(frame: .zero, configuration: configuration)
         view.navigationDelegate = context.coordinator
+        view.isOpaque = false
+        view.backgroundColor = Self.canvasUIColor
+        view.scrollView.isOpaque = false
+        view.scrollView.backgroundColor = Self.canvasUIColor
+        view.underPageBackgroundColor = Self.canvasUIColor
         view.allowsBackForwardNavigationGestures = true
         view.load(URLRequest(url: url))
         return view
     }
 
-    func updateUIView(_ view: WKWebView, context: Context) { if view.url != url { view.load(URLRequest(url: url)) } }
+    func updateUIView(_ view: WKWebView, context: Context) {
+        view.backgroundColor = Self.canvasUIColor
+        view.scrollView.backgroundColor = Self.canvasUIColor
+        view.underPageBackgroundColor = Self.canvasUIColor
+        if view.url != url { view.load(URLRequest(url: url)) }
+    }
 }
