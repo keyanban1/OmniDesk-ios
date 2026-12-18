@@ -62,3 +62,4 @@ build
 
 .claude
 .DS_Store
+.worktrees/
