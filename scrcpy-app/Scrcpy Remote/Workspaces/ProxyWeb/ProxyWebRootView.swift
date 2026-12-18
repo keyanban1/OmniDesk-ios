@@ -103,8 +103,19 @@ struct ProxyWebRootView: View {
             }.padding(.horizontal)
 
             if let warning = browser.proxyWarning {
-                ContentUnavailableView("无法安全代理", systemImage: "network.slash", description: Text(warning))
-                    .frame(maxWidth: .infinity, maxHeight: .infinity)
+                VStack(spacing: 12) {
+                    Image(systemName: "network.slash")
+                        .font(.system(size: 38))
+                        .foregroundColor(.orange)
+                    Text("无法安全代理")
+                        .font(.headline)
+                    Text(warning)
+                        .font(.caption)
+                        .foregroundColor(.secondary)
+                        .multilineTextAlignment(.center)
+                }
+                .padding()
+                .frame(maxWidth: .infinity, maxHeight: .infinity)
             } else if let tab = browser.activeTab {
                 ProxyWebWKView(webView: tab.webView)
                     .id(tab.id)
