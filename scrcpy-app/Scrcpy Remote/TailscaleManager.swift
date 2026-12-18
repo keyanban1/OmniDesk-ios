@@ -268,7 +268,7 @@ class TailscaleManager {
                 if (status == 1 && started) || status == -1 {
                     break
                 }
-                try? await Task.sleep(nanoseconds: 500_000_000)
+                Thread.sleep(forTimeInterval: 0.5)
             }
         }
     }
@@ -410,7 +410,7 @@ class TailscaleManager {
                     return
                 }
 
-                try? await Task.sleep(nanoseconds: 500_000_000)
+                Thread.sleep(forTimeInterval: 0.5)
                 attempt += 1
             }
 
@@ -767,7 +767,7 @@ class TailscaleManager {
                 } else if status == -1 {
                     return nil
                 }
-                try? await Task.sleep(nanoseconds: 500_000_000)
+                Thread.sleep(forTimeInterval: 0.5)
             }
 
             guard self.getConnectionStatus() == 1 && self.isStarted() else {
