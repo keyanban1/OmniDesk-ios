@@ -80,12 +80,21 @@ type RelayState struct {
 }
 
 // TestResult reports reachability and latency to an upstream proxy configuration.
+type SiteTestResult struct {
+	Site       string `json:"site"`
+	Reachable  bool   `json:"reachable"`
+	StatusCode int    `json:"statusCode,omitempty"`
+	LatencyMs  int64  `json:"latencyMs"`
+	Error      string `json:"error,omitempty"`
+}
+
 type TestResult struct {
-	Reachable bool   `json:"reachable"`
-	LatencyMs int64  `json:"latencyMs"`
-	UsedRoute string `json:"usedRoute,omitempty"` // "direct" | "tailscale" | "auto"
-	Message   string `json:"message,omitempty"`
-	Error     string `json:"error,omitempty"`
+	Reachable bool             `json:"reachable"`
+	LatencyMs int64            `json:"latencyMs"`
+	UsedRoute string           `json:"usedRoute,omitempty"` // "direct" | "tailscale" | "auto"
+	Message   string           `json:"message,omitempty"`
+	Error     string           `json:"error,omitempty"`
+	Sites     []SiteTestResult `json:"sites,omitempty"`
 }
 
 // Relay hosts a passwordless loopback SOCKS5 listener for WKWebView / WKDownload
@@ -224,100 +233,162 @@ func (r *Relay) stateLocked() RelayState {
 	}
 }
 
-// TestUpstream probes reachability and handshake health for a candidate RelayConfig.
+// TestUpstream verifies the configured proxy handshake and independently probes Baidu and Google through it.
+// Reachable means the proxy endpoint accepted its protocol handshake; Sites contains end-to-end website results.
 func (r *Relay) TestUpstream(ctx context.Context, cfg RelayConfig) TestResult {
 	normalized, err := normalizeConfig(cfg)
 	if err != nil {
 		return TestResult{Reachable: false, Error: err.Error()}
 	}
 
+	usedRoute := string(normalized.Transport)
 	if normalized.Mode == ModeBuiltin {
-		if normalized.Transport == TransportTailscale {
-			if r.tsDialer == nil || !r.tsDialer.IsRunning() {
-				return TestResult{
-					Reachable: false,
-					UsedRoute: "tailscale",
-					Error:     "内置 Tailscale 节点尚未在线，请先在 Tailscale 设置中启动并登录",
-				}
-			}
-			return TestResult{
-				Reachable: true,
-				LatencyMs: 1,
-				UsedRoute: "tailscale",
-				Message:   "内置 Tailscale 出口已就绪",
-			}
+		if normalized.Transport == TransportTailscale && (r.tsDialer == nil || !r.tsDialer.IsRunning()) {
+			return TestResult{Reachable: false, UsedRoute: "tailscale", Error: "内置 Tailscale 节点尚未在线，请先在 Tailscale 设置中启动并登录"}
 		}
 		if normalized.Transport == TransportAuto && r.tsDialer != nil && r.tsDialer.IsRunning() {
-			return TestResult{
-				Reachable: true,
-				LatencyMs: 1,
-				UsedRoute: "auto (direct + tailscale)",
-				Message:   "直连与 Tailscale 双出口已就绪",
-			}
+			usedRoute = "auto"
+		} else if normalized.Transport == TransportAuto {
+			usedRoute = "direct"
 		}
-		return TestResult{
-			Reachable: true,
-			LatencyMs: 1,
-			UsedRoute: "direct",
-			Message:   "直连网络出口已就绪",
+	} else {
+		upstreamAddr := net.JoinHostPort(normalized.Host, strconv.Itoa(normalized.Port))
+		probeCtx, cancel := context.WithTimeout(ctx, 8*time.Second)
+		defer cancel()
+		start := time.Now()
+		conn, route, dialErr := r.dialTransport(probeCtx, upstreamAddr, normalized.Transport)
+		usedRoute = route
+		if dialErr != nil {
+			return TestResult{Reachable: false, UsedRoute: route, LatencyMs: time.Since(start).Milliseconds(), Error: dialErr.Error()}
+		}
+		_ = conn.SetDeadline(time.Now().Add(5 * time.Second))
+		switch normalized.Mode {
+		case ModeSOCKS5:
+			dialErr = negotiateSOCKS5Auth(conn, normalized.Username, normalized.Password)
+		case ModeHTTPS:
+			tlsConn := tls.Client(conn, &tls.Config{ServerName: normalized.Host, InsecureSkipVerify: normalized.AllowInsecureTLS})
+			dialErr = tlsConn.HandshakeContext(probeCtx)
+			if dialErr == nil {
+				conn = tlsConn
+			}
+		case ModeHTTP:
+			// A successful TCP connection is only a transport-level check. Site probes below verify CONNECT.
+		}
+		_ = conn.Close()
+		if dialErr != nil {
+			return TestResult{Reachable: false, UsedRoute: route, LatencyMs: time.Since(start).Milliseconds(), Error: fmt.Sprintf("代理握手失败: %v", dialErr)}
 		}
 	}
-
-	upstreamAddr := net.JoinHostPort(normalized.Host, strconv.Itoa(normalized.Port))
-	probeCtx, cancel := context.WithTimeout(ctx, 10*time.Second)
-	defer cancel()
 
 	start := time.Now()
-	conn, usedRoute, err := r.dialTransport(probeCtx, upstreamAddr, normalized.Transport)
-	if err != nil {
-		return TestResult{
-			Reachable: false,
-			UsedRoute: usedRoute,
-			LatencyMs: time.Since(start).Milliseconds(),
-			Error:     err.Error(),
-		}
-	}
-	defer conn.Close()
-	_ = conn.SetDeadline(time.Now().Add(8 * time.Second))
-
-	switch normalized.Mode {
-	case ModeSOCKS5:
-		if err := negotiateSOCKS5Auth(conn, normalized.Username, normalized.Password); err != nil {
-			return TestResult{
-				Reachable: false,
-				UsedRoute: usedRoute,
-				LatencyMs: time.Since(start).Milliseconds(),
-				Error:     fmt.Sprintf("SOCKS5 握手/认证失败: %v", err),
-			}
-		}
-	case ModeHTTPS:
-		tlsConn := tls.Client(conn, &tls.Config{
-			ServerName:         normalized.Host,
-			InsecureSkipVerify: normalized.AllowInsecureTLS,
-		})
-		if err := tlsConn.HandshakeContext(probeCtx); err != nil {
-			return TestResult{
-				Reachable: false,
-				UsedRoute: usedRoute,
-				LatencyMs: time.Since(start).Milliseconds(),
-				Error:     fmt.Sprintf("HTTPS 代理 TLS 握手失败: %v", err),
-			}
-		}
-		_ = tlsConn.Close()
-	case ModeHTTP:
-		// TCP handshake succeeded; HTTP proxy is reachable.
-	}
-
+	sites := r.testSites(ctx, normalized)
 	latency := time.Since(start).Milliseconds()
-	if latency <= 0 {
+	if latency < 1 {
 		latency = 1
 	}
 	return TestResult{
 		Reachable: true,
 		LatencyMs: latency,
 		UsedRoute: usedRoute,
-		Message:   fmt.Sprintf("代理可达（经 %s，%dms）", usedRoute, latency),
+		Sites:     sites,
+		Message:   fmt.Sprintf("代理握手成功；百度%s，Google%s", siteState(sites, "www.baidu.com"), siteState(sites, "www.google.com")),
 	}
+}
+
+func siteState(sites []SiteTestResult, hostname string) string {
+	for _, result := range sites {
+		if result.Site == hostname {
+			if result.Reachable {
+				return "可访问"
+			}
+			return "不可访问"
+		}
+	}
+	return "未测试"
+}
+
+func (r *Relay) testSites(ctx context.Context, cfg RelayConfig) []SiteTestResult {
+	hosts := []string{"www.baidu.com", "www.google.com"}
+	results := make([]SiteTestResult, len(hosts))
+	var wg sync.WaitGroup
+	for i, host := range hosts {
+		wg.Add(1)
+		go func(index int, site string) {
+			defer wg.Done()
+			results[index] = r.probeSite(ctx, cfg, site)
+		}(i, host)
+	}
+	wg.Wait()
+	return results
+}
+
+func (r *Relay) probeSite(parent context.Context, cfg RelayConfig, host string) SiteTestResult {
+	result := SiteTestResult{Site: host}
+	start := time.Now()
+	ctx, cancel := context.WithTimeout(parent, 5*time.Second)
+	defer cancel()
+	address := net.JoinHostPort(host, "443")
+	conn, _, err := r.dialTransport(ctx, address, cfg.Transport)
+	if err != nil {
+		result.Error = err.Error()
+		result.LatencyMs = time.Since(start).Milliseconds()
+		return result
+	}
+	defer conn.Close()
+	if deadline, ok := ctx.Deadline(); ok {
+		_ = conn.SetDeadline(deadline)
+	}
+
+	switch cfg.Mode {
+	case ModeSOCKS5:
+		if err = negotiateSOCKS5Auth(conn, cfg.Username, cfg.Password); err == nil {
+			err = sendSOCKS5Connect(conn, host, 443)
+		}
+	case ModeHTTP, ModeHTTPS:
+		if cfg.Mode == ModeHTTPS {
+			tlsProxy := tls.Client(conn, &tls.Config{ServerName: cfg.Host, InsecureSkipVerify: cfg.AllowInsecureTLS})
+			if err = tlsProxy.HandshakeContext(ctx); err == nil {
+				conn = tlsProxy
+			}
+		}
+		if err == nil {
+			conn, err = openHTTPConnectTunnel(ctx, conn, cfg, host, 443)
+		}
+	case ModeBuiltin:
+		// The selected transport already connected directly or through Tailscale.
+	}
+	if err != nil {
+		result.Error = err.Error()
+		result.LatencyMs = time.Since(start).Milliseconds()
+		return result
+	}
+
+	tlsSite := tls.Client(conn, &tls.Config{ServerName: host, MinVersion: tls.VersionTLS12})
+	if err = tlsSite.HandshakeContext(ctx); err != nil {
+		result.Error = fmt.Sprintf("TLS 握手失败: %v", err)
+		result.LatencyMs = time.Since(start).Milliseconds()
+		return result
+	}
+	request := fmt.Sprintf("GET / HTTP/1.1\r\nHost: %s\r\nUser-Agent: OmniDesk-ProxyWeb-Test\r\nConnection: close\r\n\r\n", host)
+	if _, err = io.WriteString(tlsSite, request); err != nil {
+		result.Error = fmt.Sprintf("发送网页请求失败: %v", err)
+		result.LatencyMs = time.Since(start).Milliseconds()
+		return result
+	}
+	response, err := http.ReadResponse(bufio.NewReader(tlsSite), &http.Request{Method: http.MethodGet})
+	if err != nil {
+		result.Error = fmt.Sprintf("读取网页响应失败: %v", err)
+		result.LatencyMs = time.Since(start).Milliseconds()
+		return result
+	}
+	result.StatusCode = response.StatusCode
+	_ = response.Body.Close()
+	result.Reachable = response.StatusCode >= 100 && response.StatusCode <= 599
+	result.LatencyMs = time.Since(start).Milliseconds()
+	if !result.Reachable {
+		result.Error = fmt.Sprintf("HTTP 状态码 %d", response.StatusCode)
+	}
+	return result
 }
 
 func (r *Relay) serveLoop(ctx context.Context, ln net.Listener) {

@@ -48,9 +48,21 @@ struct ProxyProfileEditSheet: View {
 
                 if let result = store.testResult {
                     Section("连接测试") {
-                        Label(result.reachable ? "可连接" : "不可连接", systemImage: result.reachable ? "checkmark.circle.fill" : "xmark.circle.fill")
+                        Label(result.reachable ? "代理握手成功" : "代理不可连接", systemImage: result.reachable ? "checkmark.circle.fill" : "xmark.circle.fill")
                             .foregroundStyle(result.reachable ? .green : .red)
                         if let message = result.message { Text(message).font(.caption) }
+                        if let route = result.usedRoute { Text("路由：\(route) · 耗时 \(result.latencyMs)ms").font(.caption).foregroundStyle(.secondary) }
+                        ForEach(result.sites ?? []) { site in
+                            HStack {
+                                Image(systemName: site.reachable ? "checkmark.circle.fill" : "xmark.circle.fill")
+                                    .foregroundStyle(site.reachable ? .green : .red)
+                                Text(site.site).font(.caption)
+                                Spacer()
+                                if let code = site.statusCode { Text("HTTP \(code)").font(.caption2).foregroundStyle(.secondary) }
+                                Text("\(site.latencyMs)ms").font(.caption2).foregroundStyle(.secondary)
+                            }
+                            if let error = site.error { Text(error).font(.caption2).foregroundStyle(.red) }
+                        }
                         if let error = result.error { Text(error).font(.caption).foregroundStyle(.red) }
                     }
                 }

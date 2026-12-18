@@ -52,10 +52,20 @@ struct ProxyRelayState: Codable, Equatable {
     let lastError: String?
 }
 
+struct ProxySiteTestResult: Codable, Equatable, Identifiable {
+    var id: String { site }
+    let site: String
+    let reachable: Bool
+    let statusCode: Int?
+    let latencyMs: Int64
+    let error: String?
+}
+
 struct ProxyTestResult: Codable, Equatable {
     let reachable: Bool
     let latencyMs: Int64
     let usedRoute: String?
     let message: String?
     let error: String?
+    let sites: [ProxySiteTestResult]?
 }

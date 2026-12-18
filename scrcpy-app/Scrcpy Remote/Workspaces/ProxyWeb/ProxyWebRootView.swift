@@ -1,13 +1,12 @@
 import SwiftUI
 import UIKit
 import WebKit
+import Network
 import QuickLook
 
 struct ProxyWebRootView: View {
     @StateObject private var store = ProxyWebStore.shared
-    @State private var address: String = ""
-    @State private var url: URL = URL(string: "about:blank")!
-    @State private var incognito = false
+    @StateObject private var browser = ProxyWebBrowserModel()
     @State private var editingProfile: ProxyProfile?
     @State private var showProfileEditor = false
     @State private var previewURL: URL?
@@ -28,7 +27,13 @@ struct ProxyWebRootView: View {
             }
             .task {
                 if !BridgeClient.shared.isStarted { try? BridgeClient.shared.start() }
-                if let profile = store.selectedProfile { await store.configure(profile) }
+                await applySelectedProfile()
+            }
+            .onChange(of: store.selectedProfileID) { _ in
+                Task { await applySelectedProfile() }
+            }
+            .onChange(of: store.relayState?.localPort) { _ in
+                browser.configure(profile: store.selectedProfile, relayPort: store.relayState?.localPort ?? 0)
             }
         }
     }
@@ -42,26 +47,71 @@ struct ProxyWebRootView: View {
     }
 
     private var browseTab: some View {
-        VStack(spacing: 10) {
-            HStack {
-                TextField("输入网址或搜索", text: $address)
+        VStack(spacing: 8) {
+            HStack(spacing: 8) {
+                TextField("输入网址或搜索", text: $browser.address)
                     .textInputAutocapitalization(.never).keyboardType(.URL)
+                    .submitLabel(.go).onSubmit { browser.openAddress() }
                     .padding(10).background(AppTheme.cardElevated).cornerRadius(12)
-                Button { openAddress() } label: { Image(systemName: "arrow.right.circle.fill").font(.title2) }
-                Button { incognito.toggle() } label: { Image(systemName: incognito ? "eye.slash.fill" : "eye.fill") }
+                Button { browser.openAddress() } label: { Image(systemName: "arrow.right.circle.fill").font(.title2) }
             }.padding(.horizontal)
 
-            HStack {
-                Circle().fill(store.relayState?.listening == true ? .green : .orange).frame(width: 8, height: 8)
-                Text(store.statusMessage).font(.caption).foregroundStyle(.secondary)
+            if let activeTab = browser.activeTab {
+                ProxyWebProgressBar(tab: activeTab)
+                    .padding(.horizontal)
+            } else {
+                Color.clear.frame(height: 2).padding(.horizontal)
+            }
+
+            HStack(spacing: 16) {
+                Button { browser.goBack() } label: { Image(systemName: "chevron.left") }.disabled(!(browser.activeTab?.canGoBack ?? false))
+                Button { browser.goForward() } label: { Image(systemName: "chevron.right") }.disabled(!(browser.activeTab?.canGoForward ?? false))
+                Button { browser.reloadOrStop() } label: { Image(systemName: browser.activeTab?.isLoading == true ? "xmark" : "arrow.clockwise") }
                 Spacer()
-                if let profile = store.selectedProfile { Text(profile.name).font(.caption.weight(.semibold)) }
+                Button { browser.toggleDesktopMode() } label: {
+                    Label(browser.activeTab?.isDesktopMode == true ? "桌面版" : "手机版", systemImage: "desktopcomputer")
+                        .labelStyle(.titleAndIcon).font(.caption)
+                }
+                Button { browser.toggleIncognito() } label: { Image(systemName: browser.incognito ? "eye.slash.fill" : "eye.fill") }
+                Button { browser.openNewTab() } label: { Image(systemName: "plus.square") }
+                Button { browser.showingTabs.toggle() } label: { Text("\(browser.tabs.count)").font(.caption.weight(.bold)).padding(6).background(AppTheme.cardElevated, in: Circle()) }
+            }.buttonStyle(.plain).padding(.horizontal).id(browser.navigationRevision)
+
+            if browser.showingTabs {
+                ScrollView(.horizontal, showsIndicators: false) {
+                    HStack(spacing: 8) {
+                        ForEach(browser.tabs) { tab in
+                            HStack(spacing: 6) {
+                                Button { browser.select(tab) } label: {
+                                    Text(tab.title.isEmpty ? "新标签页" : tab.title).lineLimit(1).frame(maxWidth: 140)
+                                }.buttonStyle(.plain)
+                                Button { browser.close(tab) } label: { Image(systemName: "xmark.circle.fill") }.buttonStyle(.plain)
+                            }
+                            .font(.caption).padding(.horizontal, 10).padding(.vertical, 7)
+                            .background(tab.id == browser.activeTab?.id ? AppTheme.cardElevated : Color.clear, in: Capsule())
+                            .overlay(Capsule().stroke(AppTheme.border))
+                        }
+                    }.padding(.horizontal).id(browser.navigationRevision)
+                }
+            }
+
+            HStack(spacing: 6) {
+                Circle().fill(store.relayState?.listening == true ? .green : .orange).frame(width: 8, height: 8)
+                Text(browser.proxyWarning ?? store.statusMessage).font(.caption).foregroundStyle(browser.proxyWarning == nil ? .secondary : .orange).lineLimit(1)
+                Spacer()
+                if let profile = store.selectedProfile { Text(profile.name).font(.caption.weight(.semibold)).lineLimit(1) }
             }.padding(.horizontal)
 
-            ProxyWebWKView(url: $url, profile: store.selectedProfile, relayPort: store.relayState?.localPort ?? 0, incognito: incognito)
-                .clipShape(RoundedRectangle(cornerRadius: 16, style: .continuous))
-                .overlay(RoundedRectangle(cornerRadius: 16).stroke(AppTheme.border))
-                .padding(.horizontal).padding(.bottom, 8)
+            if let warning = browser.proxyWarning {
+                ContentUnavailableView("无法安全代理", systemImage: "network.slash", description: Text(warning))
+                    .frame(maxWidth: .infinity, maxHeight: .infinity)
+            } else if let tab = browser.activeTab {
+                ProxyWebWKView(webView: tab.webView)
+                    .id(tab.id)
+                    .clipShape(RoundedRectangle(cornerRadius: 16, style: .continuous))
+                    .overlay(RoundedRectangle(cornerRadius: 16).stroke(AppTheme.border))
+                    .padding(.horizontal).padding(.bottom, 8)
+            }
         }.background(AppTheme.canvas)
     }
 
@@ -176,59 +226,282 @@ struct ProxyWebRootView: View {
         .quickLookPreview($previewURL)
     }
 
-    private func openAddress() {
+    @MainActor
+    private func applySelectedProfile() async {
+        if let profile = store.selectedProfile { await store.configure(profile) }
+        browser.configure(profile: store.selectedProfile, relayPort: store.relayState?.localPort ?? 0)
+    }
+
+}
+
+@MainActor
+final class ProxyWebTab: ObservableObject, Identifiable {
+    let id = UUID()
+    let webView: WKWebView
+    @Published var title = "新标签页"
+    @Published var address = ""
+    @Published var isLoading = false
+    @Published var estimatedProgress: Double = 0
+    @Published var canGoBack = false
+    @Published var canGoForward = false
+    @Published var isDesktopMode = false
+    private var progressObservation: NSKeyValueObservation?
+
+    init(webView: WKWebView, desktop: Bool) {
+        self.webView = webView
+        self.isDesktopMode = desktop
+        self.estimatedProgress = webView.estimatedProgress
+        self.progressObservation = webView.observe(\.estimatedProgress, options: [.initial, .new]) { [weak self] observedWebView, _ in
+            DispatchQueue.main.async {
+                self?.estimatedProgress = observedWebView.estimatedProgress
+            }
+        }
+    }
+}
+
+@MainActor
+final class ProxyWebBrowserModel: NSObject, ObservableObject, WKNavigationDelegate, WKUIDelegate, WKDownloadDelegate {
+    private static let desktopUA = "Mozilla/5.0 (Macintosh; Intel Mac OS X 10_15_7) AppleWebKit/605.1.15 (KHTML, like Gecko) Version/17.6 Safari/605.1.15"
+    private static let websiteStoreID = UUID(uuidString: "A8D0C6A4-1186-4A2D-B5C5-6F81F10C31B0")!
+    private static var persistentStore: WKWebsiteDataStore?
+
+    @Published private(set) var tabs: [ProxyWebTab] = []
+    @Published private(set) var activeTabID: UUID?
+    @Published var address = ""
+    @Published var incognito = false
+    @Published var showingTabs = false
+    @Published private(set) var proxyWarning: String?
+    @Published private(set) var navigationRevision = 0
+
+    private var profile: ProxyProfile?
+    private var relayPort = 0
+    private var downloadDestinationRecords: [ObjectIdentifier: (record: ProxyDownloadRecord, destination: URL)] = [:]
+
+    var activeTab: ProxyWebTab? { tabs.first(where: { $0.id == activeTabID }) }
+
+    override init() {
+        super.init()
+        openNewTab()
+    }
+
+    func configure(profile: ProxyProfile?, relayPort: Int) {
+        let changed = self.profile != profile || self.relayPort != relayPort
+        self.profile = profile
+        self.relayPort = relayPort
+        if #available(iOS 17.0, *) {
+            if relayPort <= 0 {
+                proxyWarning = "本地代理中继尚未就绪，已暂停浏览，避免请求绕过代理。"
+            } else {
+                proxyWarning = nil
+            }
+        } else if profile.map({ $0.mode != .builtin || $0.transport != .direct }) == true {
+            proxyWarning = "当前系统为 iOS 16，WKWebView 不支持自定义代理。为避免请求绕过代理，浏览已暂停；请升级到 iOS 17 或更高版本。"
+        } else {
+            proxyWarning = nil
+        }
+        guard changed else { return }
+        let saved = tabs.map { ($0.webView.url, $0.isDesktopMode) }
+        tabs.removeAll()
+        activeTabID = nil
+        for (url, desktop) in saved {
+            let tab = makeTab(desktop: desktop)
+            tabs.append(tab)
+            if let url { tab.webView.load(URLRequest(url: url)) }
+        }
+        if tabs.isEmpty { openNewTab() }
+        if let activeTab { address = activeTab.webView.url?.absoluteString ?? "" }
+    }
+
+    func openNewTab(url: URL? = nil) {
+        let tab = makeTab(desktop: activeTab?.isDesktopMode ?? false)
+        tabs.append(tab)
+        activeTabID = tab.id
+        address = url?.absoluteString ?? ""
+        if let url { tab.webView.load(URLRequest(url: url)) }
+        showingTabs = false
+    }
+
+    func select(_ tab: ProxyWebTab) {
+        guard tabs.contains(where: { $0.id == tab.id }) else { return }
+        activeTabID = tab.id
+        address = tab.webView.url?.absoluteString ?? ""
+        showingTabs = false
+    }
+
+    func close(_ tab: ProxyWebTab) {
+        guard let index = tabs.firstIndex(where: { $0.id == tab.id }) else { return }
+        tab.webView.stopLoading()
+        tab.webView.navigationDelegate = nil
+        tab.webView.uiDelegate = nil
+        tabs.remove(at: index)
+        if tabs.isEmpty { openNewTab(); return }
+        if activeTabID == tab.id { activeTabID = tabs[min(index, tabs.count - 1)].id }
+        address = activeTab?.webView.url?.absoluteString ?? ""
+    }
+
+    func openAddress() {
         var text = address.trimmingCharacters(in: .whitespacesAndNewlines)
         guard !text.isEmpty else { return }
-        if text.contains(".") && !text.contains("://") { text = "https://" + text }
-        if let normalized = URL(string: text) { url = normalized }
+        if !text.contains("://") {
+            text = text.contains(".") ? "https://" + text : "https://www.google.com/search?q=" + (text.addingPercentEncoding(withAllowedCharacters: .urlQueryAllowed) ?? text)
+        }
+        guard let url = URL(string: text), let tab = activeTab else { return }
+        tab.webView.load(URLRequest(url: url))
+    }
+
+    func goBack() { if activeTab?.webView.canGoBack == true { activeTab?.webView.goBack() } }
+    func goForward() { if activeTab?.webView.canGoForward == true { activeTab?.webView.goForward() } }
+    func reloadOrStop() {
+        guard let webView = activeTab?.webView else { return }
+        if webView.isLoading { webView.stopLoading() } else { webView.reload() }
+    }
+
+    func toggleDesktopMode() {
+        guard let tab = activeTab else { return }
+        tab.isDesktopMode.toggle()
+        tab.webView.customUserAgent = tab.isDesktopMode ? Self.desktopUA : nil
+        if let url = tab.webView.url { tab.webView.load(URLRequest(url: url)) }
+        navigationRevision &+= 1
+    }
+
+    func toggleIncognito() {
+        incognito.toggle()
+        let saved = tabs.map { ($0.webView.url, $0.isDesktopMode) }
+        tabs.removeAll()
+        activeTabID = nil
+        for (url, desktop) in saved {
+            let tab = makeTab(desktop: desktop)
+            tabs.append(tab)
+            if let url { tab.webView.load(URLRequest(url: url)) }
+        }
+        if tabs.isEmpty { openNewTab() }
+    }
+
+    private func makeTab(desktop: Bool, configuration suppliedConfiguration: WKWebViewConfiguration? = nil) -> ProxyWebTab {
+        let configuration = suppliedConfiguration ?? WKWebViewConfiguration()
+        if suppliedConfiguration == nil {
+            configuration.websiteDataStore = websiteDataStore()
+            configuration.defaultWebpagePreferences.preferredContentMode = desktop ? .desktop : .mobile
+        }
+        let webView = WKWebView(frame: .zero, configuration: configuration)
+        webView.navigationDelegate = self
+        webView.uiDelegate = self
+        webView.allowsBackForwardNavigationGestures = true
+        webView.customUserAgent = desktop ? Self.desktopUA : nil
+        webView.isOpaque = false
+        webView.backgroundColor = Self.canvasUIColor
+        webView.scrollView.isOpaque = false
+        webView.scrollView.backgroundColor = Self.canvasUIColor
+        webView.underPageBackgroundColor = Self.canvasUIColor
+        return ProxyWebTab(webView: webView, desktop: desktop)
+    }
+
+    private func websiteDataStore() -> WKWebsiteDataStore {
+        if incognito {
+            let store = WKWebsiteDataStore.nonPersistent()
+            if #available(iOS 17.0, *), relayPort > 0, let port = NWEndpoint.Port(rawValue: UInt16(relayPort)) {
+                store.proxyConfigurations = [ProxyConfiguration(socksv5Proxy: NWEndpoint.hostPort(host: .ipv4(.loopback), port: port))]
+            }
+            return store
+        }
+        if #available(iOS 17.0, *) {
+            let store = Self.persistentStore ?? WKWebsiteDataStore(forIdentifier: Self.websiteStoreID)
+            Self.persistentStore = store
+            if relayPort > 0, let port = NWEndpoint.Port(rawValue: UInt16(relayPort)) {
+                store.proxyConfigurations = [ProxyConfiguration(socksv5Proxy: NWEndpoint.hostPort(host: .ipv4(.loopback), port: port))]
+            }
+            return store
+        }
+        return WKWebsiteDataStore.default()
+    }
+
+    private static var canvasUIColor: UIColor {
+        UIColor { traits in
+            traits.userInterfaceStyle == .dark
+                ? UIColor(red: 0.043, green: 0.055, blue: 0.078, alpha: 1)
+                : UIColor(red: 0.949, green: 0.961, blue: 0.976, alpha: 1)
+        }
+    }
+
+    private func tab(for webView: WKWebView) -> ProxyWebTab? { tabs.first(where: { $0.webView === webView }) }
+    private func sync(_ webView: WKWebView) {
+        guard let tab = tab(for: webView) else { return }
+        tab.title = webView.title ?? webView.url?.host ?? "新标签页"
+        tab.address = webView.url?.absoluteString ?? ""
+        tab.isLoading = webView.isLoading
+        tab.canGoBack = webView.canGoBack
+        tab.canGoForward = webView.canGoForward
+        if activeTabID == tab.id { address = tab.address }
+        navigationRevision &+= 1
+    }
+
+    func webView(_ webView: WKWebView, didStartProvisionalNavigation navigation: WKNavigation!) { sync(webView) }
+    func webView(_ webView: WKWebView, didCommit navigation: WKNavigation!) { sync(webView) }
+    func webView(_ webView: WKWebView, didFinish navigation: WKNavigation!) { sync(webView) }
+    func webView(_ webView: WKWebView, didFail navigation: WKNavigation!, withError error: Error) { sync(webView) }
+    func webView(_ webView: WKWebView, didFailProvisionalNavigation navigation: WKNavigation!, withError error: Error) { sync(webView) }
+
+    func webView(_ webView: WKWebView, createWebViewWith configuration: WKWebViewConfiguration, for navigationAction: WKNavigationAction, windowFeatures: WKWindowFeatures) -> WKWebView? {
+        guard let parent = tab(for: webView) else { return nil }
+        let child = makeTab(desktop: parent.isDesktopMode, configuration: configuration)
+        tabs.append(child)
+        activeTabID = child.id
+        return child.webView
+    }
+
+    func webViewDidClose(_ webView: WKWebView) {
+        if let tab = tab(for: webView) { close(tab) }
+    }
+
+    func webView(_ webView: WKWebView, decidePolicyFor navigationAction: WKNavigationAction, decisionHandler: @escaping (WKNavigationActionPolicy) -> Void) {
+        if navigationAction.shouldPerformDownload { decisionHandler(.download) } else { decisionHandler(.allow) }
+    }
+    func webView(_ webView: WKWebView, navigationAction: WKNavigationAction, didBecome download: WKDownload) { download.delegate = self }
+    func webView(_ webView: WKWebView, decidePolicyFor navigationResponse: WKNavigationResponse, decisionHandler: @escaping (WKNavigationResponsePolicy) -> Void) {
+        decisionHandler(navigationResponse.canShowMIMEType ? .allow : .download)
+    }
+    func webView(_ webView: WKWebView, navigationResponse: WKNavigationResponse, didBecome download: WKDownload) { download.delegate = self }
+
+    func webView(_ webView: WKWebView, didReceive challenge: URLAuthenticationChallenge, completionHandler: @escaping (URLSession.AuthChallengeDisposition, URLCredential?) -> Void) {
+        if profile?.allowInsecureTls == true, challenge.protectionSpace.authenticationMethod == NSURLAuthenticationMethodServerTrust,
+           let trust = challenge.protectionSpace.serverTrust {
+            completionHandler(.useCredential, URLCredential(trust: trust))
+        } else { completionHandler(.performDefaultHandling, nil) }
+    }
+
+    func download(_ download: WKDownload, decideDestinationUsing response: URLResponse, suggestedFilename: String, completionHandler: @escaping (URL?) -> Void) {
+        let record = ProxyDownloadManager.shared.begin(fileName: suggestedFilename)
+        let destination = ProxyDownloadManager.shared.destination(for: record)
+        downloadDestinationRecords[ObjectIdentifier(download)] = (record, destination)
+        completionHandler(destination)
+    }
+    func downloadDidFinish(_ download: WKDownload) {
+        if let pair = downloadDestinationRecords.removeValue(forKey: ObjectIdentifier(download)) { ProxyDownloadManager.shared.completed(pair.record, destination: pair.destination) }
+    }
+    func download(_ download: WKDownload, didFailWithError error: Error, resumeData: Data?) {
+        if let pair = downloadDestinationRecords.removeValue(forKey: ObjectIdentifier(download)) { ProxyDownloadManager.shared.failed(pair.record, error: error) }
+    }
+}
+
+private struct ProxyWebProgressBar: View {
+    @ObservedObject var tab: ProxyWebTab
+
+    var body: some View {
+        ProgressView(value: tab.estimatedProgress)
+            .progressViewStyle(.linear)
+            .tint(.accentColor)
+            .frame(height: 2)
+            .opacity(tab.isLoading ? 1 : 0)
+            .accessibilityLabel("网页加载进度")
     }
 }
 
 @available(iOS 16.0, *)
 struct ProxyWebWKView: UIViewRepresentable {
-    private static let canvasUIColor = UIColor { traits in
-        traits.userInterfaceStyle == .dark
-            ? UIColor(red: 0.043, green: 0.055, blue: 0.078, alpha: 1)
-            : UIColor(red: 0.949, green: 0.961, blue: 0.976, alpha: 1)
-    }
-
-    @Binding var url: URL
-    let profile: ProxyProfile?
-    let relayPort: Int
-    let incognito: Bool
-
-    func makeCoordinator() -> ProxyWebBrowserCoordinator {
-        ProxyWebBrowserCoordinator(allowInsecure: profile?.allowInsecureTls ?? false)
-    }
-
+    let webView: WKWebView
     func makeUIView(context: Context) -> WKWebView {
-        let configuration = WKWebViewConfiguration()
-        if incognito {
-            configuration.websiteDataStore = .nonPersistent()
-        } else if #available(iOS 17.0, *) {
-            if let identifier = UUID(uuidString: "A8D0C6A4-1186-4A2D-B5C5-6F81F10C31B0") {
-                configuration.websiteDataStore = WKWebsiteDataStore(forIdentifier: identifier)
-            }
-        }
-        if #available(iOS 17.0, *) {
-            _ = relayPort
-        }
-        let view = WKWebView(frame: .zero, configuration: configuration)
-        view.navigationDelegate = context.coordinator
-        view.isOpaque = false
-        view.backgroundColor = Self.canvasUIColor
-        view.scrollView.isOpaque = false
-        view.scrollView.backgroundColor = Self.canvasUIColor
-        view.underPageBackgroundColor = Self.canvasUIColor
-        view.allowsBackForwardNavigationGestures = true
-        view.load(URLRequest(url: url))
-        return view
+        webView.removeFromSuperview()
+        return webView
     }
-
-    func updateUIView(_ view: WKWebView, context: Context) {
-        view.backgroundColor = Self.canvasUIColor
-        view.scrollView.backgroundColor = Self.canvasUIColor
-        view.underPageBackgroundColor = Self.canvasUIColor
-        if view.url != url { view.load(URLRequest(url: url)) }
-    }
+    func updateUIView(_ uiView: WKWebView, context: Context) {}
 }
