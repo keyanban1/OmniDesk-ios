@@ -48,6 +48,11 @@ final class AppState: ObservableObject {
     private var pendingReprobeAfterConnect = false
     private var tsPostReadyRetryCount = 0
 
+    var isTailscaleConnecting: Bool {
+        let st = UnifiedTailscaleStore.shared.status
+        return st.started && !st.isRunning && !st.needsLogin
+    }
+
     var activeServer: ServerProfile? {
         if let id = activeServerId, let match = servers.first(where: { $0.id == id }) {
             return match
@@ -102,6 +107,14 @@ final class AppState: ObservableObject {
         }
         applyTailscaleStatus(UnifiedTailscaleStore.shared.status)
         guard !isDemoMode, activeServer != nil, !isConnecting else { return }
+
+        if isTailscaleConnecting && (routeState.activeRoute == "tailscale" || routeState.activeRoute == "none" || snapshot == nil) {
+            waitingForTailscale = true
+            sessionError = nil
+            AppLogger.shared.info("lifecycle", "Tailscale is reconnecting after foreground resume; deferring PVE refresh until online")
+            return
+        }
+
         if snapshot == nil || routeState.mode == .auto {
             await reprobeRoutes()
         } else {
@@ -162,8 +175,15 @@ final class AppState: ObservableObject {
             if waitingForTailscale {
                 waitingForTailscale = false
                 if newStatus.needsLogin {
-                    sessionError = "Tailscale 需要重新登录认证，请前往「设置 → Tailscale」完成登录。"
+                    sessionError = nil
                 }
+            }
+            return
+        }
+
+        if !newStatus.isRunning {
+            if waitingForTailscale {
+                sessionError = nil
             }
             return
         }
@@ -187,17 +207,30 @@ final class AppState: ObservableObject {
         }
     }
 
+    private func isTransientTailscaleProxyError(_ error: Error) -> Bool {
+        if isTailscaleConnecting || waitingForTailscale {
+            return true
+        }
+        if let apiErr = error as? PveAPIError, apiErr.statusCode == 502 {
+            return UnifiedTailscaleStore.shared.isStarted &&
+                (routeState.activeRoute == "tailscale" || routeState.activeRoute == "none" || !UnifiedTailscaleStore.shared.isRunning)
+        }
+        return false
+    }
+
     private func handleTailscaleBecameRunning() async {
         guard bridgeReady, !isDemoMode, activeServer != nil, !isConnecting else { return }
         let tsProbeReachable = routeState.probes["tailscale"]?.reachable ?? false
         let shouldReprobe =
             waitingForTailscale ||
             snapshot == nil ||
+            sessionError != nil ||
             (routeState.mode == .auto && routeState.activeRoute != "lan" && routeState.activeRoute != "tailscale") ||
             (routeState.mode == .tailscale && !tsProbeReachable)
 
         guard shouldReprobe else { return }
         waitingForTailscale = false
+        sessionError = nil
         tsPostReadyRetryCount = 0
         AppLogger.shared.info("router", "Auto re-probing routes after Tailscale came online")
         if snapshot == nil {
@@ -422,9 +455,22 @@ final class AppState: ObservableObject {
             }
         } catch {
             isConnecting = false
-            waitingForTailscale = false
-            sessionError = error.localizedDescription
-            AppLogger.shared.error("pve", "Connect failed: \(error.localizedDescription)")
+            if isTransientTailscaleProxyError(error) {
+                waitingForTailscale = true
+                sessionError = nil
+                AppLogger.shared.info("pve", "Connect deferred while Tailscale initializes: \(error.localizedDescription)")
+                if UnifiedTailscaleStore.shared.isRunning && tsPostReadyRetryCount < 2 {
+                    tsPostReadyRetryCount += 1
+                    Task {
+                        try? await Task.sleep(nanoseconds: 900_000_000)
+                        await self.connectActiveServer(forceProbe: true)
+                    }
+                }
+            } else {
+                waitingForTailscale = false
+                sessionError = error.localizedDescription
+                AppLogger.shared.error("pve", "Connect failed: \(error.localizedDescription)")
+            }
         }
     }
 
@@ -499,6 +545,8 @@ final class AppState: ObservableObject {
                 routeState = liveRoute
             }
             isRefreshing = false
+            waitingForTailscale = false
+            sessionError = nil
             startClusterPolling()
         } catch let err as PveAPIError where err.statusCode == 401 {
             AppLogger.shared.warn("pve", "PVE ticket expired (401); re-authenticating")
@@ -508,7 +556,20 @@ final class AppState: ObservableObject {
             await connectActiveServer(forceProbe: false)
         } catch {
             isRefreshing = false
-            sessionError = error.localizedDescription
+            if isTransientTailscaleProxyError(error) {
+                waitingForTailscale = true
+                sessionError = nil
+                AppLogger.shared.info("pve", "Suppressed transient 502 while Tailscale connects: \(error.localizedDescription)")
+                if UnifiedTailscaleStore.shared.isRunning && tsPostReadyRetryCount < 2 {
+                    tsPostReadyRetryCount += 1
+                    Task {
+                        try? await Task.sleep(nanoseconds: 900_000_000)
+                        await self.refreshCluster()
+                    }
+                }
+            } else {
+                sessionError = error.localizedDescription
+            }
         }
     }
 
@@ -604,11 +665,25 @@ final class AppState: ObservableObject {
         isRefreshing = true
         sessionError = nil
         do {
-            routeState = try await bridge.probeRoutes()
+            let st = try await bridge.probeRoutes()
+            routeState = st
+            if !st.probes.values.contains(where: \.reachable) && isTailscaleConnecting {
+                isRefreshing = false
+                waitingForTailscale = true
+                sessionError = nil
+                AppLogger.shared.info("router", "No reachable route yet while Tailscale connects; waiting for online")
+                return
+            }
             await refreshCluster()
         } catch {
             isRefreshing = false
-            sessionError = "重新探测失败: \(error.localizedDescription)"
+            if isTransientTailscaleProxyError(error) {
+                waitingForTailscale = true
+                sessionError = nil
+                AppLogger.shared.info("router", "Re-probe deferred while Tailscale connects: \(error.localizedDescription)")
+            } else {
+                sessionError = "重新探测失败: \(error.localizedDescription)"
+            }
         }
     }
 }

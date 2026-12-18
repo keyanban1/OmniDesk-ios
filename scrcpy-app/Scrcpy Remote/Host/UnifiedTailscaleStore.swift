@@ -80,6 +80,7 @@ final class UnifiedTailscaleStore: ObservableObject {
 
     var isRunning: Bool { status.isRunning }
     var isStarted: Bool { status.started }
+    var isConnecting: Bool { status.started && !status.isRunning && !status.needsLogin }
     var needsLogin: Bool { status.needsLogin }
 
     /// Called once when OmniDesk finishes starting the Go Bridge.

@@ -113,6 +113,7 @@ struct SessionsView: View {
     var onCreateSession: (() -> Void)?
 
     @EnvironmentObject var appSettings: AppSettings
+    @ObservedObject private var tailscaleStore = UnifiedTailscaleStore.shared
 
     @State private var searchText: String = ""
     @State private var selectedNetworks: Set<DeviceNetworkFilter> = []
@@ -169,11 +170,28 @@ struct SessionsView: View {
             AppTheme.canvas.ignoresSafeArea()
 
             if savedSessions.isEmpty {
-                emptyStateView
-                    .transition(.opacity)
+                VStack(spacing: 14) {
+                    if tailscaleStore.isConnecting || tailscaleStore.needsLogin {
+                        TailscaleStatusBanner(
+                            subtitle: "正在建立加密隧道，上线后即可连接 Tailscale 设备",
+                            onOpenTailscaleSettings: onOpenTailscaleSettings
+                        )
+                        .padding(.horizontal, 16)
+                        .padding(.top, 8)
+                    }
+                    emptyStateView
+                }
+                .transition(.opacity)
             } else {
                 ScrollView {
                     LazyVStack(spacing: 14) {
+                        if tailscaleStore.isConnecting || tailscaleStore.needsLogin {
+                            TailscaleStatusBanner(
+                                subtitle: "正在建立加密隧道，上线后即可连接 Tailscale 设备",
+                                onOpenTailscaleSettings: onOpenTailscaleSettings
+                            )
+                        }
+
                         searchBarView
                         filterPillsView
 

@@ -164,7 +164,11 @@ struct DashboardView: View {
                     )
                 }
 
-                if let err = appState.sessionError {
+                if appState.waitingForTailscale || appState.isTailscaleConnecting {
+                    TailscaleStatusBanner(
+                        subtitle: "正在建立加密隧道，NodePilot 将自动探测链路并刷新集群"
+                    )
+                } else if let err = appState.sessionError {
                     errorBanner(err)
                 }
 
