@@ -780,9 +780,9 @@ class TailscaleManager {
                 return nil
             }
 
-            self.stateLock.withLock {
-                self.socks5ProxyActiveCount += 1
-            }
+            self.stateLock.lock()
+            self.socks5ProxyActiveCount += 1
+            self.stateLock.unlock()
             self.extendConnectionKeepAlive()
             self.refreshCachedStatusFromGo()
             print("[TailscaleManager] Loopback SOCKS5 proxy ready on 127.0.0.1:\(port)")

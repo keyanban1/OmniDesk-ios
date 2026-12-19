@@ -29,6 +29,7 @@ struct OmniDeskApp: App {
     @StateObject private var tailscaleStore = UnifiedTailscaleStore.shared
     @StateObject private var appSettings = AppSettings()
     @StateObject private var pveAppState = AppState()
+    @StateObject private var proxyWebStore = ProxyWebStore.shared
     @StateObject private var logManager = AppLogManager.shared
     @StateObject private var schemeManager = AppSchemeManagerV2.shared
 
@@ -59,6 +60,7 @@ struct OmniDeskApp: App {
                     .environmentObject(tailscaleStore)
                     .environmentObject(appSettings)
                     .environmentObject(pveAppState)
+                    .environmentObject(proxyWebStore)
                     .environmentObject(schemeManager)
                     .scaleEffect(showLaunchSplash ? 0.97 : 1.0)
                     .animation(.easeOut(duration: 0.36), value: showLaunchSplash)
@@ -113,9 +115,6 @@ struct OmniDeskApp: App {
 
                     Task {
                         try? BridgeClient.shared.ensureRunning()
-                        if let profile = ProxyWebStore.shared.selectedProfile {
-                            await ProxyWebStore.shared.configure(profile)
-                        }
                         await tailscaleStore.wakeOnForeground(
                             wasBackgrounded: wasBg,
                             backgroundDuration: bgDuration,
@@ -123,6 +122,9 @@ struct OmniDeskApp: App {
                         )
                         if workspaceManager.isMounted(.nodePilot) {
                             await pveAppState.handleForegroundResume()
+                        }
+                        if workspaceManager.isMounted(.proxyWeb) {
+                            await proxyWebStore.handleForegroundResume()
                         }
                     }
                 default:
@@ -307,7 +309,7 @@ private struct OmniDeskLaunchSplashView: View {
                             )
                         )
 
-                    Text("LinkDesk · NodePilot · Shared Tailscale")
+                    Text("LinkDesk · NodePilot · ProxyWeb")
                         .font(.system(size: 13, weight: .medium, design: .rounded))
                         .foregroundColor(isDark ? Color.white.opacity(0.58) : Color.black.opacity(0.48))
                 }

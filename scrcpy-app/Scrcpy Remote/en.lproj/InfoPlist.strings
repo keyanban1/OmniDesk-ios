@@ -1,1 +1,2 @@
-"NSLocalNetworkUsageDescription" = "OmniDesk uses local network access to discover and connect to remote devices (ADB, VNC, RDP, SSH, intranet Web) and Proxmox VE servers on the same local network.";
+"NSLocalNetworkUsageDescription" = "OmniDesk uses local network access to discover and connect to remote devices (ADB, VNC, RDP, SSH, intranet Web), custom proxy servers, and Proxmox VE servers on the same local network.";
+"NSPhotoLibraryUsageDescription" = "OmniDesk needs photo library access when you choose photos or videos to upload in web pages.";

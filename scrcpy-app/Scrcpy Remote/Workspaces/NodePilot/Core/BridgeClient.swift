@@ -220,18 +220,52 @@ final class BridgeClient {
         try await requestJSON(method: "GET", path: "/_bridge/route/state")
     }
 
-    // MARK: - ProxyWeb
+    // MARK: - ProxyWeb Relay Controls
 
-    func configureProxyWeb(_ body: [String: Any]) async throws -> ProxyRelayState {
-        try await requestJSON(method: "POST", path: "/_bridge/proxyweb/configure", body: body)
+    func configureProxyWebRelay(
+        mode: String,
+        transport: String,
+        host: String,
+        port: Int,
+        username: String,
+        password: String,
+        allowInsecureTLS: Bool
+    ) async throws -> ProxyRelayState {
+        let body: [String: Any] = [
+            "mode": mode,
+            "transport": transport,
+            "host": host,
+            "port": port,
+            "username": username,
+            "password": password,
+            "allowInsecureTls": allowInsecureTLS
+        ]
+        return try await requestJSON(method: "POST", path: "/_bridge/proxyweb/configure", body: body)
     }
 
-    func fetchProxyWebState() async throws -> ProxyRelayState {
+    func fetchProxyWebRelayState() async throws -> ProxyRelayState {
         try await requestJSON(method: "GET", path: "/_bridge/proxyweb/state")
     }
 
-    func testProxyWeb(_ body: [String: Any]) async throws -> ProxyTestResult {
-        try await requestJSON(method: "POST", path: "/_bridge/proxyweb/test", body: body)
+    func testProxyWebUpstream(
+        mode: String,
+        transport: String,
+        host: String,
+        port: Int,
+        username: String,
+        password: String,
+        allowInsecureTLS: Bool
+    ) async throws -> ProxyTestResult {
+        let body: [String: Any] = [
+            "mode": mode,
+            "transport": transport,
+            "host": host,
+            "port": port,
+            "username": username,
+            "password": password,
+            "allowInsecureTls": allowInsecureTLS
+        ]
+        return try await requestJSON(method: "POST", path: "/_bridge/proxyweb/test", body: body)
     }
 
     // MARK: - Logs

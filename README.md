@@ -6,6 +6,7 @@
 
 1. **LinkDesk（远程控制）**：一站式支持 Android ADB (scrcpy)、VNC、Windows RDP、原生 SwiftTerm SSH 终端与内置内网 Web 浏览器。
 2. **NodePilot（Proxmox VE 集群管理）**：纯原生 SwiftUI PVE 客户端，支持三网自动路由（内网 / Tailscale / 公网）、VM/LXC 监控与电源管理、快照备份、存储/任务日志以及离线 noVNC / xterm.js 控制台。
+3. **ProxyWeb（代理网页浏览器）**：支持自定义 SOCKS5 / HTTP / HTTPS 上游代理（含账号密码认证、测速与 Tailscale Peer 快捷选填），提供「自动 / 仅 Tailscale / 仅直连」出口路由，与 LinkDesk 浏览器数据完全隔离，支持无痕模式、自签名 HTTPS 证书、网页文件上传以及 `WKDownloadDelegate` 实时下载管理（与 iOS「文件」App 互通）。
 
 ## 核心架构特性
 
@@ -16,7 +17,7 @@
 - **顶部工作区切换器 + 懒加载保活**：
   - 点击顶部导航栏的工作区胶囊即可在所有已注册工作区之间一键切换，各工作区完整保留自身的底部 Tab 与导航栈结构（无双层 TabBar）；
   - 工作区按需首次加载，切换后保持视图与连接状态不销毁；
-  - 支持 URL Scheme 直达：`omnidesk://workspace/linkdesk`、`omnidesk://workspace/nodepilot` 以及向后兼容 `linkdesk://...`。
+  - 支持 URL Scheme 直达：`omnidesk://workspace/linkdesk`、`omnidesk://workspace/nodepilot`、`omnidesk://workspace/proxyweb` 以及向后兼容 `linkdesk://...`。
 - **宿主公共底座**：统一外观主题（跟随系统 / 浅色 / 深色）、统一默认启动工作区设置、启动动画开关与前后台生命周期调度。
 
 ## 如何扩展第 3 / 第 4 个工作区
@@ -39,6 +40,6 @@
 
 ```powershell
 cd porting/libtsnet
-go vet ./lib/... ./pve/...
-go test -v ./lib/... ./pve/...
+go vet ./lib/... ./pve/... ./proxyweb/...
+go test -v ./lib/... ./pve/... ./proxyweb/...
 ```

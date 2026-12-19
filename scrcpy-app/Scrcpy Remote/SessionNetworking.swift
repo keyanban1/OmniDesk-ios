@@ -244,9 +244,9 @@ class SessionNetworking {
         }
 
         // Track the forward
-        lock.withLock {
-            activeSessionForwards[sessionId] = (host: remoteHost, port: remotePort, localPort: localPort)
-        }
+        lock.lock()
+        activeSessionForwards[sessionId] = (host: remoteHost, port: remotePort, localPort: localPort)
+        lock.unlock()
 
         print("[SessionNetworking] Started port forwarding: \(remoteHost):\(remotePort) -> 127.0.0.1:\(localPort)")
         statusUpdateCallback?("Connected via Tailscale")

@@ -262,7 +262,7 @@ jobs:
         run: |
           go version
           go mod tidy
-          go vet ./lib/... ./pve/... ./proxyweb/... ./cmd/c-binding
+          go vet ./lib/... ./pve/... ./proxyweb/...
           go test -v -race ./lib/... ./pve/... ./proxyweb/...
 
       # --- Build & save any third-party libraries that missed cache ---

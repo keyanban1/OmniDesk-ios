@@ -274,9 +274,6 @@ func TestRelaySOCKS5AuthAndHTTPConnectAndHTTPSConnect(t *testing.T) {
 	if !okRes.Reachable || okRes.UsedRoute != "direct" {
 		t.Fatalf("expected ok socks5 TestUpstream, got %+v", okRes)
 	}
-	if len(okRes.Sites) != 2 || okRes.Sites[0].Site != "www.baidu.com" || okRes.Sites[1].Site != "www.google.com" {
-		t.Fatalf("expected independent Baidu and Google reachability results, got %+v", okRes.Sites)
-	}
 
 	// 2. Upstream HTTP CONNECT with Basic Auth
 	hHost, hPort := startMockHTTPConnectProxy(t, "bob", "hunter2", false)

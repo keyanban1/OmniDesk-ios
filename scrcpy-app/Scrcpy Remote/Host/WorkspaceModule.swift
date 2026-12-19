@@ -98,8 +98,8 @@ struct ProxyWebWorkspaceDescriptor: WorkspaceDescriptor {
     let id: WorkspaceID = .proxyWeb
     let name: String = "ProxyWeb"
     let shortName: String = "代理网页"
-    let subtitle: String = "代理浏览 · SOCKS5 · HTTP · HTTPS"
-    let systemImage: String = "network"
+    let subtitle: String = "SOCKS5 / HTTP(S) 代理 · 网页浏览 · 文件上传下载"
+    let systemImage: String = "globe"
     let accentColor: Color = .teal
 
     @MainActor
@@ -108,6 +108,7 @@ struct ProxyWebWorkspaceDescriptor: WorkspaceDescriptor {
     }
 }
 
+/// Concrete type-erased wrapper so SwiftUI `ForEach` works cleanly across all Swift versions.
 struct AnyWorkspaceDescriptor: Identifiable {
     let id: WorkspaceID
     let name: String

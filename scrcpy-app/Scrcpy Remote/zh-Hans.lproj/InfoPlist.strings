@@ -1,1 +1,2 @@
-"NSLocalNetworkUsageDescription" = "OmniDesk 需要访问本地网络以发现并连接局域网内的远程设备（ADB、VNC、RDP、SSH、内网网页）及 Proxmox VE 虚拟化服务器。";
+"NSLocalNetworkUsageDescription" = "OmniDesk 需要访问本地网络以发现并连接局域网内的远程设备（ADB、VNC、RDP、SSH、内网网页）、自定义代理服务器及 Proxmox VE 虚拟化服务器。";
+"NSPhotoLibraryUsageDescription" = "当你在网页中上传图片或视频文件时，OmniDesk 需要访问你的照片图库。";
