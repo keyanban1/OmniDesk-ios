@@ -550,7 +550,7 @@ private struct ProxyProfilesView: View {
                     HStack(spacing: 10) {
                         Image(systemName: isActive ? "checkmark.circle.fill" : "circle")
                             .font(.title3)
-                            .foregroundStyle(isActive ? Color.accentColor : .secondary)
+                            .foregroundStyle(isActive ? Color.accentColor : Color.secondary)
 
                         VStack(alignment: .leading, spacing: 3) {
                             HStack(spacing: 6) {
@@ -620,7 +620,7 @@ private struct ProxyProfilesView: View {
                             .frame(width: 7, height: 7)
                         Text(res.reachable ? "\(res.latencyMs) ms · 经 \(res.usedRoute)" : res.error)
                             .font(.caption2.monospaced())
-                            .foregroundStyle(res.reachable ? .secondary : .red)
+                            .foregroundStyle(res.reachable ? Color.secondary : Color.red)
                             .lineLimit(1)
                     }
                 } else {
@@ -759,10 +759,10 @@ private struct ProxyProfileEditSheet: View {
                     if let res = testResult {
                         HStack(spacing: 8) {
                             Image(systemName: res.reachable ? "checkmark.circle.fill" : "xmark.circle.fill")
-                                .foregroundStyle(res.reachable ? .green : .red)
+                                .foregroundStyle(res.reachable ? Color.green : Color.red)
                             Text(res.reachable ? res.message : res.error)
                                 .font(.caption)
-                                .foregroundStyle(res.reachable ? .primary : .red)
+                                .foregroundStyle(res.reachable ? Color.primary : Color.red)
                         }
                     }
 

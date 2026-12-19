@@ -226,7 +226,7 @@ struct ProxyBrowserView: View {
                     } else {
                         Image(systemName: (engine.activeTab?.isSecure == true) ? "lock.fill" : "globe")
                             .font(.system(size: 11, weight: .semibold))
-                            .foregroundStyle((engine.activeTab?.isSecure == true) ? .green : .secondary)
+                            .foregroundStyle((engine.activeTab?.isSecure == true) ? Color.green : Color.secondary)
                     }
 
                     TextField("输入网址或 IP", text: $addressText)
@@ -261,7 +261,7 @@ struct ProxyBrowserView: View {
                     ZStack(alignment: .topTrailing) {
                         Image(systemName: "arrow.down.circle")
                             .font(.system(size: 16, weight: .semibold))
-                            .foregroundStyle(downloadManager.activeCount > 0 ? Color.accentColor : .primary)
+                            .foregroundStyle(downloadManager.activeCount > 0 ? Color.accentColor : Color.primary)
                             .frame(width: 28, height: 28)
 
                         if downloadManager.activeCount > 0 {
@@ -501,7 +501,7 @@ private struct ProxyTabSwitcherSheet: View {
                     } label: {
                         HStack(spacing: 10) {
                             Image(systemName: tab.id == engine.activeTabId ? "checkmark.circle.fill" : "doc.text")
-                                .foregroundStyle(tab.id == engine.activeTabId ? Color.accentColor : .secondary)
+                                .foregroundStyle(tab.id == engine.activeTabId ? Color.accentColor : Color.secondary)
                             VStack(alignment: .leading, spacing: 2) {
                                 Text(tab.title.isEmpty ? "新标签页" : tab.title)
                                     .font(.subheadline.weight(.semibold))
