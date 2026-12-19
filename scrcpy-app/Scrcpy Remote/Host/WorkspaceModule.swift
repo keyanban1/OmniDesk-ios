@@ -14,6 +14,7 @@ enum WorkspaceID: String, CaseIterable, Identifiable, Codable {
     case linkDesk = "linkdesk"
     case nodePilot = "nodepilot"
     case proxyWeb = "proxyweb"
+    case dockerPilot = "dockerpilot"
 
     var id: String { rawValue }
 }
@@ -24,6 +25,7 @@ enum WorkspaceLaunchBehavior: String, CaseIterable, Identifiable, Codable {
     case linkDesk = "linkdesk"
     case nodePilot = "nodepilot"
     case proxyWeb = "proxyweb"
+    case dockerPilot = "dockerpilot"
 
     var id: String { rawValue }
 
@@ -37,6 +39,8 @@ enum WorkspaceLaunchBehavior: String, CaseIterable, Identifiable, Codable {
             return "始终启动到 NodePilot（PVE 集群）"
         case .proxyWeb:
             return "始终启动到 ProxyWeb（代理网页）"
+        case .dockerPilot:
+            return "始终启动到 DockerPilot（容器监控）"
         }
     }
 }
@@ -108,6 +112,20 @@ struct ProxyWebWorkspaceDescriptor: WorkspaceDescriptor {
     }
 }
 
+struct DockerPilotWorkspaceDescriptor: WorkspaceDescriptor {
+    let id: WorkspaceID = .dockerPilot
+    let name: String = "DockerPilot"
+    let shortName: String = "容器监控"
+    let subtitle: String = "SSH 隧道 / Remote API · 容器监控 · 实时日志 · 终端"
+    let systemImage: String = "shippingbox.fill"
+    let accentColor: Color = .cyan
+
+    @MainActor
+    func makeRootView() -> AnyView {
+        AnyView(DockerPilotRootView())
+    }
+}
+
 /// Concrete type-erased wrapper so SwiftUI `ForEach` works cleanly across all Swift versions.
 struct AnyWorkspaceDescriptor: Identifiable {
     let id: WorkspaceID
@@ -142,7 +160,8 @@ enum WorkspaceRegistry {
         [
             AnyWorkspaceDescriptor(LinkDeskWorkspaceDescriptor()),
             AnyWorkspaceDescriptor(NodePilotWorkspaceDescriptor()),
-            AnyWorkspaceDescriptor(ProxyWebWorkspaceDescriptor())
+            AnyWorkspaceDescriptor(ProxyWebWorkspaceDescriptor()),
+            AnyWorkspaceDescriptor(DockerPilotWorkspaceDescriptor())
         ]
     }
 }

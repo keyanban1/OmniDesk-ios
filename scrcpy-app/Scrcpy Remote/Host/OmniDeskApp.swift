@@ -30,6 +30,7 @@ struct OmniDeskApp: App {
     @StateObject private var appSettings = AppSettings()
     @StateObject private var pveAppState = AppState()
     @StateObject private var proxyWebStore = ProxyWebStore.shared
+    @StateObject private var dockerPilotStore = DockerPilotStore.shared
     @StateObject private var unifiedLogStore = OmniDeskLogStore.shared
     @StateObject private var schemeManager = AppSchemeManagerV2.shared
 
@@ -61,6 +62,7 @@ struct OmniDeskApp: App {
                     .environmentObject(appSettings)
                     .environmentObject(pveAppState)
                     .environmentObject(proxyWebStore)
+                    .environmentObject(dockerPilotStore)
                     .environmentObject(schemeManager)
                     .scaleEffect(showLaunchSplash ? 0.97 : 1.0)
                     .animation(.easeOut(duration: 0.36), value: showLaunchSplash)
@@ -125,6 +127,9 @@ struct OmniDeskApp: App {
                         }
                         if workspaceManager.isMounted(.proxyWeb) {
                             await proxyWebStore.handleForegroundResume()
+                        }
+                        if workspaceManager.isMounted(.dockerPilot) {
+                            await dockerPilotStore.handleForegroundResume()
                         }
                     }
                 default:

@@ -1,0 +1,414 @@
+//
+//  DockerResourcesView.swift
+//  OmniDesk
+//
+//  Tab 3: Images, Volumes, and Networks management with pull & one-click prune.
+//
+
+import SwiftUI
+
+struct DockerResourcesView: View {
+    @EnvironmentObject var store: DockerPilotStore
+    @Binding var showAddHostSheet: Bool
+
+    private enum ResourceTab: String, CaseIterable, Identifiable {
+        case images = "镜像"
+        case volumes = "数据卷"
+        case networks = "网络"
+        var id: String { rawValue }
+    }
+
+    @State private var selectedTab: ResourceTab = .images
+    @State private var searchText: String = ""
+    @State private var showPullSheet: Bool = false
+    @State private var pullImageName: String = ""
+    @State private var isPulling: Bool = false
+    @State private var pullError: String? = nil
+    @State private var showPruneConfirm: Bool = false
+
+    private var filteredImages: [DockerImageSummary] {
+        let q = searchText.trimmingCharacters(in: .whitespacesAndNewlines).lowercased()
+        if q.isEmpty { return store.images }
+        return store.images.filter { img in
+            img.repoTags.contains { $0.lowercased().contains(q) } || img.shortId.lowercased().contains(q)
+        }
+    }
+
+    private var filteredVolumes: [DockerVolumeSummary] {
+        let q = searchText.trimmingCharacters(in: .whitespacesAndNewlines).lowercased()
+        if q.isEmpty { return store.volumes }
+        return store.volumes.filter { $0.name.lowercased().contains(q) || $0.mountpoint.lowercased().contains(q) }
+    }
+
+    private var filteredNetworks: [DockerNetworkSummary] {
+        let q = searchText.trimmingCharacters(in: .whitespacesAndNewlines).lowercased()
+        if q.isEmpty { return store.networks }
+        return store.networks.filter { $0.name.lowercased().contains(q) || $0.subnet.lowercased().contains(q) }
+    }
+
+    var body: some View {
+        NavigationStack {
+            ScrollView {
+                LazyVStack(spacing: 12) {
+                    if store.hosts.isEmpty {
+                        DockerEmptyHostCard { showAddHostSheet = true }
+                    } else {
+                        if let notice = store.actionNotice {
+                            HStack(spacing: 8) {
+                                Image(systemName: "checkmark.circle.fill")
+                                    .foregroundStyle(Color.green)
+                                Text(notice)
+                                    .font(.caption.weight(.medium))
+                                    .foregroundStyle(Color.primary)
+                                Spacer()
+                            }
+                            .padding(.horizontal, 14)
+                            .padding(.vertical, 10)
+                            .background(Color.green.opacity(0.12), in: RoundedRectangle(cornerRadius: 12, style: .continuous))
+                        }
+
+                        Picker("资源类型", selection: $selectedTab) {
+                            ForEach(ResourceTab.allCases) { tab in
+                                Text(tab.rawValue).tag(tab)
+                            }
+                        }
+                        .pickerStyle(.segmented)
+
+                        actionStripCard
+
+                        switch selectedTab {
+                        case .images:
+                            imagesSection
+                        case .volumes:
+                            volumesSection
+                        case .networks:
+                            networksSection
+                        }
+                    }
+                }
+                .padding(.horizontal, 16)
+                .padding(.top, 8)
+                .padding(.bottom, 26)
+            }
+            .background(AppTheme.canvas.ignoresSafeArea())
+            .navigationTitle("资源管理")
+            .searchable(text: $searchText, prompt: "搜索镜像、数据卷或网络")
+            .toolbar {
+                ToolbarItem(placement: .topBarLeading) {
+                    WorkspaceSwitcherButton(compact: true)
+                }
+                ToolbarItemGroup(placement: .topBarTrailing) {
+                    DockerHostPickerButton { showAddHostSheet = true }
+                    Button {
+                        Task { await store.refreshResources() }
+                    } label: {
+                        if store.isLoadingResources {
+                            ProgressView().controlSize(.small)
+                        } else {
+                            Image(systemName: "arrow.clockwise")
+                        }
+                    }
+                }
+            }
+            .refreshable {
+                await store.refreshResources()
+            }
+            .task {
+                if store.activeHost != nil && store.images.isEmpty {
+                    await store.refreshResources()
+                }
+            }
+            .sheet(isPresented: $showPullSheet) {
+                pullImageSheet
+            }
+            .confirmationDialog(pruneDialogTitle, isPresented: $showPruneConfirm, titleVisibility: .visible) {
+                Button("立即清理", role: .destructive) {
+                    Task {
+                        switch selectedTab {
+                        case .images: await store.pruneImages()
+                        case .volumes: await store.pruneVolumes()
+                        case .networks: await store.pruneNetworks()
+                        }
+                    }
+                }
+                Button("取消", role: .cancel) {}
+            }
+        }
+    }
+
+    private var pruneDialogTitle: String {
+        switch selectedTab {
+        case .images: return "清理悬空无用镜像（docker image prune）？"
+        case .volumes: return "清理所有未被容器使用的数据卷？"
+        case .networks: return "清理所有未使用的自定义网络？"
+        }
+    }
+
+    private var actionStripCard: some View {
+        HStack(spacing: 10) {
+            VStack(alignment: .leading, spacing: 2) {
+                switch selectedTab {
+                case .images:
+                    let totalSize = store.images.reduce(Int64(0)) { $0 + $1.size }
+                    Text("共 \(store.images.count) 个镜像")
+                        .font(.subheadline.bold())
+                    Text("总占用 \(ByteCountFormatter.string(fromByteCount: totalSize, countStyle: .file))")
+                        .font(.caption2)
+                        .foregroundStyle(Color.secondary)
+                case .volumes:
+                    Text("共 \(store.volumes.count) 个数据卷")
+                        .font(.subheadline.bold())
+                    Text("清理仅移除未被任何容器挂载的孤立卷")
+                        .font(.caption2)
+                        .foregroundStyle(Color.secondary)
+                case .networks:
+                    Text("共 \(store.networks.count) 个网络")
+                        .font(.subheadline.bold())
+                    Text("内置 bridge/host/none 不会被清理")
+                        .font(.caption2)
+                        .foregroundStyle(Color.secondary)
+                }
+            }
+            Spacer()
+            if selectedTab == .images {
+                Button {
+                    pullError = nil
+                    showPullSheet = true
+                } label: {
+                    Label("拉取", systemImage: "arrow.down.circle.fill")
+                        .font(.caption.weight(.semibold))
+                }
+                .buttonStyle(.borderedProminent)
+                .tint(.cyan)
+                .controlSize(.small)
+            }
+            Button(role: .destructive) {
+                showPruneConfirm = true
+            } label: {
+                Label("清理", systemImage: "sparkles")
+                    .font(.caption.weight(.semibold))
+            }
+            .buttonStyle(.bordered)
+            .controlSize(.small)
+        }
+        .pveCard()
+    }
+
+    // MARK: - Images
+
+    @ViewBuilder
+    private var imagesSection: some View {
+        if filteredImages.isEmpty {
+            emptyResourceCard("暂无镜像记录")
+        } else {
+            VStack(spacing: 0) {
+                ForEach(Array(filteredImages.enumerated()), id: \.element.id) { idx, img in
+                    if idx > 0 { Divider() }
+                    HStack(spacing: 10) {
+                        VStack(alignment: .leading, spacing: 3) {
+                            HStack(spacing: 6) {
+                                Text(img.primaryTag)
+                                    .font(.caption.weight(.bold).monospaced())
+                                    .foregroundStyle(Color.primary)
+                                    .lineLimit(1)
+                                if img.dangling {
+                                    Text("悬空")
+                                        .font(.system(size: 9, weight: .bold))
+                                        .foregroundStyle(Color.orange)
+                                        .padding(.horizontal, 5)
+                                        .padding(.vertical, 1)
+                                        .background(Color.orange.opacity(0.15), in: Capsule())
+                                }
+                            }
+                            HStack(spacing: 8) {
+                                Text(img.shortId)
+                                Text("·")
+                                Text(ByteCountFormatter.string(fromByteCount: img.size, countStyle: .file))
+                            }
+                            .font(.caption2.monospaced())
+                            .foregroundStyle(Color.secondary)
+                        }
+                        Spacer()
+                        Button(role: .destructive) {
+                            Task { await store.removeImage(id: img.id, force: false) }
+                        } label: {
+                            Image(systemName: "trash")
+                                .font(.caption)
+                                .foregroundStyle(Color.red)
+                                .padding(7)
+                                .background(Color.red.opacity(0.1), in: Circle())
+                        }
+                        .buttonStyle(.plain)
+                    }
+                    .padding(.vertical, 7)
+                }
+            }
+            .pveCard()
+        }
+    }
+
+    // MARK: - Volumes
+
+    @ViewBuilder
+    private var volumesSection: some View {
+        if filteredVolumes.isEmpty {
+            emptyResourceCard("暂无数据卷记录")
+        } else {
+            VStack(spacing: 0) {
+                ForEach(Array(filteredVolumes.enumerated()), id: \.element.id) { idx, vol in
+                    if idx > 0 { Divider() }
+                    HStack(spacing: 10) {
+                        VStack(alignment: .leading, spacing: 3) {
+                            HStack(spacing: 6) {
+                                Text(vol.name)
+                                    .font(.caption.weight(.bold).monospaced())
+                                    .foregroundStyle(Color.primary)
+                                    .lineLimit(1)
+                                Text(vol.driver)
+                                    .font(.system(size: 9, weight: .semibold))
+                                    .foregroundStyle(Color.cyan)
+                                    .padding(.horizontal, 5)
+                                    .padding(.vertical, 1)
+                                    .background(Color.cyan.opacity(0.14), in: Capsule())
+                            }
+                            Text(vol.mountpoint)
+                                .font(.caption2.monospaced())
+                                .foregroundStyle(Color.secondary)
+                                .lineLimit(1)
+                        }
+                        Spacer()
+                        Button(role: .destructive) {
+                            Task { await store.removeVolume(name: vol.name, force: false) }
+                        } label: {
+                            Image(systemName: "trash")
+                                .font(.caption)
+                                .foregroundStyle(Color.red)
+                                .padding(7)
+                                .background(Color.red.opacity(0.1), in: Circle())
+                        }
+                        .buttonStyle(.plain)
+                    }
+                    .padding(.vertical, 7)
+                }
+            }
+            .pveCard()
+        }
+    }
+
+    // MARK: - Networks
+
+    @ViewBuilder
+    private var networksSection: some View {
+        if filteredNetworks.isEmpty {
+            emptyResourceCard("暂无网络记录")
+        } else {
+            VStack(spacing: 0) {
+                ForEach(Array(filteredNetworks.enumerated()), id: \.element.id) { idx, net in
+                    if idx > 0 { Divider() }
+                    let isBuiltin = net.name == "bridge" || net.name == "host" || net.name == "none"
+                    HStack(spacing: 10) {
+                        VStack(alignment: .leading, spacing: 3) {
+                            HStack(spacing: 6) {
+                                Text(net.name)
+                                    .font(.caption.weight(.bold))
+                                    .foregroundStyle(Color.primary)
+                                Text(net.driver)
+                                    .font(.system(size: 9, weight: .semibold))
+                                    .foregroundStyle(Color.cyan)
+                                    .padding(.horizontal, 5)
+                                    .padding(.vertical, 1)
+                                    .background(Color.cyan.opacity(0.14), in: Capsule())
+                                Text("\(net.containerCount) 容器")
+                                    .font(.system(size: 9, weight: .semibold))
+                                    .foregroundStyle(Color.secondary)
+                            }
+                            Text(net.subnet.isEmpty ? "ID: \(net.shortId)" : "\(net.subnet) · GW \(net.gateway)")
+                                .font(.caption2.monospaced())
+                                .foregroundStyle(Color.secondary)
+                        }
+                        Spacer()
+                        if !isBuiltin {
+                            Button(role: .destructive) {
+                                Task { await store.removeNetwork(id: net.id, name: net.name) }
+                            } label: {
+                                Image(systemName: "trash")
+                                    .font(.caption)
+                                    .foregroundStyle(Color.red)
+                                    .padding(7)
+                                    .background(Color.red.opacity(0.1), in: Circle())
+                            }
+                            .buttonStyle(.plain)
+                        }
+                    }
+                    .padding(.vertical, 7)
+                }
+            }
+            .pveCard()
+        }
+    }
+
+    private func emptyResourceCard(_ text: String) -> some View {
+        Text(text)
+            .font(.caption)
+            .foregroundStyle(Color.secondary)
+            .frame(maxWidth: .infinity)
+            .padding(.vertical, 36)
+            .pveCard()
+    }
+
+    private var pullImageSheet: some View {
+        NavigationStack {
+            Form {
+                Section {
+                    TextField("例如：nginx:alpine 或 ghcr.io/org/app:latest", text: $pullImageName)
+                        .textInputAutocapitalization(.never)
+                        .autocorrectionDisabled()
+                        .font(.subheadline.monospaced())
+                } header: {
+                    Text("镜像名称与标签")
+                } footer: {
+                    Text("拉取大型镜像可能需要数十秒至数分钟，请保持应用在前台。")
+                }
+
+                if let err = pullError {
+                    Section {
+                        Text(err)
+                            .font(.caption)
+                            .foregroundStyle(Color.red)
+                    }
+                }
+            }
+            .navigationTitle("拉取 Docker 镜像")
+            .navigationBarTitleDisplayMode(.inline)
+            .toolbar {
+                ToolbarItem(placement: .topBarLeading) {
+                    Button("取消") { showPullSheet = false }
+                        .disabled(isPulling)
+                }
+                ToolbarItem(placement: .topBarTrailing) {
+                    Button {
+                        Task {
+                            isPulling = true
+                            pullError = nil
+                            do {
+                                try await store.pullImage(pullImageName)
+                                pullImageName = ""
+                                showPullSheet = false
+                            } catch {
+                                pullError = error.localizedDescription
+                            }
+                            isPulling = false
+                        }
+                    } label: {
+                        if isPulling {
+                            ProgressView().controlSize(.small)
+                        } else {
+                            Text("开始拉取").fontWeight(.semibold)
+                        }
+                    }
+                    .disabled(isPulling || pullImageName.trimmingCharacters(in: .whitespaces).isEmpty)
+                }
+            }
+        }
+    }
+}

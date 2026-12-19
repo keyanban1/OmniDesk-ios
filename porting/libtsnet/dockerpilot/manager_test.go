@@ -1,0 +1,588 @@
+package dockerpilot
+
+import (
+	"bytes"
+	"context"
+	"crypto/ed25519"
+	"crypto/rand"
+	"encoding/binary"
+	"encoding/json"
+	"fmt"
+	"io"
+	"net"
+	"net/http"
+	"net/http/httptest"
+	"strconv"
+	"strings"
+	"sync"
+	"testing"
+	"time"
+
+	"github.com/gorilla/websocket"
+	"golang.org/x/crypto/ssh"
+)
+
+type fakeTSDialer struct {
+	running bool
+	target  string
+	mu      sync.Mutex
+	dialed  []string
+}
+
+func (f *fakeTSDialer) DialContext(ctx context.Context, network, address string) (net.Conn, error) {
+	f.mu.Lock()
+	f.dialed = append(f.dialed, address)
+	f.mu.Unlock()
+	dest := f.target
+	if dest == "" {
+		dest = address
+	}
+	return (&net.Dialer{Timeout: 3 * time.Second}).DialContext(ctx, network, dest)
+}
+
+func (f *fakeTSDialer) IsRunning() bool { return f.running }
+
+func encodeDockerLogFrame(stream byte, msg string) []byte {
+	b := make([]byte, 8+len(msg))
+	b[0] = stream
+	binary.BigEndian.PutUint32(b[4:8], uint32(len(msg)))
+	copy(b[8:], msg)
+	return b
+}
+
+func newMockDockerServer(t *testing.T, requiredAuth string, resizeRecorder func(w, h string)) *httptest.Server {
+	t.Helper()
+	mux := http.NewServeMux()
+	mux.HandleFunc("/version", func(w http.ResponseWriter, r *http.Request) {
+		if requiredAuth != "" && r.Header.Get("X-Docker-Token") != requiredAuth {
+			w.WriteHeader(http.StatusUnauthorized)
+			_, _ = w.Write([]byte(`{"message":"bad token"}`))
+			return
+		}
+		_ = json.NewEncoder(w).Encode(map[string]any{
+			"Version":    "27.3.1",
+			"ApiVersion": "1.47",
+		})
+	})
+	mux.HandleFunc("/info", func(w http.ResponseWriter, r *http.Request) {
+		_ = json.NewEncoder(w).Encode(map[string]any{
+			"Name":              "lab-docker-01",
+			"ServerVersion":     "27.3.1",
+			"OperatingSystem":   "Debian GNU/Linux 12",
+			"OSType":            "linux",
+			"Architecture":      "x86_64",
+			"KernelVersion":     "6.8.12",
+			"NCPU":              8,
+			"MemTotal":          int64(16 * 1024 * 1024 * 1024),
+			"Containers":        2,
+			"ContainersRunning": 1,
+			"ContainersPaused":  0,
+			"ContainersStopped": 1,
+			"Images":            5,
+			"Driver":            "overlay2",
+		})
+	})
+	mux.HandleFunc("/containers/json", func(w http.ResponseWriter, r *http.Request) {
+		_ = json.NewEncoder(w).Encode([]map[string]any{
+			{
+				"Id":      "abcdef1234567890",
+				"Names":   []string{"/nginx-proxy"},
+				"Image":   "nginx:alpine",
+				"ImageID": "sha256:111",
+				"Command": "nginx -g daemon off;",
+				"Created": int64(1700000000),
+				"State":   "running",
+				"Status":  "Up 2 hours (healthy)",
+				"Labels": map[string]string{
+					"com.docker.compose.project": "edge-stack",
+					"com.docker.compose.service": "nginx",
+				},
+				"Ports": []map[string]any{
+					{"IP": "0.0.0.0", "PrivatePort": 80, "PublicPort": 8080, "Type": "tcp"},
+				},
+				"NetworkSettings": map[string]any{
+					"Networks": map[string]any{"bridge": map[string]any{}},
+				},
+			},
+			{
+				"Id":      "fedcba0987654321",
+				"Names":   []string{"/redis-cache"},
+				"Image":   "redis:7",
+				"ImageID": "sha256:222",
+				"Command": "redis-server",
+				"Created": int64(1700000100),
+				"State":   "exited",
+				"Status":  "Exited (0) 10 minutes ago",
+				"Labels":  map[string]string{},
+				"Ports":   []map[string]any{},
+				"NetworkSettings": map[string]any{
+					"Networks": map[string]any{},
+				},
+			},
+		})
+	})
+	mux.HandleFunc("/containers/abcdef1234567890/json", func(w http.ResponseWriter, r *http.Request) {
+		_ = json.NewEncoder(w).Encode(map[string]any{
+			"Id":           "abcdef1234567890",
+			"Name":         "/nginx-proxy",
+			"Created":      "2026-01-01T00:00:00Z",
+			"RestartCount": 1,
+			"State": map[string]any{
+				"Status":    "running",
+				"Running":   true,
+				"StartedAt": "2026-01-01T00:01:00Z",
+				"Health": map[string]any{
+					"Status": "healthy",
+					"Log": []map[string]any{
+						{"Start": "2026-01-01T00:02:00Z", "ExitCode": 0, "Output": "OK"},
+					},
+				},
+			},
+			"HostConfig": map[string]any{
+				"RestartPolicy": map[string]any{"Name": "unless-stopped"},
+			},
+			"Config": map[string]any{
+				"Hostname": "nginx-proxy",
+				"Image":    "nginx:alpine",
+				"Cmd":      []string{"nginx", "-g", "daemon off;"},
+				"Env":      []string{"NGINX_PORT=80", "API_TOKEN=secret123"},
+				"Labels":   map[string]string{"com.docker.compose.project": "edge-stack"},
+				"Tty":      false,
+			},
+			"Mounts": []map[string]any{
+				{"Type": "bind", "Source": "/etc/nginx", "Destination": "/etc/nginx", "RW": false},
+			},
+			"NetworkSettings": map[string]any{
+				"Networks": map[string]any{
+					"bridge": map[string]any{"IPAddress": "172.17.0.2", "Gateway": "172.17.0.1", "MacAddress": "02:42:ac:11:00:02"},
+				},
+			},
+		})
+	})
+	mux.HandleFunc("/containers/abcdef1234567890/stats", func(w http.ResponseWriter, r *http.Request) {
+		// cpuDelta = 500, sysDelta = 2000, onlineCPUs = 2 => 50.0%
+		// memUsage = 300MB - 100MB cache = 200MB; limit = 1000MB => 20.0%
+		_ = json.NewEncoder(w).Encode(map[string]any{
+			"read":       "2026-01-01T00:05:00Z",
+			"pids_stats": map[string]any{"current": 12},
+			"cpu_stats": map[string]any{
+				"cpu_usage":        map[string]any{"total_usage": 1500},
+				"system_cpu_usage": 5000,
+				"online_cpus":      2,
+			},
+			"precpu_stats": map[string]any{
+				"cpu_usage":        map[string]any{"total_usage": 1000},
+				"system_cpu_usage": 3000,
+			},
+			"memory_stats": map[string]any{
+				"usage": 300_000_000,
+				"limit": 1_000_000_000,
+				"stats": map[string]any{"inactive_file": 100_000_000},
+			},
+			"networks": map[string]any{
+				"eth0": map[string]any{"rx_bytes": 4096, "tx_bytes": 8192},
+			},
+			"blkio_stats": map[string]any{
+				"io_service_bytes_recursive": []map[string]any{
+					{"op": "Read", "value": 1024},
+					{"op": "Write", "value": 2048},
+				},
+			},
+		})
+	})
+	mux.HandleFunc("/containers/abcdef1234567890/restart", func(w http.ResponseWriter, r *http.Request) {
+		w.WriteHeader(http.StatusNoContent)
+	})
+	mux.HandleFunc("/containers/abcdef1234567890/logs", func(w http.ResponseWriter, r *http.Request) {
+		w.Header().Set("Content-Type", "application/vnd.docker.multiplexed-stream")
+		w.WriteHeader(http.StatusOK)
+		_, _ = w.Write(encodeDockerLogFrame(1, "2026-01-01T00:00:01Z nginx ready\n"))
+		_, _ = w.Write(encodeDockerLogFrame(2, "2026-01-01T00:00:02Z minor warning\n"))
+		if f, ok := w.(http.Flusher); ok {
+			f.Flush()
+		}
+	})
+	mux.HandleFunc("/containers/abcdef1234567890/exec", func(w http.ResponseWriter, r *http.Request) {
+		_ = json.NewEncoder(w).Encode(map[string]any{"Id": "exec123"})
+	})
+	mux.HandleFunc("/exec/exec123/start", func(w http.ResponseWriter, r *http.Request) {
+		hj, ok := w.(http.Hijacker)
+		if !ok {
+			w.WriteHeader(http.StatusInternalServerError)
+			return
+		}
+		conn, rw, err := hj.Hijack()
+		if err != nil {
+			return
+		}
+		defer conn.Close()
+		_, _ = rw.WriteString("HTTP/1.1 101 UPGRADED\r\nContent-Type: application/vnd.docker.raw-stream\r\nConnection: Upgrade\r\nUpgrade: tcp\r\n\r\n")
+		_ = rw.Flush()
+		_, _ = conn.Write([]byte("welcome# "))
+		buf := make([]byte, 256)
+		n, err := conn.Read(buf)
+		if err == nil && n > 0 {
+			_, _ = conn.Write([]byte("echo:" + string(buf[:n])))
+		}
+	})
+	mux.HandleFunc("/exec/exec123/resize", func(w http.ResponseWriter, r *http.Request) {
+		if resizeRecorder != nil {
+			resizeRecorder(r.URL.Query().Get("w"), r.URL.Query().Get("h"))
+		}
+		w.WriteHeader(http.StatusOK)
+	})
+	mux.HandleFunc("/images/json", func(w http.ResponseWriter, r *http.Request) {
+		_ = json.NewEncoder(w).Encode([]map[string]any{
+			{"Id": "sha256:aaa111222333444", "RepoTags": []string{"nginx:alpine"}, "Size": 42_000_000, "Created": 1700000000, "Containers": 1},
+		})
+	})
+	mux.HandleFunc("/images/create", func(w http.ResponseWriter, r *http.Request) {
+		w.WriteHeader(http.StatusOK)
+		_, _ = w.Write([]byte("{\"status\":\"Pulling\"}\n{\"status\":\"Downloaded\"}\n"))
+	})
+	mux.HandleFunc("/images/prune", func(w http.ResponseWriter, r *http.Request) {
+		_ = json.NewEncoder(w).Encode(map[string]any{"ImagesDeleted": []any{map[string]any{"Deleted": "sha256:old"}}, "SpaceReclaimed": 123456})
+	})
+	mux.HandleFunc("/volumes", func(w http.ResponseWriter, r *http.Request) {
+		_ = json.NewEncoder(w).Encode(map[string]any{
+			"Volumes": []map[string]any{
+				{"Name": "pg_data", "Driver": "local", "Mountpoint": "/var/lib/docker/volumes/pg_data/_data", "Scope": "local"},
+			},
+		})
+	})
+	mux.HandleFunc("/volumes/prune", func(w http.ResponseWriter, r *http.Request) {
+		_ = json.NewEncoder(w).Encode(map[string]any{"VolumesDeleted": []string{"unused_vol"}, "SpaceReclaimed": 65536})
+	})
+	mux.HandleFunc("/networks", func(w http.ResponseWriter, r *http.Request) {
+		_ = json.NewEncoder(w).Encode([]map[string]any{
+			{
+				"Id":     "net1234567890abcdef",
+				"Name":   "edge_net",
+				"Driver": "bridge",
+				"Scope":  "local",
+				"IPAM":   map[string]any{"Config": []map[string]any{{"Subnet": "172.20.0.0/16", "Gateway": "172.20.0.1"}}},
+				"Containers": map[string]any{
+					"abcdef1234567890": map[string]any{},
+				},
+			},
+		})
+	})
+	mux.HandleFunc("/networks/prune", func(w http.ResponseWriter, r *http.Request) {
+		_ = json.NewEncoder(w).Encode(map[string]any{"NetworksDeleted": []string{"old_net"}})
+	})
+
+	return httptest.NewServer(mux)
+}
+
+func TestRemoteAPIOverviewStatsActionsAndResources(t *testing.T) {
+	dockerSrv := newMockDockerServer(t, "secret-token", nil)
+	defer dockerSrv.Close()
+
+	host, portStr, _ := net.SplitHostPort(strings.TrimPrefix(dockerSrv.URL, "http://"))
+	port, _ := strconv.Atoi(portStr)
+
+	mgr := NewManager(nil, nil)
+	defer mgr.Stop()
+
+	cfg := HostConfig{
+		ID:              "host-1",
+		Name:            "Lab Docker",
+		Mode:            "remote_api",
+		RouteMode:       "lan",
+		LANHost:         host,
+		Port:            port,
+		AuthHeaderName:  "X-Docker-Token",
+		AuthHeaderValue: "secret-token",
+	}
+
+	testRes := mgr.Test(context.Background(), cfg)
+	if !testRes.Reachable || testRes.DockerVersion != "27.3.1" || testRes.RunningCount != 1 {
+		t.Fatalf("unexpected test result: %+v", testRes)
+	}
+
+	st := mgr.Configure(context.Background(), cfg)
+	if !st.Connected || st.ActiveRoute != "lan" {
+		t.Fatalf("expected connected via lan, got %+v", st)
+	}
+
+	ov, err := mgr.Overview(context.Background())
+	if err != nil {
+		t.Fatalf("Overview failed: %v", err)
+	}
+	if len(ov.Containers) != 2 || ov.Containers[0].Name != "nginx-proxy" || ov.Containers[0].Health != "healthy" || ov.Containers[0].ComposeProject != "edge-stack" {
+		t.Fatalf("unexpected containers: %+v", ov.Containers)
+	}
+
+	detail, err := mgr.InspectContainer(context.Background(), "abcdef1234567890")
+	if err != nil || !detail.Running || detail.RestartPolicy != "unless-stopped" || len(detail.Mounts) != 1 {
+		t.Fatalf("unexpected inspect detail: %+v err=%v", detail, err)
+	}
+
+	stats, err := mgr.ContainerStats(context.Background(), "abcdef1234567890")
+	if err != nil {
+		t.Fatalf("ContainerStats failed: %v", err)
+	}
+	if stats.CPUPercent < 49.9 || stats.CPUPercent > 50.1 {
+		t.Fatalf("expected ~50%% CPU, got %.2f", stats.CPUPercent)
+	}
+	if stats.MemoryUsage != 200_000_000 || stats.MemoryPercent < 19.9 || stats.MemoryPercent > 20.1 {
+		t.Fatalf("expected 200MB (20%%) memory, got %+v", stats)
+	}
+
+	if err := mgr.ContainerAction(context.Background(), "abcdef1234567890", "restart", false); err != nil {
+		t.Fatalf("ContainerAction restart failed: %v", err)
+	}
+
+	logsResp, err := mgr.ContainerLogs(context.Background(), "abcdef1234567890", 50, true)
+	if err != nil || len(logsResp.Lines) != 2 {
+		t.Fatalf("expected 2 demuxed log lines, got %+v err=%v", logsResp, err)
+	}
+	if logsResp.Lines[0].Stream != "stdout" || logsResp.Lines[1].Stream != "stderr" {
+		t.Fatalf("unexpected streams: %+v", logsResp.Lines)
+	}
+
+	imgs, err := mgr.ListImages(context.Background())
+	if err != nil || len(imgs) != 1 {
+		t.Fatalf("unexpected images: %+v err=%v", imgs, err)
+	}
+	if err := mgr.PullImage(context.Background(), "nginx:alpine"); err != nil {
+		t.Fatalf("PullImage failed: %v", err)
+	}
+	pruneImg, err := mgr.PruneImages(context.Background())
+	if err != nil || pruneImg.DeletedCount != 1 || pruneImg.SpaceReclaimed != 123456 {
+		t.Fatalf("unexpected prune images: %+v err=%v", pruneImg, err)
+	}
+
+	vols, err := mgr.ListVolumes(context.Background())
+	if err != nil || len(vols) != 1 || vols[0].Name != "pg_data" {
+		t.Fatalf("unexpected volumes: %+v err=%v", vols, err)
+	}
+	pruneVol, err := mgr.PruneVolumes(context.Background())
+	if err != nil || pruneVol.DeletedCount != 1 {
+		t.Fatalf("unexpected prune volumes: %+v err=%v", pruneVol, err)
+	}
+
+	nets, err := mgr.ListNetworks(context.Background())
+	if err != nil || len(nets) != 1 || nets[0].Subnet != "172.20.0.0/16" {
+		t.Fatalf("unexpected networks: %+v err=%v", nets, err)
+	}
+	pruneNet, err := mgr.PruneNetworks(context.Background())
+	if err != nil || pruneNet.DeletedCount != 1 {
+		t.Fatalf("unexpected prune networks: %+v err=%v", pruneNet, err)
+	}
+}
+
+func startMockSSHStreamlocalServer(t *testing.T, dockerAddr string, expectedSocket string) (string, func()) {
+	t.Helper()
+	_, priv, err := ed25519.GenerateKey(rand.Reader)
+	if err != nil {
+		t.Fatal(err)
+	}
+	signer, err := ssh.NewSignerFromKey(priv)
+	if err != nil {
+		t.Fatal(err)
+	}
+
+	srvCfg := &ssh.ServerConfig{
+		PasswordCallback: func(c ssh.ConnMetadata, pass []byte) (*ssh.Permissions, error) {
+			if c.User() == "ops" && string(pass) == "pass123" {
+				return &ssh.Permissions{}, nil
+			}
+			return nil, fmt.Errorf("unauthorized")
+		},
+	}
+	srvCfg.AddHostKey(signer)
+
+	ln, err := net.Listen("tcp", "127.0.0.1:0")
+	if err != nil {
+		t.Fatal(err)
+	}
+
+	go func() {
+		for {
+			raw, err := ln.Accept()
+			if err != nil {
+				return
+			}
+			go func(c net.Conn) {
+				defer c.Close()
+				sshConn, chans, reqs, err := ssh.NewServerConn(c, srvCfg)
+				if err != nil {
+					return
+				}
+				defer sshConn.Close()
+				go ssh.DiscardRequests(reqs)
+
+				for newChan := range chans {
+					if newChan.ChannelType() != "direct-streamlocal@openssh.com" {
+						_ = newChan.Reject(ssh.UnknownChannelType, "unsupported")
+						continue
+					}
+					var payload struct {
+						SocketPath string
+						Reserved1  string
+						Reserved2  uint32
+					}
+					if err := ssh.Unmarshal(newChan.ExtraData(), &payload); err != nil || payload.SocketPath != expectedSocket {
+						_ = newChan.Reject(ssh.Prohibited, "bad socket path")
+						continue
+					}
+					ch, chReqs, err := newChan.Accept()
+					if err != nil {
+						continue
+					}
+					go ssh.DiscardRequests(chReqs)
+
+					go func() {
+						defer ch.Close()
+						upstream, dialErr := net.Dial("tcp", dockerAddr)
+						if dialErr != nil {
+							return
+						}
+						defer upstream.Close()
+						go func() {
+							_, _ = io.Copy(upstream, ch)
+							_ = upstream.Close()
+						}()
+						_, _ = io.Copy(ch, upstream)
+					}()
+				}
+			}(raw)
+		}
+	}()
+
+	return ln.Addr().String(), func() { _ = ln.Close() }
+}
+
+func TestSSHSocketTunnelOverTailscaleDialer(t *testing.T) {
+	dockerSrv := newMockDockerServer(t, "", nil)
+	defer dockerSrv.Close()
+	dockerAddr := strings.TrimPrefix(dockerSrv.URL, "http://")
+
+	sshAddr, stopSSH := startMockSSHStreamlocalServer(t, dockerAddr, "/var/run/docker.sock")
+	defer stopSSH()
+
+	tsDialer := &fakeTSDialer{running: true, target: sshAddr}
+	mgr := NewManager(tsDialer, nil)
+	defer mgr.Stop()
+
+	cfg := HostConfig{
+		ID:            "ts-ssh-host",
+		Name:          "Tailscale Docker Host",
+		Mode:          "ssh_socket",
+		RouteMode:     "tailscale",
+		TailscaleHost: "100.64.10.20",
+		Port:          22,
+		SSHUser:       "ops",
+		SSHAuthType:   "password",
+		SSHPassword:   "pass123",
+		SocketPath:    "/var/run/docker.sock",
+	}
+
+	st := mgr.Configure(context.Background(), cfg)
+	if !st.Connected || st.ActiveRoute != "tailscale" {
+		t.Fatalf("expected SSH socket connected via tailscale, got %+v", st)
+	}
+
+	ov, err := mgr.Overview(context.Background())
+	if err != nil {
+		t.Fatalf("Overview over SSH tunnel failed: %v", err)
+	}
+	if ov.HostInfo.Name != "lab-docker-01" || len(ov.Containers) != 2 {
+		t.Fatalf("unexpected overview via SSH tunnel: %+v", ov)
+	}
+
+	tsDialer.mu.Lock()
+	dialed := append([]string(nil), tsDialer.dialed...)
+	tsDialer.mu.Unlock()
+	if len(dialed) == 0 || dialed[0] != "100.64.10.20:22" {
+		t.Fatalf("expected Tailscale dialer to dial 100.64.10.20:22, got %v", dialed)
+	}
+}
+
+func TestWebSocketLiveLogsAndExecHijack(t *testing.T) {
+	var resizedW, resizedH string
+	var mu sync.Mutex
+	dockerSrv := newMockDockerServer(t, "", func(w, h string) {
+		mu.Lock()
+		resizedW = w
+		resizedH = h
+		mu.Unlock()
+	})
+	defer dockerSrv.Close()
+
+	host, portStr, _ := net.SplitHostPort(strings.TrimPrefix(dockerSrv.URL, "http://"))
+	port, _ := strconv.Atoi(portStr)
+
+	mgr := NewManager(nil, nil)
+	defer mgr.Stop()
+	mgr.Configure(context.Background(), HostConfig{
+		ID:        "ws-host",
+		Name:      "WS Docker",
+		Mode:      "remote_api",
+		RouteMode: "lan",
+		LANHost:   host,
+		Port:      port,
+	})
+
+	apiSrv := httptest.NewServer(mgr)
+	defer apiSrv.Close()
+
+	wsBase := "ws" + strings.TrimPrefix(apiSrv.URL, "http")
+
+	// 1. Live logs WebSocket
+	logConn, _, err := websocket.DefaultDialer.Dial(wsBase+"/ws/logs?container=abcdef1234567890&tail=50", nil)
+	if err != nil {
+		t.Fatalf("dial ws/logs failed: %v", err)
+	}
+	var gotLines []LogLine
+	for i := 0; i < 2; i++ {
+		var line LogLine
+		if err := logConn.ReadJSON(&line); err != nil {
+			t.Fatalf("read ws log line %d failed: %v", i, err)
+		}
+		gotLines = append(gotLines, line)
+	}
+	_ = logConn.Close()
+	if gotLines[0].Stream != "stdout" || gotLines[1].Stream != "stderr" {
+		t.Fatalf("unexpected ws log lines: %+v", gotLines)
+	}
+
+	// 2. Interactive Exec WebSocket + Resize
+	execConn, _, err := websocket.DefaultDialer.Dial(wsBase+"/ws/exec?container=abcdef1234567890&cmd=/bin/sh&cols=80&rows=24", nil)
+	if err != nil {
+		t.Fatalf("dial ws/exec failed: %v", err)
+	}
+	defer execConn.Close()
+
+	_, greeting, err := execConn.ReadMessage()
+	if err != nil || !bytes.Contains(greeting, []byte("welcome# ")) {
+		t.Fatalf("expected welcome prompt, got %q err=%v", string(greeting), err)
+	}
+
+	if err := execConn.WriteMessage(websocket.TextMessage, []byte(`{"type":"resize","cols":120,"rows":40}`)); err != nil {
+		t.Fatalf("write resize failed: %v", err)
+	}
+	if err := execConn.WriteMessage(websocket.BinaryMessage, []byte("ls\n")); err != nil {
+		t.Fatalf("write stdin failed: %v", err)
+	}
+
+	_, echoed, err := execConn.ReadMessage()
+	if err != nil || string(echoed) != "echo:ls\n" {
+		t.Fatalf("expected echoed stdin, got %q err=%v", string(echoed), err)
+	}
+
+	deadline := time.Now().Add(2 * time.Second)
+	for time.Now().Before(deadline) {
+		mu.Lock()
+		w, h := resizedW, resizedH
+		mu.Unlock()
+		if w == "120" && h == "40" {
+			return
+		}
+		time.Sleep(25 * time.Millisecond)
+	}
+	mu.Lock()
+	t.Fatalf("expected resize 120x40, got %sx%s", resizedW, resizedH)
+	mu.Unlock()
+}

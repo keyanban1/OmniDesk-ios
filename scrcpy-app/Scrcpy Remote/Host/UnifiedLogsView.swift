@@ -201,6 +201,7 @@ final class OmniDeskLogStore: ObservableObject {
     func buildFullDiagnosticsText() async -> String {
         let ts = UnifiedTailscaleStore.shared.status
         let proxyStore = ProxyWebStore.shared
+        let dockerStore = DockerPilotStore.shared
         let wsManager = WorkspaceManager.shared
 
         let appVersion = Bundle.main.infoDictionary?["CFBundleShortVersionString"] as? String ?? "1.0.0"
@@ -229,6 +230,7 @@ final class OmniDeskLogStore: ObservableObject {
             "BridgePort: 127.0.0.1:\(BridgeClient.shared.port)",
             "Tailscale: started=\(ts.started) state=\(ts.backendState) ips=\(ts.selfIps.joined(separator: ",")) tailnet=\(ts.tailnetName) peers=\(ts.peers.count)",
             "ProxyWeb: profile=\(proxyStore.activeProfile.name) (\(proxyStore.activeProfile.protocolType.rawValue)/\(proxyStore.activeProfile.transportMode.rawValue)) relayListening=\(proxyStore.relayState.listening) localPort=\(proxyStore.relayState.localPort)",
+            "DockerPilot: host=\(dockerStore.activeHost?.name ?? "None") connected=\(dockerStore.status.connected) route=\(dockerStore.status.activeRoute) containers=\(dockerStore.containers.count)",
             "LogFootprint: total=\(formattedTotalSize) (iOS=\(ByteCountFormatter.string(fromByteCount: swiftLogBytes, countStyle: .file)), Go=\(ByteCountFormatter.string(fromByteCount: goLogBytes, countStyle: .file)), ConsoleFiles=\(logFiles.count) / \(ByteCountFormatter.string(fromByteCount: consoleLogBytes, countStyle: .file)))",
             "===========================================================",
             "",
@@ -517,7 +519,7 @@ struct UnifiedLogsView: View {
                     }
                     Text(
                         store.isLoggingEnabled
-                        ? "统一采集 LinkDesk、NodePilot、ProxyWeb、Tailscale 与 Go 内核运行日志"
+                        ? "统一采集 LinkDesk、NodePilot、ProxyWeb、DockerPilot、Tailscale 与 Go 内核运行日志"
                         : "已暂停写入全部模块与控制台日志文件"
                     )
                     .font(.caption)

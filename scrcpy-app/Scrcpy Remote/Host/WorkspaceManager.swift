@@ -73,6 +73,8 @@ final class WorkspaceManager: ObservableObject {
             initial = .nodePilot
         case .proxyWeb:
             initial = .proxyWeb
+        case .dockerPilot:
+            initial = .dockerPilot
         }
 
         self.activeWorkspace = initial

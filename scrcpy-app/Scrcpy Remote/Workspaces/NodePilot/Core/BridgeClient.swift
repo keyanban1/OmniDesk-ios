@@ -325,7 +325,100 @@ final class BridgeClient {
         return URL(string: "\(baseURLString)/_bridge/xterm/index.html?\(query)")
     }
 
+    func buildDockerLogsWSURL(containerId: String, tail: Int = 200, timestamps: Bool = true) -> URL? {
+        guard isStarted else { return nil }
+        let wsBase = baseURLString.replacingOccurrences(of: "http://", with: "ws://")
+        let query = Self.strictEncodeQuery([
+            ("container", containerId),
+            ("tail", "\(tail)"),
+            ("timestamps", timestamps ? "1" : "0"),
+            ("token", currentToken)
+        ])
+        return URL(string: "\(wsBase)/_bridge/docker/ws/logs?\(query)")
+    }
+
+    func buildDockerExecWSURL(containerId: String, cmd: String, cols: Int, rows: Int) -> URL? {
+        guard isStarted else { return nil }
+        let wsBase = baseURLString.replacingOccurrences(of: "http://", with: "ws://")
+        let query = Self.strictEncodeQuery([
+            ("container", containerId),
+            ("cmd", cmd),
+            ("cols", "\(cols)"),
+            ("rows", "\(rows)"),
+            ("token", currentToken)
+        ])
+        return URL(string: "\(wsBase)/_bridge/docker/ws/exec?\(query)")
+    }
+
     // MARK: - Internal HTTP Helper
+
+    func requestEncodableJSON<T: Decodable, B: Encodable>(
+        method: String,
+        path: String,
+        body: B,
+        timeoutSeconds: TimeInterval? = nil,
+        allowRecoveryRetry: Bool = true
+    ) async throws -> T {
+        let payloadData = try JSONEncoder().encode(body)
+        return try await requestRawJSON(
+            method: method,
+            path: path,
+            bodyData: payloadData,
+            timeoutSeconds: timeoutSeconds,
+            allowRecoveryRetry: allowRecoveryRetry
+        )
+    }
+
+    func requestRawJSON<T: Decodable>(
+        method: String,
+        path: String,
+        bodyData: Data? = nil,
+        timeoutSeconds: TimeInterval? = nil,
+        allowRecoveryRetry: Bool = true
+    ) async throws -> T {
+        guard isStarted, let url = URL(string: "\(baseURLString)\(path)") else {
+            throw BridgeError.notStarted
+        }
+        var req = URLRequest(url: url)
+        req.httpMethod = method
+        if let timeoutSeconds {
+            req.timeoutInterval = timeoutSeconds
+        }
+        req.setValue(currentToken, forHTTPHeaderField: "X-Bridge-Token")
+        req.setValue("application/json", forHTTPHeaderField: "Content-Type")
+        req.httpBody = bodyData
+
+        let data: Data
+        let response: URLResponse
+        do {
+            (data, response) = try await session.data(for: req)
+        } catch {
+            if allowRecoveryRetry && isLocalBridgeDisconnectError(error) {
+                AppLogger.shared.warn("bridge", "Loopback socket disconnected on \(method) \(path); recovering and retrying")
+                try ensureRunning()
+                return try await requestRawJSON(
+                    method: method,
+                    path: path,
+                    bodyData: bodyData,
+                    timeoutSeconds: timeoutSeconds,
+                    allowRecoveryRetry: false
+                )
+            }
+            throw error
+        }
+
+        let status = (response as? HTTPURLResponse)?.statusCode ?? 0
+        guard (200..<300).contains(status) else {
+            if let obj = try? JSONSerialization.jsonObject(with: data) as? [String: Any],
+               let errMsg = obj["error"] as? String,
+               !errMsg.isEmpty {
+                throw BridgeError.httpError(status, errMsg)
+            }
+            let msg = String(data: data, encoding: .utf8) ?? "Unknown error"
+            throw BridgeError.httpError(status, msg)
+        }
+        return try JSONDecoder().decode(T.self, from: data)
+    }
 
     private func requestJSON<T: Decodable>(
         method: String,

@@ -1,0 +1,370 @@
+//
+//  DockerDashboardView.swift
+//  OmniDesk
+//
+//  Tab 1: Host overview, route diagnostics, Compose stack summary, and health alerts.
+//
+
+import SwiftUI
+
+struct DockerDashboardView: View {
+    @EnvironmentObject var store: DockerPilotStore
+    @Binding var selectedTab: Int
+    @Binding var showAddHostSheet: Bool
+
+    private var problematicContainers: [DockerContainerSummary] {
+        store.containers.filter(\.isProblematic)
+    }
+
+    private var composeStacks: [(name: String, total: Int, running: Int)] {
+        let grouped = Dictionary(grouping: store.containers.filter { !$0.composeProject.isEmpty }) { $0.composeProject }
+        return grouped.keys.sorted().map { key in
+            let list = grouped[key] ?? []
+            let run = list.filter(\.isRunning).count
+            return (name: key, total: list.count, running: run)
+        }
+    }
+
+    var body: some View {
+        NavigationStack {
+            ScrollView {
+                LazyVStack(spacing: 14) {
+                    TailscaleStatusBanner()
+
+                    if let notice = store.actionNotice {
+                        HStack(spacing: 8) {
+                            Image(systemName: "checkmark.circle.fill")
+                                .foregroundStyle(Color.green)
+                            Text(notice)
+                                .font(.caption.weight(.medium))
+                                .foregroundStyle(Color.primary)
+                            Spacer()
+                        }
+                        .padding(.horizontal, 14)
+                        .padding(.vertical, 10)
+                        .background(Color.green.opacity(0.12), in: RoundedRectangle(cornerRadius: 12, style: .continuous))
+                    }
+
+                    if store.hosts.isEmpty {
+                        DockerEmptyHostCard { showAddHostSheet = true }
+                    } else {
+                        if let err = store.errorMessage, !err.isEmpty {
+                            errorBanner(err)
+                        }
+
+                        if let info = store.hostInfo {
+                            heroHostCard(info)
+                            quickStatsGrid(info)
+                        } else if store.isLoadingOverview || store.isApplyingHost {
+                            VStack(spacing: 12) {
+                                ProgressView()
+                                Text("正在连接 Docker 宿主机…")
+                                    .font(.caption)
+                                    .foregroundStyle(Color.secondary)
+                            }
+                            .frame(maxWidth: .infinity)
+                            .padding(.vertical, 44)
+                            .pveCard()
+                        }
+
+                        if !problematicContainers.isEmpty {
+                            alertsCard
+                        }
+
+                        if !composeStacks.isEmpty {
+                            composeStacksCard
+                        }
+
+                        if !store.containers.isEmpty {
+                            recentContainersCard
+                        }
+                    }
+                }
+                .padding(.horizontal, 16)
+                .padding(.top, 8)
+                .padding(.bottom, 26)
+            }
+            .background(AppTheme.canvas.ignoresSafeArea())
+            .navigationTitle("Docker 总览")
+            .toolbar {
+                ToolbarItem(placement: .topBarLeading) {
+                    WorkspaceSwitcherButton(compact: true)
+                }
+                ToolbarItemGroup(placement: .topBarTrailing) {
+                    DockerHostPickerButton { showAddHostSheet = true }
+                    Button {
+                        Task { await store.refreshOverview() }
+                    } label: {
+                        if store.isLoadingOverview {
+                            ProgressView().controlSize(.small)
+                        } else {
+                            Image(systemName: "arrow.clockwise")
+                        }
+                    }
+                }
+            }
+            .refreshable {
+                await store.refreshOverview()
+            }
+        }
+    }
+
+    private func errorBanner(_ err: String) -> some View {
+        VStack(alignment: .leading, spacing: 10) {
+            Label("宿主机连接异常", systemImage: "exclamationmark.triangle.fill")
+                .font(.subheadline.bold())
+                .foregroundStyle(Color.red)
+            Text(err)
+                .font(.caption)
+                .foregroundStyle(Color.secondary)
+            HStack(spacing: 10) {
+                Button("重新连接") {
+                    Task { await store.connectActiveHost() }
+                }
+                .buttonStyle(.borderedProminent)
+                .tint(.cyan)
+                .controlSize(.small)
+
+                Button("查看诊断日志") {
+                    WorkspaceManager.shared.openUnifiedLogs()
+                }
+                .buttonStyle(.bordered)
+                .controlSize(.small)
+            }
+        }
+        .frame(maxWidth: .infinity, alignment: .leading)
+        .pveCard()
+        .overlay(
+            RoundedRectangle(cornerRadius: 20, style: .continuous)
+                .stroke(Color.red.opacity(0.35), lineWidth: 1)
+        )
+    }
+
+    private func heroHostCard(_ info: DockerHostInfo) -> some View {
+        let hostTitle = store.activeHost?.name ?? info.name
+        let running = info.containersRunning
+        let total = info.containersTotal
+        let memText = ByteCountFormatter.string(fromByteCount: info.memTotal, countStyle: .memory)
+
+        return VStack(alignment: .leading, spacing: 14) {
+            HStack(alignment: .top) {
+                VStack(alignment: .leading, spacing: 3) {
+                    Text("DOCKER ENGINE · \(store.activeHost?.mode.shortLabel.uppercased() ?? "HOST")")
+                        .font(.caption2.weight(.bold))
+                        .foregroundStyle(Color.white.opacity(0.75))
+                        .tracking(0.8)
+                    Text(hostTitle)
+                        .font(.title3.bold())
+                        .foregroundStyle(Color.white)
+                    Text("Engine \(info.serverVersion) · \(info.operatingSystem)")
+                        .font(.caption)
+                        .foregroundStyle(Color.white.opacity(0.82))
+                        .lineLimit(1)
+                }
+                Spacer()
+                Text(store.status.routeBadgeLabel)
+                    .font(.caption2.weight(.bold))
+                    .foregroundStyle(Color.white)
+                    .padding(.horizontal, 9)
+                    .padding(.vertical, 4)
+                    .background(Color.white.opacity(0.18), in: Capsule())
+            }
+
+            HStack(spacing: 12) {
+                heroMetric(label: "运行容器", value: "\(running)/\(total)")
+                heroMetric(label: "宿主机 CPU", value: "\(info.ncpu) 核")
+                heroMetric(label: "总内存", value: memText)
+                heroMetric(label: "镜像", value: "\(info.imagesCount)")
+            }
+
+            HStack(spacing: 8) {
+                Text("\(info.architecture) · Kernel \(info.kernelVersion)")
+                    .font(.caption2.monospaced())
+                    .foregroundStyle(Color.white.opacity(0.72))
+                    .lineLimit(1)
+                Spacer()
+                if !info.storageDriver.isEmpty {
+                    Text(info.storageDriver)
+                        .font(.caption2.monospaced())
+                        .foregroundStyle(Color.white.opacity(0.72))
+                }
+            }
+        }
+        .padding(18)
+        .background(
+            LinearGradient(
+                colors: [Color(red: 0.04, green: 0.34, blue: 0.56), Color(red: 0.05, green: 0.50, blue: 0.64)],
+                startPoint: .topLeading,
+                endPoint: .bottomTrailing
+            ),
+            in: RoundedRectangle(cornerRadius: 22, style: .continuous)
+        )
+        .shadow(color: Color.cyan.opacity(0.22), radius: 14, y: 6)
+    }
+
+    private func heroMetric(label: String, value: String) -> some View {
+        VStack(alignment: .leading, spacing: 2) {
+            Text(value)
+                .font(.subheadline.bold().monospacedDigit())
+                .foregroundStyle(Color.white)
+                .lineLimit(1)
+            Text(label)
+                .font(.system(size: 10))
+                .foregroundStyle(Color.white.opacity(0.76))
+        }
+        .frame(maxWidth: .infinity, alignment: .leading)
+        .padding(.horizontal, 8)
+        .padding(.vertical, 7)
+        .background(Color.white.opacity(0.12), in: RoundedRectangle(cornerRadius: 10, style: .continuous))
+    }
+
+    private func quickStatsGrid(_ info: DockerHostInfo) -> some View {
+        HStack(spacing: 10) {
+            statMiniCard(title: "运行中", count: info.containersRunning, color: .green, icon: "play.circle.fill")
+            statMiniCard(title: "已停止", count: info.containersStopped, color: .secondary, icon: "stop.circle.fill")
+            statMiniCard(title: "已暂停", count: info.containersPaused, color: .orange, icon: "pause.circle.fill")
+            statMiniCard(title: "异常", count: problematicContainers.count, color: .red, icon: "exclamationmark.octagon.fill")
+        }
+    }
+
+    private func statMiniCard(title: String, count: Int, color: Color, icon: String) -> some View {
+        Button {
+            selectedTab = 1
+        } label: {
+            VStack(spacing: 5) {
+                Image(systemName: icon)
+                    .font(.subheadline)
+                    .foregroundStyle(color)
+                Text("\(count)")
+                    .font(.headline.bold().monospacedDigit())
+                    .foregroundStyle(Color.primary)
+                Text(title)
+                    .font(.caption2)
+                    .foregroundStyle(Color.secondary)
+            }
+            .frame(maxWidth: .infinity)
+            .padding(.vertical, 12)
+            .background(AppTheme.card, in: RoundedRectangle(cornerRadius: 16, style: .continuous))
+            .overlay(
+                RoundedRectangle(cornerRadius: 16, style: .continuous)
+                    .stroke(AppTheme.border, lineWidth: 1)
+            )
+        }
+        .buttonStyle(.plain)
+    }
+
+    private var alertsCard: some View {
+        VStack(alignment: .leading, spacing: 10) {
+            HStack {
+                Label("异常容器告警 (\(problematicContainers.count))", systemImage: "exclamationmark.triangle.fill")
+                    .font(.subheadline.bold())
+                    .foregroundStyle(Color.red)
+                Spacer()
+            }
+            ForEach(Array(problematicContainers.enumerated()), id: \.element.id) { idx, item in
+                if idx > 0 { Divider() }
+                NavigationLink {
+                    DockerContainerDetailView(container: item)
+                } label: {
+                    HStack(spacing: 10) {
+                        VStack(alignment: .leading, spacing: 2) {
+                            Text(item.name)
+                                .font(.subheadline.weight(.semibold))
+                                .foregroundStyle(Color.primary)
+                            Text(item.status)
+                                .font(.caption2)
+                                .foregroundStyle(Color.secondary)
+                        }
+                        Spacer()
+                        DockerContainerStateBadge(state: item.state, health: item.health)
+                        Image(systemName: "chevron.right")
+                            .font(.caption2)
+                            .foregroundStyle(Color.secondary)
+                    }
+                    .contentShape(Rectangle())
+                }
+                .buttonStyle(.plain)
+            }
+        }
+        .pveCard()
+        .overlay(
+            RoundedRectangle(cornerRadius: 20, style: .continuous)
+                .stroke(Color.red.opacity(0.3), lineWidth: 1)
+        )
+    }
+
+    private var composeStacksCard: some View {
+        VStack(alignment: .leading, spacing: 10) {
+            HStack {
+                Text("Compose 项目栈 (\(composeStacks.count))")
+                    .font(.subheadline.weight(.bold))
+                    .foregroundStyle(Color.secondary)
+                Spacer()
+                Button("全部容器") {
+                    selectedTab = 1
+                }
+                .font(.caption.weight(.semibold))
+            }
+            ForEach(Array(composeStacks.enumerated()), id: \.element.name) { idx, stack in
+                if idx > 0 { Divider() }
+                let allRunning = stack.running == stack.total
+                HStack(spacing: 10) {
+                    Image(systemName: "square.stack.3d.down.right.fill")
+                        .foregroundStyle(allRunning ? Color.cyan : Color.orange)
+                    Text(stack.name)
+                        .font(.subheadline.weight(.semibold))
+                        .foregroundStyle(Color.primary)
+                    Spacer()
+                    Text("\(stack.running)/\(stack.total) 运行中")
+                        .font(.caption.weight(.semibold).monospacedDigit())
+                        .foregroundStyle(allRunning ? Color.green : Color.orange)
+                }
+                .padding(.vertical, 2)
+            }
+        }
+        .pveCard()
+    }
+
+    private var recentContainersCard: some View {
+        VStack(alignment: .leading, spacing: 10) {
+            HStack {
+                Text("容器状态一览")
+                    .font(.subheadline.weight(.bold))
+                    .foregroundStyle(Color.secondary)
+                Spacer()
+                Button("管理全部 (\(store.containers.count))") {
+                    selectedTab = 1
+                }
+                .font(.caption.weight(.semibold))
+            }
+            ForEach(Array(store.containers.prefix(6).enumerated()), id: \.element.id) { idx, c in
+                if idx > 0 { Divider() }
+                NavigationLink {
+                    DockerContainerDetailView(container: c)
+                } label: {
+                    HStack(spacing: 10) {
+                        VStack(alignment: .leading, spacing: 2) {
+                            Text(c.name)
+                                .font(.subheadline.weight(.semibold))
+                                .foregroundStyle(Color.primary)
+                                .lineLimit(1)
+                            Text(c.image)
+                                .font(.caption2.monospaced())
+                                .foregroundStyle(Color.secondary)
+                                .lineLimit(1)
+                        }
+                        Spacer()
+                        DockerContainerStateBadge(state: c.state, health: c.health)
+                        Image(systemName: "chevron.right")
+                            .font(.caption2)
+                            .foregroundStyle(Color.secondary)
+                    }
+                    .padding(.vertical, 2)
+                    .contentShape(Rectangle())
+                }
+                .buttonStyle(.plain)
+            }
+        }
+        .pveCard()
+    }
+}

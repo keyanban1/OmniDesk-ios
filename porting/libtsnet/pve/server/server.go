@@ -15,6 +15,7 @@ import (
 	"sync"
 	"time"
 
+	"me.wsen.scrcpy-tsnet/dockerpilot"
 	"me.wsen.scrcpy-tsnet/pve/applog"
 	"me.wsen.scrcpy-tsnet/pve/proxy"
 	"me.wsen.scrcpy-tsnet/pve/router"
@@ -51,8 +52,9 @@ type BridgeServer struct {
 	logger   *applog.Logger
 	tsMgr    tsadapter.Controller
 	router   *router.Router
-	pveProxy *proxy.PVEProxy
-	proxyWeb *proxyweb.Relay
+	pveProxy    *proxy.PVEProxy
+	proxyWeb    *proxyweb.Relay
+	dockerPilot *dockerpilot.Manager
 }
 
 // New creates a BridgeServer with default tsnet manager and rotating file logger.
@@ -85,14 +87,16 @@ func NewWithDialer(tsMgr tsadapter.Controller, dialer tsadapter.Dialer, logger *
 	r := router.NewRouter(dialer)
 	p := proxy.NewPVEProxy(r, logger)
 	pw := proxyweb.NewRelay(dialer, logger)
+	dp := dockerpilot.NewManager(dialer, logger)
 
 	return &BridgeServer{
-		token:    tok,
-		logger:   logger,
-		tsMgr:    tsMgr,
-		router:   r,
-		pveProxy: p,
-		proxyWeb: pw,
+		token:       tok,
+		logger:      logger,
+		tsMgr:       tsMgr,
+		router:      r,
+		pveProxy:    p,
+		proxyWeb:    pw,
+		dockerPilot: dp,
 	}, nil
 }
 
@@ -308,6 +312,9 @@ func (s *BridgeServer) Stop(ctx context.Context) error {
 	if s.proxyWeb != nil {
 		s.proxyWeb.Stop()
 	}
+	if s.dockerPilot != nil {
+		s.dockerPilot.Stop()
+	}
 
 	if s.tsMgr != nil {
 		if err := s.tsMgr.Stop(); err != nil && firstErr == nil {
@@ -359,6 +366,8 @@ func (s *BridgeServer) buildMux() http.Handler {
 	mux.Handle("/_bridge/proxyweb/configure", s.requireAuth(http.HandlerFunc(s.handleProxyWebConfigure)))
 	mux.Handle("/_bridge/proxyweb/state", s.requireAuth(http.HandlerFunc(s.handleProxyWebState)))
 	mux.Handle("/_bridge/proxyweb/test", s.requireAuth(http.HandlerFunc(s.handleProxyWebTest)))
+
+	mux.Handle("/_bridge/docker/", s.requireAuth(http.StripPrefix("/_bridge/docker", s.dockerPilot)))
 
 	return withLoopbackCORS(mux)
 }
