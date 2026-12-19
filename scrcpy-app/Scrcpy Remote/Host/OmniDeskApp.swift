@@ -30,7 +30,7 @@ struct OmniDeskApp: App {
     @StateObject private var appSettings = AppSettings()
     @StateObject private var pveAppState = AppState()
     @StateObject private var proxyWebStore = ProxyWebStore.shared
-    @StateObject private var logManager = AppLogManager.shared
+    @StateObject private var unifiedLogStore = OmniDeskLogStore.shared
     @StateObject private var schemeManager = AppSchemeManagerV2.shared
 
     @AppStorage("app_appearance") private var appearanceRaw: String = AppAppearance.system.rawValue
@@ -79,6 +79,7 @@ struct OmniDeskApp: App {
                 // Tailscale center works immediately from any workspace.
                 do {
                     try BridgeClient.shared.start()
+                    await unifiedLogStore.syncGoLoggingConfig()
                 } catch {
                     AppLogger.shared.error("host", "Unified Go bridge startup failed: \(error.localizedDescription)")
                 }
@@ -86,7 +87,7 @@ struct OmniDeskApp: App {
             }
             .onAppear {
                 syncUnifiedAppearance()
-                logManager.toggleLogging(appSettings.loggingEnabled)
+                unifiedLogStore.syncOnLaunch()
             }
             .onChange(of: appearanceRaw) { newRaw in
                 if let parsed = AppAppearance(rawValue: newRaw) {
@@ -103,9 +104,7 @@ struct OmniDeskApp: App {
                     }
                 case .active:
                     syncUnifiedAppearance()
-                    if appSettings.loggingEnabled {
-                        logManager.startLogging()
-                    }
+                    unifiedLogStore.syncOnForeground()
                     let bgAt = enteredBackgroundAt
                     let wasBg = (bgAt != nil)
                     let bgDuration = bgAt.map { Date().timeIntervalSince($0) } ?? 0
@@ -115,6 +114,7 @@ struct OmniDeskApp: App {
 
                     Task {
                         try? BridgeClient.shared.ensureRunning()
+                        await unifiedLogStore.syncGoLoggingConfig()
                         await tailscaleStore.wakeOnForeground(
                             wasBackgrounded: wasBg,
                             backgroundDuration: bgDuration,
@@ -150,6 +150,12 @@ struct OmniDeskApp: App {
                                 }
                             }
                         }
+                }
+                .preferredColorScheme(preferredScheme)
+            }
+            .sheet(isPresented: $workspaceManager.isUnifiedLogsPresented) {
+                NavigationStack {
+                    UnifiedLogsView(showsCloseButton: true)
                 }
                 .preferredColorScheme(preferredScheme)
             }

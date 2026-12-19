@@ -42,6 +42,7 @@ struct GlobalSettingsView: View {
     @EnvironmentObject var appSettings: AppSettings
     @ObservedObject private var workspaceManager = WorkspaceManager.shared
     @ObservedObject private var tailscale = UnifiedTailscaleStore.shared
+    @ObservedObject private var logStore = OmniDeskLogStore.shared
     @AppStorage("app_appearance") private var appearanceRaw: String = AppAppearance.system.rawValue
 
     private var appVersion: String {
@@ -65,7 +66,7 @@ struct GlobalSettingsView: View {
                                     .frame(width: 38, height: 38)
                                 Image(systemName: "network.badge.shield.half.filled")
                                     .font(.system(size: 17, weight: .semibold))
-                                    .foregroundStyle(tailscale.isRunning ? .green : .purple)
+                                    .foregroundStyle(tailscale.isRunning ? Color.green : Color.purple)
                             }
                             VStack(alignment: .leading, spacing: 2) {
                                 HStack(spacing: 6) {
@@ -73,7 +74,7 @@ struct GlobalSettingsView: View {
                                         .font(.headline)
                                     Text(tailscale.isRunning ? "已连接" : tailscale.status.backendState)
                                         .font(.caption2.bold())
-                                        .foregroundStyle(tailscale.isRunning ? .green : .secondary)
+                                        .foregroundStyle(tailscale.isRunning ? Color.green : Color.secondary)
                                         .padding(.horizontal, 6)
                                         .padding(.vertical, 2)
                                         .background((tailscale.isRunning ? Color.green : Color.secondary).opacity(0.15), in: Capsule())
@@ -156,7 +157,46 @@ struct GlobalSettingsView: View {
                     Text("工作区采用按需懒加载并在切换时保持内存状态。后续接入第 3、第 4 个工作区只需在 WorkspaceRegistry 注册即可自动出现。")
                 }
 
-                // 3. Unified Appearance
+                // 3. Unified Logs Center
+                Section {
+                    NavigationLink {
+                        UnifiedLogsView()
+                    } label: {
+                        HStack(spacing: 12) {
+                            ZStack {
+                                RoundedRectangle(cornerRadius: 10, style: .continuous)
+                                    .fill(Color.orange.opacity(0.16))
+                                    .frame(width: 38, height: 38)
+                                Image(systemName: "doc.text.magnifyingglass")
+                                    .font(.system(size: 17, weight: .semibold))
+                                    .foregroundStyle(Color.orange)
+                            }
+                            VStack(alignment: .leading, spacing: 2) {
+                                HStack(spacing: 6) {
+                                    Text("日志管理中心")
+                                        .font(.headline)
+                                    Text(logStore.isLoggingEnabled ? "收集中" : "已关闭")
+                                        .font(.caption2.bold())
+                                        .foregroundStyle(logStore.isLoggingEnabled ? Color.green : Color.secondary)
+                                        .padding(.horizontal, 6)
+                                        .padding(.vertical, 2)
+                                        .background((logStore.isLoggingEnabled ? Color.green : Color.secondary).opacity(0.15), in: Capsule())
+                                }
+                                Text("应用全部运行日志 · 控制台流 · Go 内核 · 占用 \(logStore.formattedTotalSize)")
+                                    .font(.caption)
+                                    .foregroundStyle(Color.secondary)
+                                    .lineLimit(1)
+                            }
+                        }
+                        .padding(.vertical, 2)
+                    }
+                } header: {
+                    Text("诊断与日志")
+                } footer: {
+                    Text("统一收集 LinkDesk、NodePilot、ProxyWeb、Tailscale 与 Go 内核的全部运行日志，支持按源筛选、脱敏导出与一键清理。")
+                }
+
+                // 4. Unified Appearance
                 Section("全局外观") {
                     Picker("外观主题", selection: Binding(
                         get: { AppAppearance(rawValue: appearanceRaw) ?? .system },
@@ -194,6 +234,9 @@ struct GlobalSettingsView: View {
             }
             .navigationTitle("OmniDesk 全局设置")
             .navigationBarTitleDisplayMode(.inline)
+            .task {
+                await logStore.refreshFootprint()
+            }
             .toolbar {
                 ToolbarItem(placement: .topBarTrailing) {
                     Button("完成") {

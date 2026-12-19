@@ -28,7 +28,7 @@ final class AppLogger: @unchecked Sendable {
     static let shared = AppLogger()
 
     private let lock = NSLock()
-    private let osLog = Logger(subsystem: "fun.isong.nodepilot", category: "NodePilot")
+    private let osLog = Logger(subsystem: "fun.isong.omnidesk", category: "OmniDesk")
     private var entries: [UnifiedLogEntry] = []
     private var _isEnabled: Bool
     private let maxEntries = 1500
@@ -60,6 +60,9 @@ final class AppLogger: @unchecked Sendable {
             (#"(?i)(vncticket=)([^&\s"']+)"#, "$1[REDACTED]"),
             (#"(?i)(token=)([^&\s"']+)"#, "$1[REDACTED]"),
             (#"(?i)(password=)([^&\s"']+)"#, "$1[REDACTED]"),
+            (#"(?i)(Authorization:\s*Bearer\s+)[^\s"']+"#, "$1[REDACTED]"),
+            (#"(?i)(socks5h?://[^:\s/@]+:)([^@\s/]+)(@)"#, "$1[REDACTED]$3"),
+            (#"(?i)(https?://[^:\s/@]+:)([^@\s/]+)(@)"#, "$1[REDACTED]$3"),
         ]
         return specs.compactMap { pattern, replacement in
             guard let regex = try? NSRegularExpression(pattern: pattern) else { return nil }
@@ -187,10 +190,10 @@ final class AppLogger: @unchecked Sendable {
         return combined
     }
 
-    func writeExportFile(text: String) throws -> URL {
+    func writeExportFile(text: String, prefix: String = "OmniDesk-logs") throws -> URL {
         let df = DateFormatter()
         df.dateFormat = "yyyyMMdd-HHmmss"
-        let fileName = "NodePilot-logs-\(df.string(from: Date())).log"
+        let fileName = "\(prefix)-\(df.string(from: Date())).log"
         let url = FileManager.default.temporaryDirectory.appendingPathComponent(fileName)
         try text.write(to: url, atomically: true, encoding: .utf8)
         return url

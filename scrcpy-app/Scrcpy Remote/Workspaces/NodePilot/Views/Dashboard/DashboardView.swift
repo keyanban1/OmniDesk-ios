@@ -248,7 +248,7 @@ struct DashboardView: View {
                 .controlSize(.small)
 
                 Button("查看诊断日志") {
-                    selectedTab = 3
+                    WorkspaceManager.shared.openUnifiedLogs()
                 }
                 .buttonStyle(.bordered)
                 .controlSize(.small)

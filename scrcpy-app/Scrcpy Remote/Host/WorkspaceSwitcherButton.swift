@@ -55,6 +55,12 @@ struct WorkspaceSwitcherButton: View {
                 } label: {
                     Label("OmniDesk 全局设置", systemImage: "slider.horizontal.3")
                 }
+
+                Button {
+                    manager.openUnifiedLogs()
+                } label: {
+                    Label("日志管理中心", systemImage: "doc.text.magnifyingglass")
+                }
             }
         } label: {
             HStack(spacing: 6) {

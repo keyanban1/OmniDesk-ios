@@ -108,7 +108,7 @@ class AppLogManager: ObservableObject {
             setvbuf(stderr, nil, _IOLBF, 0)
 
             // 记录开始日志的时间戳
-            print("=== LinkDesk Log Started: \(Date()) ===")
+            print("=== OmniDesk Log Started: \(Date()) ===")
             fflush(stdout); fflush(stderr)
 
             // Bound the file from here on, and check once immediately so a file
@@ -199,7 +199,7 @@ class AppLogManager: ObservableObject {
         stopSizeMonitor()
 
         // 记录结束日志的时间戳
-        print("=== LinkDesk Log Stopped: \(Date()) ===")
+        print("=== OmniDesk Log Stopped: \(Date()) ===")
         fflush(stdout)
         fflush(stderr)
 
@@ -232,9 +232,15 @@ class AppLogManager: ObservableObject {
         
         let appVersion = getAppVersion()
         let currentDate = dateFormatter.string(from: Date())
-        let fileName = "LinkDesk_\(appVersion)_\(currentDate).log"
+        let fileName = "OmniDesk_\(appVersion)_\(currentDate).log"
         
         return "\(logsDirectory)/\(fileName)"
+    }
+    
+    /// 判断是否为应用日志文件（兼容 OmniDesk / LinkDesk / Scrcpy_Remote 历史前缀）
+    private func isAppLogFile(_ fileName: String) -> Bool {
+        let prefixes = ["OmniDesk_", "LinkDesk_", "Scrcpy_Remote_"]
+        return prefixes.contains(where: { fileName.hasPrefix($0) }) && fileName.hasSuffix(".log")
     }
     
     /// 获取本地日志文件列表
@@ -243,7 +249,7 @@ class AppLogManager: ObservableObject {
             return []
         }
         
-        let logFiles = files.filter { ($0.hasPrefix("LinkDesk_") || $0.hasPrefix("Scrcpy_Remote_")) && $0.hasSuffix(".log") }
+        let logFiles = files.filter { isAppLogFile($0) }
         
         var logFileInfos: [LogFileInfo] = []
         
@@ -296,6 +302,42 @@ class AppLogManager: ObservableObject {
         return recentLines.joined(separator: "\n")
     }
     
+    /// 读取当前最新（或最近一个）日志文件的非空行，供统一日志中心展示与导出
+    func readRecentLines(lineCount: Int = 600) -> [String] {
+        if isLoggingActive {
+            fflush(stdout)
+            fflush(stderr)
+        }
+
+        let targetPath: String
+        let currentPath = getCurrentLogFilePath()
+        if FileManager.default.fileExists(atPath: currentPath) {
+            targetPath = currentPath
+        } else if let latest = getLogFilesList().first {
+            targetPath = latest.filePath
+        } else {
+            return []
+        }
+
+        guard let content = try? String(contentsOfFile: targetPath, encoding: .utf8) else {
+            return []
+        }
+
+        let rawLines = content
+            .components(separatedBy: .newlines)
+            .map { $0.trimmingCharacters(in: .whitespacesAndNewlines) }
+            .filter { !$0.isEmpty }
+        if rawLines.count <= lineCount {
+            return rawLines
+        }
+        return Array(rawLines.suffix(lineCount))
+    }
+
+    /// 刷新文件数量与体积统计
+    func refreshStatistics() {
+        updateLogStatistics()
+    }
+
     /// 读取指定日志文件的内容
     func readLogFile(_ filePath: String, lineCount: Int = 1000) -> String {
         if isLoggingActive && filePath == currentLogFilePath {
@@ -337,7 +379,7 @@ class AppLogManager: ObservableObject {
             return false
         }
         
-        let logFiles = files.filter { ($0.hasPrefix("LinkDesk_") || $0.hasPrefix("Scrcpy_Remote_")) && $0.hasSuffix(".log") }
+        let logFiles = files.filter { isAppLogFile($0) }
         
         var allDeleted = true
         for fileName in logFiles {
@@ -367,7 +409,7 @@ class AppLogManager: ObservableObject {
             return false
         }
         
-        let logFiles = files.filter { ($0.hasPrefix("LinkDesk_") || $0.hasPrefix("Scrcpy_Remote_")) && $0.hasSuffix(".log") }
+        let logFiles = files.filter { isAppLogFile($0) }
         
         var allDeleted = true
         for fileName in logFiles {

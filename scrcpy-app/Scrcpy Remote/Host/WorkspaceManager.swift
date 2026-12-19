@@ -39,6 +39,7 @@ final class WorkspaceManager: ObservableObject {
 
     @Published var isGlobalSettingsPresented: Bool = false
     @Published var isUnifiedTailscalePresented: Bool = false
+    @Published var isUnifiedLogsPresented: Bool = false
 
     private enum Keys {
         static let lastWorkspace = "omnidesk.host.last_workspace"
@@ -105,5 +106,9 @@ final class WorkspaceManager: ObservableObject {
 
     func openUnifiedTailscale() {
         isUnifiedTailscalePresented = true
+    }
+
+    func openUnifiedLogs() {
+        isUnifiedLogsPresented = true
     }
 }
