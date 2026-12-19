@@ -101,9 +101,10 @@ type TestResult struct {
 // and chains connections to the configured upstream proxy or Tailscale network.
 type Relay struct {
 	mu           sync.RWMutex
-	tsDialer     tsadapter.Dialer
-	logger       *applog.Logger
-	directDialer func(ctx context.Context, network, address string) (net.Conn, error)
+	tsDialer           tsadapter.Dialer
+	logger             *applog.Logger
+	directDialer       func(ctx context.Context, network, address string) (net.Conn, error)
+	siteProbeTLSConfig *tls.Config // optional test-only TLS override for probeSite
 
 	cfg       RelayConfig
 	listener  net.Listener
@@ -280,8 +281,18 @@ func (r *Relay) TestUpstream(ctx context.Context, cfg RelayConfig) TestResult {
 		}
 	}
 
+	probeCfg := normalized
+	if probeCfg.Mode != ModeBuiltin && probeCfg.Transport == TransportAuto {
+		switch usedRoute {
+		case "tailscale":
+			probeCfg.Transport = TransportTailscale
+		case "direct":
+			probeCfg.Transport = TransportDirect
+		}
+	}
+
 	start := time.Now()
-	sites := r.testSites(ctx, normalized)
+	sites := r.testSites(ctx, probeCfg)
 	latency := time.Since(start).Milliseconds()
 	if latency < 1 {
 		latency = 1
@@ -325,10 +336,12 @@ func (r *Relay) testSites(ctx context.Context, cfg RelayConfig) []SiteTestResult
 func (r *Relay) probeSite(parent context.Context, cfg RelayConfig, host string) SiteTestResult {
 	result := SiteTestResult{Site: host}
 	start := time.Now()
-	ctx, cancel := context.WithTimeout(parent, 5*time.Second)
+	ctx, cancel := context.WithTimeout(parent, 8*time.Second)
 	defer cancel()
-	address := net.JoinHostPort(host, "443")
-	conn, _, err := r.dialTransport(ctx, address, cfg.Transport)
+
+	// Tunnel to host:443 through the configured upstream proxy (SOCKS5 / HTTP / HTTPS)
+	// via cfg.Transport (Direct / Tailscale / Auto), or directly in ModeBuiltin.
+	conn, err := r.dialTargetViaConfig(ctx, cfg, host, 443)
 	if err != nil {
 		result.Error = err.Error()
 		result.LatencyMs = time.Since(start).Milliseconds()
@@ -339,31 +352,15 @@ func (r *Relay) probeSite(parent context.Context, cfg RelayConfig, host string) 
 		_ = conn.SetDeadline(deadline)
 	}
 
-	switch cfg.Mode {
-	case ModeSOCKS5:
-		if err = negotiateSOCKS5Auth(conn, cfg.Username, cfg.Password); err == nil {
-			err = sendSOCKS5Connect(conn, host, 443)
-		}
-	case ModeHTTP, ModeHTTPS:
-		if cfg.Mode == ModeHTTPS {
-			tlsProxy := tls.Client(conn, &tls.Config{ServerName: cfg.Host, InsecureSkipVerify: cfg.AllowInsecureTLS})
-			if err = tlsProxy.HandshakeContext(ctx); err == nil {
-				conn = tlsProxy
-			}
-		}
-		if err == nil {
-			conn, err = openHTTPConnectTunnel(ctx, conn, cfg, host, 443)
-		}
-	case ModeBuiltin:
-		// The selected transport already connected directly or through Tailscale.
-	}
-	if err != nil {
-		result.Error = err.Error()
-		result.LatencyMs = time.Since(start).Milliseconds()
-		return result
+	var tlsCfg *tls.Config
+	if r.siteProbeTLSConfig != nil {
+		tlsCfg = r.siteProbeTLSConfig.Clone()
+		tlsCfg.ServerName = host
+	} else {
+		tlsCfg = &tls.Config{ServerName: host, MinVersion: tls.VersionTLS12}
 	}
 
-	tlsSite := tls.Client(conn, &tls.Config{ServerName: host, MinVersion: tls.VersionTLS12})
+	tlsSite := tls.Client(conn, tlsCfg)
 	if err = tlsSite.HandshakeContext(ctx); err != nil {
 		result.Error = fmt.Sprintf("TLS 握手失败: %v", err)
 		result.LatencyMs = time.Since(start).Milliseconds()

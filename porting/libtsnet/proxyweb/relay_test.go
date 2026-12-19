@@ -392,3 +392,116 @@ func TestRelayRejectsInvalidConfig(t *testing.T) {
 		t.Fatalf("expected builtin config to succeed: st=%+v err=%v", st, err)
 	}
 }
+
+type interceptTSDialer struct {
+	running   atomic.Bool
+	targetMap map[string]string
+	badDials  atomic.Int32
+}
+
+func (d *interceptTSDialer) IsRunning() bool { return d.running.Load() }
+
+func (d *interceptTSDialer) DialContext(ctx context.Context, network, address string) (net.Conn, error) {
+	if mapped, ok := d.targetMap[address]; ok {
+		return (&net.Dialer{}).DialContext(ctx, network, mapped)
+	}
+	// If probeSite mistakenly dials www.baidu.com:443 or www.google.com:443 directly instead of the proxy, fail loudly.
+	d.badDials.Add(1)
+	return nil, fmt.Errorf("unexpected direct dial to %s instead of upstream proxy", address)
+}
+
+func TestUpstreamSiteProbeTunnelsThroughTailscaleProxy(t *testing.T) {
+	// Mock HTTPS web server standing in for both www.baidu.com and www.google.com behind the V2Ray proxy.
+	siteSrv := httptest.NewTLSServer(http.HandlerFunc(func(w http.ResponseWriter, r *http.Request) {
+		w.WriteHeader(http.StatusOK)
+		_, _ = io.WriteString(w, "ok")
+	}))
+	defer siteSrv.Close()
+	siteAddr := siteSrv.Listener.Addr().String()
+
+	// Start a mock SOCKS5 proxy that forwards any requested host:443 (www.baidu.com / www.google.com) to siteSrv.
+	proxyLn, err := net.Listen("tcp", "127.0.0.1:0")
+	if err != nil {
+		t.Fatalf("listen mock proxy: %v", err)
+	}
+	defer proxyLn.Close()
+	go func() {
+		for {
+			c, acceptErr := proxyLn.Accept()
+			if acceptErr != nil {
+				return
+			}
+			go func(conn net.Conn) {
+				defer conn.Close()
+				var hdr [2]byte
+				if _, e := io.ReadFull(conn, hdr[:]); e != nil {
+					return
+				}
+				methods := make([]byte, int(hdr[1]))
+				if _, e := io.ReadFull(conn, methods); e != nil {
+					return
+				}
+				_, _ = conn.Write([]byte{socks5Version, socks5AuthNone})
+
+				var req [4]byte
+				if _, e := io.ReadFull(conn, req[:]); e != nil {
+					return
+				}
+				if _, e := readSOCKS5Address(conn, req[3]); e != nil {
+					return
+				}
+				var portBuf [2]byte
+				if _, e := io.ReadFull(conn, portBuf[:]); e != nil {
+					return
+				}
+				remote, e := net.DialTimeout("tcp", siteAddr, 3*time.Second)
+				if e != nil {
+					_ = writeSOCKS5Reply(conn, socks5RepUnreach)
+					return
+				}
+				defer remote.Close()
+				_ = writeSOCKS5Reply(conn, socks5RepSucceeded)
+				done := make(chan struct{}, 2)
+				go func() { _, _ = io.Copy(remote, conn); done <- struct{}{} }()
+				go func() { _, _ = io.Copy(conn, remote); done <- struct{}{} }()
+				<-done
+			}(c)
+		}
+	}()
+
+	// Simulate LAN proxy 192.168.129.22:10808 reachable only over Tailscale subnet router.
+	ts := &interceptTSDialer{
+		targetMap: map[string]string{
+			"192.168.129.22:10808": proxyLn.Addr().String(),
+		},
+	}
+	ts.running.Store(true)
+
+	relay := NewRelay(ts, nil)
+	defer relay.Stop()
+	relay.directDialer = func(ctx context.Context, network, address string) (net.Conn, error) {
+		return nil, errors.New("direct LAN unreachable")
+	}
+	relay.siteProbeTLSConfig = &tls.Config{InsecureSkipVerify: true}
+
+	res := relay.TestUpstream(context.Background(), RelayConfig{
+		Mode:      ModeSOCKS5,
+		Transport: TransportTailscale,
+		Host:      "192.168.129.22",
+		Port:      10808,
+	})
+	if !res.Reachable {
+		t.Fatalf("expected TestUpstream Reachable=true, got %+v", res)
+	}
+	if ts.badDials.Load() != 0 {
+		t.Fatalf("probeSite must tunnel via upstream proxy, not dial websites directly (badDials=%d)", ts.badDials.Load())
+	}
+	if len(res.Sites) != 2 {
+		t.Fatalf("expected 2 site results, got %+v", res.Sites)
+	}
+	for _, s := range res.Sites {
+		if !s.Reachable || s.StatusCode != 200 {
+			t.Fatalf("expected site %s reachable with 200 through Tailscale proxy, got %+v", s.Site, s)
+		}
+	}
+}
