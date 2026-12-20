@@ -82,7 +82,14 @@ struct DockerHostProfile: Codable, Identifiable, Equatable {
     var useTLS: Bool
     var allowInsecureTLS: Bool
     var authHeaderName: String
+    var composePaths: [String]
     var updatedAt: Date
+
+    enum CodingKeys: String, CodingKey {
+        case id, name, mode, routeMode, lanHost, tailscaleHost, port
+        case sshUser, sshAuthType, socketPath, useTLS, allowInsecureTLS, authHeaderName
+        case composePaths, updatedAt
+    }
 
     init(
         id: String = UUID().uuidString,
@@ -98,6 +105,7 @@ struct DockerHostProfile: Codable, Identifiable, Equatable {
         useTLS: Bool = false,
         allowInsecureTLS: Bool = true,
         authHeaderName: String = "Authorization",
+        composePaths: [String] = [],
         updatedAt: Date = Date()
     ) {
         self.id = id
@@ -113,7 +121,27 @@ struct DockerHostProfile: Codable, Identifiable, Equatable {
         self.useTLS = useTLS
         self.allowInsecureTLS = allowInsecureTLS
         self.authHeaderName = authHeaderName
+        self.composePaths = composePaths
         self.updatedAt = updatedAt
+    }
+
+    init(from decoder: Decoder) throws {
+        let c = try decoder.container(keyedBy: CodingKeys.self)
+        id = try c.decodeIfPresent(String.self, forKey: .id) ?? UUID().uuidString
+        name = try c.decodeIfPresent(String.self, forKey: .name) ?? "Docker Host"
+        mode = try c.decodeIfPresent(DockerConnectionMode.self, forKey: .mode) ?? .sshSocket
+        routeMode = try c.decodeIfPresent(DockerRouteMode.self, forKey: .routeMode) ?? .auto
+        lanHost = try c.decodeIfPresent(String.self, forKey: .lanHost) ?? ""
+        tailscaleHost = try c.decodeIfPresent(String.self, forKey: .tailscaleHost) ?? ""
+        port = try c.decodeIfPresent(Int.self, forKey: .port) ?? 22
+        sshUser = try c.decodeIfPresent(String.self, forKey: .sshUser) ?? "root"
+        sshAuthType = try c.decodeIfPresent(DockerSSHAuthType.self, forKey: .sshAuthType) ?? .password
+        socketPath = try c.decodeIfPresent(String.self, forKey: .socketPath) ?? "/var/run/docker.sock"
+        useTLS = try c.decodeIfPresent(Bool.self, forKey: .useTLS) ?? false
+        allowInsecureTLS = try c.decodeIfPresent(Bool.self, forKey: .allowInsecureTLS) ?? true
+        authHeaderName = try c.decodeIfPresent(String.self, forKey: .authHeaderName) ?? "Authorization"
+        composePaths = try c.decodeIfPresent([String].self, forKey: .composePaths) ?? []
+        updatedAt = try c.decodeIfPresent(Date.self, forKey: .updatedAt) ?? Date()
     }
 
     var endpointSummary: String {
@@ -150,6 +178,7 @@ struct DockerHostConfigPayload: Encodable {
     let allowInsecureTLS: Bool
     let authHeaderName: String
     let authHeaderValue: String
+    let composePaths: [String]
 }
 
 // MARK: - API Response Models
@@ -347,10 +376,186 @@ struct DockerContainerSummary: Codable, Identifiable, Equatable {
     }
 }
 
+struct DockerComposeServiceSummary: Codable, Identifiable, Equatable {
+    var id: String { "\(serviceName)-\(containerId)" }
+    var serviceName: String
+    var image: String
+    var containerName: String
+    var containerId: String
+    var state: String
+    var status: String
+    var health: String
+
+    enum CodingKeys: String, CodingKey {
+        case serviceName, image, containerName, containerId, state, status, health
+    }
+
+    init(from decoder: Decoder) throws {
+        let c = try decoder.container(keyedBy: CodingKeys.self)
+        serviceName = try c.decodeIfPresent(String.self, forKey: .serviceName) ?? ""
+        image = try c.decodeIfPresent(String.self, forKey: .image) ?? ""
+        containerName = try c.decodeIfPresent(String.self, forKey: .containerName) ?? ""
+        containerId = try c.decodeIfPresent(String.self, forKey: .containerId) ?? ""
+        state = try c.decodeIfPresent(String.self, forKey: .state) ?? "not_created"
+        status = try c.decodeIfPresent(String.self, forKey: .status) ?? ""
+        health = try c.decodeIfPresent(String.self, forKey: .health) ?? "none"
+    }
+
+    var isNotCreated: Bool { state == "not_created" }
+    var isRunning: Bool { state == "running" }
+}
+
+struct DockerComposeProjectSummary: Codable, Identifiable, Equatable {
+    var id: String { "\(projectName)-\(workingDir)" }
+    var projectName: String
+    var workingDir: String
+    var composeFile: String
+    var canControl: Bool
+    var totalCount: Int
+    var runningCount: Int
+    var stoppedCount: Int
+    var missingCount: Int
+    var services: [DockerComposeServiceSummary]
+
+    enum CodingKeys: String, CodingKey {
+        case projectName, workingDir, composeFile, canControl
+        case totalCount, runningCount, stoppedCount, missingCount, services
+    }
+
+    init(from decoder: Decoder) throws {
+        let c = try decoder.container(keyedBy: CodingKeys.self)
+        projectName = try c.decodeIfPresent(String.self, forKey: .projectName) ?? ""
+        workingDir = try c.decodeIfPresent(String.self, forKey: .workingDir) ?? ""
+        composeFile = try c.decodeIfPresent(String.self, forKey: .composeFile) ?? ""
+        canControl = try c.decodeIfPresent(Bool.self, forKey: .canControl) ?? false
+        totalCount = try c.decodeIfPresent(Int.self, forKey: .totalCount) ?? 0
+        runningCount = try c.decodeIfPresent(Int.self, forKey: .runningCount) ?? 0
+        stoppedCount = try c.decodeIfPresent(Int.self, forKey: .stoppedCount) ?? 0
+        missingCount = try c.decodeIfPresent(Int.self, forKey: .missingCount) ?? 0
+        services = try c.decodeIfPresent([DockerComposeServiceSummary].self, forKey: .services) ?? []
+    }
+}
+
+struct DockerComposeActionRequest: Encodable {
+    let projectName: String
+    let workingDir: String
+    let composeFile: String
+    let action: String
+    let service: String
+}
+
+struct DockerComposeActionResult: Codable {
+    var ok: Bool = false
+    var output: String = ""
+    var message: String = ""
+
+    enum CodingKeys: String, CodingKey { case ok, output, message }
+
+    init(from decoder: Decoder) throws {
+        let c = try decoder.container(keyedBy: CodingKeys.self)
+        ok = try c.decodeIfPresent(Bool.self, forKey: .ok) ?? false
+        output = try c.decodeIfPresent(String.self, forKey: .output) ?? ""
+        message = try c.decodeIfPresent(String.self, forKey: .message) ?? ""
+    }
+}
+
 struct DockerOverviewResponse: Codable {
     var status: DockerConnectionStatus
     var hostInfo: DockerHostInfo
     var containers: [DockerContainerSummary]
+    var composeProjects: [DockerComposeProjectSummary]
+
+    enum CodingKeys: String, CodingKey {
+        case status, hostInfo, containers, composeProjects
+    }
+
+    init(from decoder: Decoder) throws {
+        let c = try decoder.container(keyedBy: CodingKeys.self)
+        status = try c.decodeIfPresent(DockerConnectionStatus.self, forKey: .status) ?? DockerConnectionStatus()
+        hostInfo = try c.decodeIfPresent(DockerHostInfo.self, forKey: .hostInfo) ?? DockerHostInfo()
+        containers = try c.decodeIfPresent([DockerContainerSummary].self, forKey: .containers) ?? []
+        composeProjects = try c.decodeIfPresent([DockerComposeProjectSummary].self, forKey: .composeProjects) ?? []
+    }
+}
+
+struct DockerCreatePortBinding: Encodable, Identifiable, Equatable {
+    let id = UUID()
+    var hostIp: String = ""
+    var hostPort: String = ""
+    var containerPort: String = ""
+    var protocolType: String = "tcp"
+
+    enum CodingKeys: String, CodingKey {
+        case hostIp, hostPort, containerPort
+        case protocolType = "protocol"
+    }
+}
+
+struct DockerCreateMountBinding: Encodable, Identifiable, Equatable {
+    let id = UUID()
+    var source: String = ""
+    var target: String = ""
+    var readOnly: Bool = false
+
+    enum CodingKeys: String, CodingKey {
+        case source, target, readOnly
+    }
+}
+
+struct DockerCreateContainerRequest: Encodable {
+    let name: String
+    let image: String
+    let autoPull: Bool
+    let ports: [DockerCreatePortBinding]
+    let mounts: [DockerCreateMountBinding]
+    let env: [String]
+    let network: String
+    let restartPolicy: String
+    let cmd: [String]
+    let privileged: Bool
+    let tty: Bool
+    let startImmediately: Bool
+}
+
+struct DockerCreateContainerResponse: Codable {
+    var id: String = ""
+    var started: Bool = false
+    var pulled: Bool = false
+    var warnings: [String] = []
+
+    enum CodingKeys: String, CodingKey { case id, started, pulled, warnings }
+
+    init(from decoder: Decoder) throws {
+        let c = try decoder.container(keyedBy: CodingKeys.self)
+        id = try c.decodeIfPresent(String.self, forKey: .id) ?? ""
+        started = try c.decodeIfPresent(Bool.self, forKey: .started) ?? false
+        pulled = try c.decodeIfPresent(Bool.self, forKey: .pulled) ?? false
+        warnings = try c.decodeIfPresent([String].self, forKey: .warnings) ?? []
+    }
+}
+
+struct DockerRetagImageRequest: Encodable {
+    let newRepo: String
+    let newTag: String
+    let oldRef: String
+    let deleteOldTag: Bool
+}
+
+struct DockerRetagImageResult: Codable {
+    var ok: Bool = false
+    var newRef: String = ""
+    var deletedOld: Bool = false
+    var warning: String = ""
+
+    enum CodingKeys: String, CodingKey { case ok, newRef, deletedOld, warning }
+
+    init(from decoder: Decoder) throws {
+        let c = try decoder.container(keyedBy: CodingKeys.self)
+        ok = try c.decodeIfPresent(Bool.self, forKey: .ok) ?? false
+        newRef = try c.decodeIfPresent(String.self, forKey: .newRef) ?? ""
+        deletedOld = try c.decodeIfPresent(Bool.self, forKey: .deletedOld) ?? false
+        warning = try c.decodeIfPresent(String.self, forKey: .warning) ?? ""
+    }
 }
 
 struct DockerContainerStats: Codable, Equatable {

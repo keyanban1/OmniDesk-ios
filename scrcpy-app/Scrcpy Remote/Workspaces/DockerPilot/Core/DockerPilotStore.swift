@@ -17,6 +17,7 @@ final class DockerPilotStore: ObservableObject {
     @Published var status: DockerConnectionStatus = DockerConnectionStatus()
     @Published var hostInfo: DockerHostInfo? = nil
     @Published var containers: [DockerContainerSummary] = []
+    @Published var composeProjects: [DockerComposeProjectSummary] = []
     @Published var images: [DockerImageSummary] = []
     @Published var volumes: [DockerVolumeSummary] = []
     @Published var networks: [DockerNetworkSummary] = []
@@ -24,6 +25,7 @@ final class DockerPilotStore: ObservableObject {
     @Published var isLoadingOverview: Bool = false
     @Published var isLoadingResources: Bool = false
     @Published var isApplyingHost: Bool = false
+    @Published var busyComposeKey: String? = nil
     @Published var errorMessage: String? = nil
     @Published var actionNotice: String? = nil
     @Published var lastUpdated: Date? = nil
@@ -125,7 +127,8 @@ final class DockerPilotStore: ObservableObject {
             useTLS: host.useTLS,
             allowInsecureTLS: host.allowInsecureTLS,
             authHeaderName: host.authHeaderName,
-            authHeaderValue: secrets.authHeaderValue
+            authHeaderValue: secrets.authHeaderValue,
+            composePaths: host.composePaths
         )
     }
 
@@ -177,6 +180,7 @@ final class DockerPilotStore: ObservableObject {
             activeHostId = hosts.first?.id ?? ""
             hostInfo = nil
             containers = []
+            composeProjects = []
             images = []
             volumes = []
             networks = []
@@ -277,6 +281,7 @@ final class DockerPilotStore: ObservableObject {
             self.status = ov.status
             self.hostInfo = ov.hostInfo
             self.containers = ov.containers
+            self.composeProjects = ov.composeProjects
             self.errorMessage = nil
             self.lastUpdated = Date()
         } catch {
@@ -306,6 +311,53 @@ final class DockerPilotStore: ObservableObject {
         } catch {
             AppLogger.shared.error("docker", "Container \(action) failed: \(error.localizedDescription)")
             self.errorMessage = error.localizedDescription
+        }
+    }
+
+    func createContainer(_ req: DockerCreateContainerRequest) async throws -> DockerCreateContainerResponse {
+        try BridgeClient.shared.ensureRunning()
+        let resp: DockerCreateContainerResponse = try await BridgeClient.shared.requestEncodableJSON(
+            method: "POST",
+            path: "/_bridge/docker/containers/create",
+            body: req,
+            timeoutSeconds: 300
+        )
+        let suffix = resp.started ? "并已启动" : "（未启动）"
+        let pullNote = resp.pulled ? "（已自动拉取镜像）" : ""
+        flashNotice("容器已创建\(suffix)\(pullNote)")
+        await refreshOverview()
+        return resp
+    }
+
+    func runComposeAction(
+        project: DockerComposeProjectSummary,
+        action: String,
+        service: String = ""
+    ) async {
+        let key = service.isEmpty ? project.projectName : "\(project.projectName)/\(service)"
+        busyComposeKey = key
+        defer { busyComposeKey = nil }
+
+        let req = DockerComposeActionRequest(
+            projectName: project.projectName,
+            workingDir: project.workingDir,
+            composeFile: project.composeFile,
+            action: action,
+            service: service
+        )
+        do {
+            try BridgeClient.shared.ensureRunning()
+            let res: DockerComposeActionResult = try await BridgeClient.shared.requestEncodableJSON(
+                method: "POST",
+                path: "/_bridge/docker/compose/action",
+                body: req,
+                timeoutSeconds: 180
+            )
+            flashNotice(res.message.isEmpty ? "Compose \(action) 执行完成" : res.message)
+            await refreshOverview()
+        } catch {
+            AppLogger.shared.error("docker", "Compose \(action) failed: \(error.localizedDescription)")
+            errorMessage = error.localizedDescription
         }
     }
 
@@ -377,6 +429,37 @@ final class DockerPilotStore: ObservableObject {
         )
         flashNotice("镜像 \(reference) 拉取完成")
         await refreshResources()
+    }
+
+    func retagImage(
+        id: String,
+        newRepo: String,
+        newTag: String,
+        oldRef: String,
+        deleteOldTag: Bool
+    ) async throws -> DockerRetagImageResult {
+        try BridgeClient.shared.ensureRunning()
+        let escaped = id.addingPercentEncoding(withAllowedCharacters: .urlPathAllowed) ?? id
+        let body = DockerRetagImageRequest(
+            newRepo: newRepo,
+            newTag: newTag,
+            oldRef: oldRef,
+            deleteOldTag: deleteOldTag
+        )
+        let res: DockerRetagImageResult = try await BridgeClient.shared.requestEncodableJSON(
+            method: "POST",
+            path: "/_bridge/docker/images/\(escaped)/retag",
+            body: body
+        )
+        if !res.warning.isEmpty {
+            flashNotice(res.warning)
+        } else if res.deletedOld {
+            flashNotice("已修改 Tag 为 \(res.newRef)")
+        } else {
+            flashNotice("已新增 Tag：\(res.newRef)")
+        }
+        await refreshResources()
+        return res
     }
 
     func removeImage(id: String, force: Bool = false) async {

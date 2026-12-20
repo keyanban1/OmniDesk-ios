@@ -332,9 +332,10 @@ func (m *Manager) Overview(ctx context.Context) (OverviewResponse, error) {
 	}
 
 	return OverviewResponse{
-		Status:     m.Status(),
-		HostInfo:   hostInfo,
-		Containers: containers,
+		Status:          m.Status(),
+		HostInfo:        hostInfo,
+		Containers:      containers,
+		ComposeProjects: m.discoverComposeWithTransport(ctx, tr, containers),
 	}, nil
 }
 
@@ -678,6 +679,150 @@ func (m *Manager) ContainerAction(ctx context.Context, id, action string, force 
 		m.logger.Info("docker", "container action=%s id=%s ok", action, id)
 	}
 	return nil
+}
+
+// CreateContainer creates a Docker container (optionally pulling a missing image and starting it).
+func (m *Manager) CreateContainer(ctx context.Context, req CreateContainerRequest) (CreateContainerResponse, error) {
+	tr, err := m.getActiveTransport()
+	if err != nil {
+		return CreateContainerResponse{}, err
+	}
+	imageRef := strings.TrimSpace(req.Image)
+	if imageRef == "" {
+		return CreateContainerResponse{}, errors.New("镜像名称不能为空")
+	}
+
+	exposedPorts := make(map[string]struct{})
+	portBindings := make(map[string][]map[string]string)
+	for _, p := range req.Ports {
+		cPort := strings.TrimSpace(p.ContainerPort)
+		if cPort == "" {
+			continue
+		}
+		proto := strings.ToLower(strings.TrimSpace(p.Protocol))
+		if proto != "udp" {
+			proto = "tcp"
+		}
+		key := cPort + "/" + proto
+		exposedPorts[key] = struct{}{}
+		hPort := strings.TrimSpace(p.HostPort)
+		if hPort != "" {
+			binding := map[string]string{"HostPort": hPort}
+			if ip := strings.TrimSpace(p.HostIP); ip != "" {
+				binding["HostIp"] = ip
+			}
+			portBindings[key] = append(portBindings[key], binding)
+		}
+	}
+
+	binds := make([]string, 0, len(req.Mounts))
+	for _, mt := range req.Mounts {
+		src := strings.TrimSpace(mt.Source)
+		dst := strings.TrimSpace(mt.Target)
+		if src == "" || dst == "" {
+			continue
+		}
+		spec := src + ":" + dst
+		if mt.ReadOnly {
+			spec += ":ro"
+		}
+		binds = append(binds, spec)
+	}
+
+	envs := make([]string, 0, len(req.Env))
+	for _, e := range req.Env {
+		trimmed := strings.TrimSpace(e)
+		if trimmed != "" {
+			envs = append(envs, trimmed)
+		}
+	}
+
+	restartName := strings.TrimSpace(req.RestartPolicy)
+	if restartName == "" {
+		restartName = "no"
+	}
+	restartPolicy := map[string]any{"Name": restartName}
+	if restartName == "on-failure" {
+		restartPolicy["MaximumRetryCount"] = 5
+	}
+
+	hostCfg := map[string]any{
+		"Binds":         binds,
+		"PortBindings":  portBindings,
+		"RestartPolicy": restartPolicy,
+		"Privileged":    req.Privileged,
+	}
+	if netMode := strings.TrimSpace(req.Network); netMode != "" {
+		hostCfg["NetworkMode"] = netMode
+	}
+
+	bodyMap := map[string]any{
+		"Image":        imageRef,
+		"Env":          envs,
+		"ExposedPorts": exposedPorts,
+		"HostConfig":   hostCfg,
+		"Tty":          req.TTY,
+		"OpenStdin":    req.TTY,
+	}
+	if len(req.Cmd) > 0 {
+		bodyMap["Cmd"] = req.Cmd
+	}
+
+	payloadBytes, err := json.Marshal(bodyMap)
+	if err != nil {
+		return CreateContainerResponse{}, err
+	}
+
+	createPath := "/containers/create"
+	if name := strings.TrimSpace(req.Name); name != "" {
+		createPath += "?name=" + url.QueryEscape(name)
+	}
+
+	pulled := false
+	resp, err := m.doDockerRequest(ctx, tr, http.MethodPost, createPath, bytes.NewReader(payloadBytes), "application/json")
+	if err != nil && req.AutoPull && strings.Contains(err.Error(), "HTTP 404") {
+		if pullErr := m.PullImage(ctx, imageRef); pullErr != nil {
+			return CreateContainerResponse{}, fmt.Errorf("自动拉取镜像 %s 失败: %w", imageRef, pullErr)
+		}
+		pulled = true
+		resp, err = m.doDockerRequest(ctx, tr, http.MethodPost, createPath, bytes.NewReader(payloadBytes), "application/json")
+	}
+	if err != nil {
+		m.markResult(err)
+		return CreateContainerResponse{}, err
+	}
+	defer resp.Body.Close()
+
+	var created struct {
+		ID       string   `json:"Id"`
+		Warnings []string `json:"Warnings"`
+	}
+	if err := json.NewDecoder(resp.Body).Decode(&created); err != nil {
+		return CreateContainerResponse{}, err
+	}
+
+	started := false
+	if req.StartImmediately && created.ID != "" {
+		if startErr := m.ContainerAction(ctx, created.ID, "start", false); startErr != nil {
+			return CreateContainerResponse{
+				ID:       created.ID,
+				Started:  false,
+				Pulled:   pulled,
+				Warnings: append(created.Warnings, "容器已创建但启动失败: "+startErr.Error()),
+			}, nil
+		}
+		started = true
+	}
+
+	if m.logger != nil {
+		m.logger.Info("docker", "created container id=%s image=%s started=%v pulled=%v", created.ID, imageRef, started, pulled)
+	}
+	return CreateContainerResponse{
+		ID:       created.ID,
+		Started:  started,
+		Pulled:   pulled,
+		Warnings: created.Warnings,
+	}, nil
 }
 
 // MARK: - Container Stats
@@ -1269,6 +1414,58 @@ func (m *Manager) PullImage(ctx context.Context, imageRef string) error {
 	return nil
 }
 
+// RetagImage applies a new repo:tag to an image and optionally untags the old reference.
+func (m *Manager) RetagImage(ctx context.Context, id string, req RetagImageRequest) (RetagImageResult, error) {
+	tr, err := m.getActiveTransport()
+	if err != nil {
+		return RetagImageResult{}, err
+	}
+	newRepo := strings.TrimSpace(req.NewRepo)
+	newTag := strings.TrimSpace(req.NewTag)
+	if newRepo == "" {
+		return RetagImageResult{}, errors.New("新仓库名不能为空")
+	}
+	if newTag == "" {
+		newTag = "latest"
+	}
+
+	tagPath := fmt.Sprintf("/images/%s/tag?repo=%s&tag=%s",
+		url.PathEscape(id), url.QueryEscape(newRepo), url.QueryEscape(newTag))
+	resp, err := m.doDockerRequest(ctx, tr, http.MethodPost, tagPath, nil, "")
+	if err != nil {
+		return RetagImageResult{}, err
+	}
+	_, _ = io.Copy(io.Discard, resp.Body)
+	_ = resp.Body.Close()
+
+	newRef := newRepo + ":" + newTag
+	deletedOld := false
+	warning := ""
+
+	oldRef := strings.TrimSpace(req.OldRef)
+	if req.DeleteOldTag && oldRef != "" && oldRef != "<none>:<none>" && oldRef != newRef {
+		delPath := "/images/" + url.PathEscape(oldRef)
+		delResp, delErr := m.doDockerRequest(ctx, tr, http.MethodDelete, delPath, nil, "")
+		if delErr != nil {
+			warning = "新 Tag 已添加，但移除原 Tag 失败: " + delErr.Error()
+		} else {
+			_, _ = io.Copy(io.Discard, delResp.Body)
+			_ = delResp.Body.Close()
+			deletedOld = true
+		}
+	}
+
+	if m.logger != nil {
+		m.logger.Info("docker", "retagged image %s -> %s (deletedOld=%v)", id, newRef, deletedOld)
+	}
+	return RetagImageResult{
+		OK:         true,
+		NewRef:     newRef,
+		DeletedOld: deletedOld,
+		Warning:    warning,
+	}, nil
+}
+
 func (m *Manager) RemoveImage(ctx context.Context, id string, force bool) error {
 	tr, err := m.getActiveTransport()
 	if err != nil {
@@ -1529,6 +1726,34 @@ func (m *Manager) ServeHTTP(w http.ResponseWriter, r *http.Request) {
 		writeJSON(w, http.StatusOK, ov)
 		return
 
+	case path == "compose" && r.Method == http.MethodGet:
+		containers, err := m.ListContainers(r.Context())
+		if err != nil {
+			writeJSON(w, http.StatusBadGateway, map[string]any{"error": err.Error()})
+			return
+		}
+		projects, err := m.DiscoverComposeProjects(r.Context(), containers)
+		if err != nil {
+			writeJSON(w, http.StatusBadGateway, map[string]any{"error": err.Error()})
+			return
+		}
+		writeJSON(w, http.StatusOK, map[string]any{"projects": projects})
+		return
+
+	case path == "compose/action" && r.Method == http.MethodPost:
+		var body ComposeActionRequest
+		if err := json.NewDecoder(io.LimitReader(r.Body, 64*1024)).Decode(&body); err != nil {
+			writeJSON(w, http.StatusBadRequest, map[string]any{"error": err.Error()})
+			return
+		}
+		res, err := m.RunComposeAction(r.Context(), body)
+		if err != nil {
+			writeJSON(w, http.StatusBadGateway, map[string]any{"error": err.Error(), "output": res.Output})
+			return
+		}
+		writeJSON(w, http.StatusOK, res)
+		return
+
 	case path == "containers" && r.Method == http.MethodGet:
 		list, err := m.ListContainers(r.Context())
 		if err != nil {
@@ -1536,6 +1761,20 @@ func (m *Manager) ServeHTTP(w http.ResponseWriter, r *http.Request) {
 			return
 		}
 		writeJSON(w, http.StatusOK, map[string]any{"containers": list})
+		return
+
+	case path == "containers/create" && r.Method == http.MethodPost:
+		var body CreateContainerRequest
+		if err := json.NewDecoder(io.LimitReader(r.Body, 256*1024)).Decode(&body); err != nil {
+			writeJSON(w, http.StatusBadRequest, map[string]any{"error": err.Error()})
+			return
+		}
+		res, err := m.CreateContainer(r.Context(), body)
+		if err != nil {
+			writeJSON(w, http.StatusBadGateway, map[string]any{"error": err.Error()})
+			return
+		}
+		writeJSON(w, http.StatusOK, res)
 		return
 
 	case strings.HasPrefix(path, "containers/"):
@@ -1568,6 +1807,21 @@ func (m *Manager) ServeHTTP(w http.ResponseWriter, r *http.Request) {
 
 	case path == "images/prune" && r.Method == http.MethodPost:
 		res, err := m.PruneImages(r.Context())
+		if err != nil {
+			writeJSON(w, http.StatusBadGateway, map[string]any{"error": err.Error()})
+			return
+		}
+		writeJSON(w, http.StatusOK, res)
+		return
+
+	case strings.HasPrefix(path, "images/") && strings.HasSuffix(path, "/retag") && r.Method == http.MethodPost:
+		id := strings.TrimSuffix(strings.TrimPrefix(path, "images/"), "/retag")
+		var body RetagImageRequest
+		if err := json.NewDecoder(io.LimitReader(r.Body, 64*1024)).Decode(&body); err != nil {
+			writeJSON(w, http.StatusBadRequest, map[string]any{"error": err.Error()})
+			return
+		}
+		res, err := m.RetagImage(r.Context(), id, body)
 		if err != nil {
 			writeJSON(w, http.StatusBadGateway, map[string]any{"error": err.Error()})
 			return

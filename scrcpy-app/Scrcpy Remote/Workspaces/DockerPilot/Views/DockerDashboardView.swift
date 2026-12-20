@@ -16,13 +16,8 @@ struct DockerDashboardView: View {
         store.containers.filter(\.isProblematic)
     }
 
-    private var composeStacks: [(name: String, total: Int, running: Int)] {
-        let grouped = Dictionary(grouping: store.containers.filter { !$0.composeProject.isEmpty }) { $0.composeProject }
-        return grouped.keys.sorted().map { key in
-            let list = grouped[key] ?? []
-            let run = list.filter(\.isRunning).count
-            return (name: key, total: list.count, running: run)
-        }
+    private var composeStacks: [DockerComposeProjectSummary] {
+        store.composeProjects
     }
 
     var body: some View {
@@ -305,19 +300,64 @@ struct DockerDashboardView: View {
                 }
                 .font(.caption.weight(.semibold))
             }
-            ForEach(Array(composeStacks.enumerated()), id: \.element.name) { idx, stack in
+            ForEach(Array(composeStacks.enumerated()), id: \.element.id) { idx, stack in
                 if idx > 0 { Divider() }
-                let allRunning = stack.running == stack.total
+                let allRunning = stack.runningCount == stack.totalCount && stack.totalCount > 0
+                let isBusy = store.busyComposeKey == stack.projectName
                 HStack(spacing: 10) {
                     Image(systemName: "square.stack.3d.down.right.fill")
-                        .foregroundStyle(allRunning ? Color.cyan : Color.orange)
-                    Text(stack.name)
-                        .font(.subheadline.weight(.semibold))
-                        .foregroundStyle(Color.primary)
+                        .foregroundStyle(allRunning ? Color.cyan : (stack.missingCount > 0 ? Color.secondary : Color.orange))
+                    VStack(alignment: .leading, spacing: 2) {
+                        HStack(spacing: 6) {
+                            Text(stack.projectName)
+                                .font(.subheadline.weight(.semibold))
+                                .foregroundStyle(Color.primary)
+                            if stack.missingCount > 0 {
+                                Text("\(stack.missingCount) 未创建")
+                                    .font(.system(size: 9.5, weight: .bold))
+                                    .foregroundStyle(Color.secondary)
+                                    .padding(.horizontal, 6)
+                                    .padding(.vertical, 1.5)
+                                    .background(Color.secondary.opacity(0.15), in: Capsule())
+                            }
+                        }
+                        if !stack.workingDir.isEmpty {
+                            Text(stack.workingDir)
+                                .font(.caption2.monospaced())
+                                .foregroundStyle(Color.secondary)
+                                .lineLimit(1)
+                        }
+                    }
                     Spacer()
-                    Text("\(stack.running)/\(stack.total) 运行中")
+                    Text("\(stack.runningCount)/\(stack.totalCount)")
                         .font(.caption.weight(.semibold).monospacedDigit())
                         .foregroundStyle(allRunning ? Color.green : Color.orange)
+
+                    if stack.canControl {
+                        if isBusy {
+                            ProgressView().controlSize(.small)
+                        } else {
+                            Menu {
+                                Button {
+                                    Task { await store.runComposeAction(project: stack, action: "up") }
+                                } label: { Label("整栈启动 (up -d)", systemImage: "play.fill") }
+                                Button {
+                                    Task { await store.runComposeAction(project: stack, action: "pull") }
+                                } label: { Label("拉取更新 (pull)", systemImage: "arrow.down.circle") }
+                                Button {
+                                    Task { await store.runComposeAction(project: stack, action: "restart") }
+                                } label: { Label("重启整栈 (restart)", systemImage: "arrow.clockwise") }
+                                Divider()
+                                Button(role: .destructive) {
+                                    Task { await store.runComposeAction(project: stack, action: "down") }
+                                } label: { Label("停止并清理 (down)", systemImage: "stop.circle") }
+                            } label: {
+                                Image(systemName: "ellipsis.circle")
+                                    .font(.body)
+                                    .foregroundStyle(Color.cyan)
+                            }
+                        }
+                    }
                 }
                 .padding(.vertical, 2)
             }

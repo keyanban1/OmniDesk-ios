@@ -2,8 +2,9 @@
 //  DockerContainersView.swift
 //  OmniDesk
 //
-//  Tab 2: Searchable container list with status filters, Compose grouping,
-//  and quick lifecycle/logs/exec actions.
+//  Tab 2: Searchable container list with status filters, Compose grouping
+//  (including unstarted/down Compose services discovered via SSH),
+//  create-container launcher, and quick lifecycle/logs/exec actions.
 //
 
 import SwiftUI
@@ -20,12 +21,21 @@ struct DockerContainersView: View {
         var id: String { rawValue }
     }
 
+    private struct ComposeGroupBlock: Identifiable {
+        var id: String { title }
+        let title: String
+        let project: DockerComposeProjectSummary?
+        let containers: [DockerContainerSummary]
+        let unstartedServices: [DockerComposeServiceSummary]
+    }
+
     @State private var searchText: String = ""
     @State private var filter: StatusFilter = .all
     @State private var groupByCompose: Bool = true
     @State private var containerToDelete: DockerContainerSummary? = nil
     @State private var logsSheetContainer: DockerContainerSummary? = nil
     @State private var execSheetContainer: DockerContainerSummary? = nil
+    @State private var showCreateSheet: Bool = false
 
     private var filteredContainers: [DockerContainerSummary] {
         let q = searchText.trimmingCharacters(in: .whitespacesAndNewlines).lowercased()
@@ -47,62 +57,157 @@ struct DockerContainersView: View {
         }
     }
 
-    private var groupedSections: [(title: String, items: [DockerContainerSummary])] {
+    private var groupedBlocks: [ComposeGroupBlock] {
         if !groupByCompose {
-            return [(title: "全部容器", items: filteredContainers)]
+            return [
+                ComposeGroupBlock(
+                    title: "全部容器",
+                    project: nil,
+                    containers: filteredContainers,
+                    unstartedServices: []
+                )
+            ]
         }
-        let dict = Dictionary(grouping: filteredContainers) { c in
-            c.composeProject.isEmpty ? "独立容器" : "Compose · \(c.composeProject)"
+
+        let q = searchText.trimmingCharacters(in: .whitespacesAndNewlines).lowercased()
+        let showMissingForFilter = (filter == .all || filter == .stopped)
+
+        var projectsByLower: [String: DockerComposeProjectSummary] = [:]
+        for p in store.composeProjects {
+            projectsByLower[p.projectName.lowercased()] = p
         }
-        let keys = dict.keys.sorted { lhs, rhs in
-            if lhs == "独立容器" { return false }
-            if rhs == "独立容器" { return true }
-            return lhs.localizedCaseInsensitiveCompare(rhs) == .orderedAscending
+
+        var containersByProject: [String: [DockerContainerSummary]] = [:]
+        var standalone: [DockerContainerSummary] = []
+
+        for c in filteredContainers {
+            if c.composeProject.isEmpty {
+                standalone.append(c)
+            } else {
+                containersByProject[c.composeProject.lowercased(), default: []].append(c)
+            }
         }
-        return keys.map { (title: $0, items: dict[$0] ?? []) }
+
+        var allProjectKeys = Set(containersByProject.keys)
+        if showMissingForFilter {
+            for p in store.composeProjects {
+                allProjectKeys.insert(p.projectName.lowercased())
+            }
+        }
+
+        var blocks: [ComposeGroupBlock] = []
+        for key in allProjectKeys.sorted() {
+            let proj = projectsByLower[key]
+            let liveList = containersByProject[key] ?? []
+            var missingList: [DockerComposeServiceSummary] = []
+            if showMissingForFilter, let proj {
+                missingList = proj.services.filter { svc in
+                    guard svc.isNotCreated else { return false }
+                    if q.isEmpty { return true }
+                    return svc.serviceName.lowercased().contains(q)
+                        || svc.image.lowercased().contains(q)
+                        || proj.projectName.lowercased().contains(q)
+                }
+            }
+            if liveList.isEmpty && missingList.isEmpty { continue }
+            let displayName = proj?.projectName ?? liveList.first?.composeProject ?? key
+            blocks.append(
+                ComposeGroupBlock(
+                    title: "Compose · \(displayName)",
+                    project: proj,
+                    containers: liveList,
+                    unstartedServices: missingList
+                )
+            )
+        }
+
+        if !standalone.isEmpty {
+            blocks.append(
+                ComposeGroupBlock(
+                    title: "独立容器",
+                    project: nil,
+                    containers: standalone,
+                    unstartedServices: []
+                )
+            )
+        }
+        return blocks
+    }
+
+    private var totalVisibleItemsCount: Int {
+        groupedBlocks.reduce(0) { $0 + $1.containers.count + $1.unstartedServices.count }
     }
 
     var body: some View {
         NavigationStack {
             ScrollView {
                 LazyVStack(spacing: 12) {
+                    if let notice = store.actionNotice {
+                        HStack(spacing: 8) {
+                            Image(systemName: "checkmark.circle.fill")
+                                .foregroundStyle(Color.green)
+                            Text(notice)
+                                .font(.caption.weight(.medium))
+                                .foregroundStyle(Color.primary)
+                            Spacer()
+                        }
+                        .padding(.horizontal, 14)
+                        .padding(.vertical, 10)
+                        .background(Color.green.opacity(0.12), in: RoundedRectangle(cornerRadius: 12, style: .continuous))
+                    }
+
                     if store.hosts.isEmpty {
                         DockerEmptyHostCard { showAddHostSheet = true }
                     } else {
                         filterHeaderCard
 
-                        if filteredContainers.isEmpty {
+                        if let active = store.activeHost,
+                           active.mode == .sshSocket,
+                           active.composePaths.isEmpty,
+                           groupByCompose {
+                            HStack(spacing: 8) {
+                                Image(systemName: "folder.badge.questionmark")
+                                    .foregroundStyle(Color.cyan)
+                                Text("提示：在「宿主机」配置中填写 Compose 扫描目录（如 /opt/docker）即可显示未启动/已 down 的服务。")
+                                    .font(.caption2)
+                                    .foregroundStyle(Color.secondary)
+                                Spacer()
+                            }
+                            .padding(.horizontal, 12)
+                            .padding(.vertical, 8)
+                            .background(AppTheme.card, in: RoundedRectangle(cornerRadius: 12, style: .continuous))
+                        }
+
+                        if totalVisibleItemsCount == 0 {
                             VStack(spacing: 10) {
                                 Image(systemName: "shippingbox")
                                     .font(.system(size: 34))
                                     .foregroundStyle(Color.secondary)
-                                Text("暂无匹配的容器")
+                                Text("暂无匹配的容器或服务")
                                     .font(.subheadline.bold())
-                                Text("尝试切换筛选条件或下拉刷新容器列表")
+                                Text("尝试切换筛选条件、点击右上角 + 创建新容器，或下拉刷新")
                                     .font(.caption)
                                     .foregroundStyle(Color.secondary)
+                                    .multilineTextAlignment(.center)
                             }
                             .frame(maxWidth: .infinity)
                             .padding(.vertical, 36)
                             .pveCard()
                         } else {
-                            ForEach(groupedSections, id: \.title) { section in
+                            ForEach(groupedBlocks) { block in
                                 VStack(alignment: .leading, spacing: 8) {
                                     if groupByCompose {
-                                        HStack {
-                                            Text(section.title)
-                                                .font(.caption.weight(.bold))
-                                                .foregroundStyle(Color.secondary)
-                                            Spacer()
-                                            Text("\(section.items.count) 个")
-                                                .font(.caption2)
-                                                .foregroundStyle(Color.secondary)
-                                        }
-                                        .padding(.horizontal, 4)
+                                        composeSectionHeader(block)
                                     }
 
-                                    ForEach(section.items) { container in
+                                    ForEach(block.containers) { container in
                                         containerCard(container)
+                                    }
+
+                                    if let proj = block.project {
+                                        ForEach(block.unstartedServices) { svc in
+                                            unstartedComposeServiceCard(project: proj, service: svc)
+                                        }
                                     }
                                 }
                             }
@@ -121,6 +226,15 @@ struct DockerContainersView: View {
                     WorkspaceSwitcherButton(compact: true)
                 }
                 ToolbarItemGroup(placement: .topBarTrailing) {
+                    if store.activeHost != nil {
+                        Button {
+                            showCreateSheet = true
+                        } label: {
+                            Image(systemName: "plus")
+                        }
+                        .accessibilityLabel("创建容器")
+                    }
+
                     Button {
                         withAnimation(.easeInOut(duration: 0.2)) {
                             groupByCompose.toggle()
@@ -135,6 +249,10 @@ struct DockerContainersView: View {
             }
             .refreshable {
                 await store.refreshOverview()
+            }
+            .sheet(isPresented: $showCreateSheet) {
+                DockerCreateContainerView()
+                    .environmentObject(store)
             }
             .sheet(item: $logsSheetContainer) { c in
                 NavigationStack {
@@ -170,6 +288,54 @@ struct DockerContainersView: View {
         }
     }
 
+    private func composeSectionHeader(_ block: ComposeGroupBlock) -> some View {
+        let total = block.containers.count + block.unstartedServices.count
+        return HStack(spacing: 8) {
+            Text(block.title)
+                .font(.caption.weight(.bold))
+                .foregroundStyle(Color.secondary)
+            if !block.unstartedServices.isEmpty {
+                Text("\(block.unstartedServices.count) 未创建")
+                    .font(.system(size: 9.5, weight: .bold))
+                    .foregroundStyle(Color.secondary)
+                    .padding(.horizontal, 6)
+                    .padding(.vertical, 1.5)
+                    .background(Color.secondary.opacity(0.14), in: Capsule())
+            }
+            Spacer()
+            Text("\(total) 项")
+                .font(.caption2)
+                .foregroundStyle(Color.secondary)
+
+            if let proj = block.project, proj.canControl {
+                if store.busyComposeKey == proj.projectName {
+                    ProgressView().controlSize(.mini)
+                } else {
+                    Menu {
+                        Button {
+                            Task { await store.runComposeAction(project: proj, action: "up") }
+                        } label: { Label("整栈启动 (up -d)", systemImage: "play.fill") }
+                        Button {
+                            Task { await store.runComposeAction(project: proj, action: "pull") }
+                        } label: { Label("拉取更新 (pull)", systemImage: "arrow.down.circle") }
+                        Button {
+                            Task { await store.runComposeAction(project: proj, action: "restart") }
+                        } label: { Label("重启整栈 (restart)", systemImage: "arrow.clockwise") }
+                        Divider()
+                        Button(role: .destructive) {
+                            Task { await store.runComposeAction(project: proj, action: "down") }
+                        } label: { Label("停止并清理 (down)", systemImage: "stop.circle") }
+                    } label: {
+                        Label("整栈操作", systemImage: "ellipsis.circle")
+                            .font(.caption2.weight(.semibold))
+                            .foregroundStyle(Color.cyan)
+                    }
+                }
+            }
+        }
+        .padding(.horizontal, 4)
+    }
+
     private var filterHeaderCard: some View {
         HStack(spacing: 6) {
             ForEach(StatusFilter.allCases) { item in
@@ -187,11 +353,77 @@ struct DockerContainersView: View {
                 .buttonStyle(.plain)
             }
             Spacer()
-            Text("\(filteredContainers.count)")
+            Text("\(totalVisibleItemsCount)")
                 .font(.caption.bold().monospacedDigit())
                 .foregroundStyle(Color.secondary)
         }
         .pveCard()
+    }
+
+    private func unstartedComposeServiceCard(
+        project: DockerComposeProjectSummary,
+        service: DockerComposeServiceSummary
+    ) -> some View {
+        let busyKey = "\(project.projectName)/\(service.serviceName)"
+        let isBusy = store.busyComposeKey == busyKey || store.busyComposeKey == project.projectName
+        return HStack(spacing: 10) {
+            VStack(alignment: .leading, spacing: 3) {
+                HStack(spacing: 6) {
+                    Text(service.containerName.isEmpty ? service.serviceName : service.containerName)
+                        .font(.subheadline.bold())
+                        .foregroundStyle(Color.primary)
+                        .lineLimit(1)
+                    HStack(spacing: 4) {
+                        Circle()
+                            .fill(Color.secondary)
+                            .frame(width: 6, height: 6)
+                        Text("未创建")
+                            .font(.caption2.bold())
+                            .foregroundStyle(Color.secondary)
+                    }
+                    .padding(.horizontal, 7)
+                    .padding(.vertical, 2.5)
+                    .background(Color.secondary.opacity(0.14), in: Capsule())
+                }
+                if !service.image.isEmpty {
+                    Text(service.image)
+                        .font(.caption.monospaced())
+                        .foregroundStyle(Color.secondary)
+                        .lineLimit(1)
+                }
+                Text("Compose 服务：\(service.serviceName) · \(project.workingDir)")
+                    .font(.caption2)
+                    .foregroundStyle(Color.secondary)
+                    .lineLimit(1)
+            }
+
+            Spacer()
+
+            if project.canControl {
+                Button {
+                    Task {
+                        await store.runComposeAction(
+                            project: project,
+                            action: "up",
+                            service: service.serviceName
+                        )
+                    }
+                } label: {
+                    if isBusy {
+                        ProgressView().controlSize(.small)
+                    } else {
+                        Label("启动", systemImage: "play.fill")
+                            .font(.caption.weight(.semibold))
+                    }
+                }
+                .buttonStyle(.borderedProminent)
+                .tint(.cyan)
+                .controlSize(.small)
+                .disabled(isBusy)
+            }
+        }
+        .pveCard()
+        .opacity(0.92)
     }
 
     private func containerCard(_ c: DockerContainerSummary) -> some View {

@@ -26,6 +26,16 @@ struct DockerResourcesView: View {
     @State private var pullError: String? = nil
     @State private var showPruneConfirm: Bool = false
 
+    // Create container from image & Retag image state
+    @State private var createFromImage: DockerImageSummary? = nil
+    @State private var retaggingImage: DockerImageSummary? = nil
+    @State private var retagNewRepo: String = ""
+    @State private var retagNewTag: String = ""
+    @State private var retagOldRef: String = ""
+    @State private var retagDeleteOld: Bool = true
+    @State private var isRetagging: Bool = false
+    @State private var retagError: String? = nil
+
     private var filteredImages: [DockerImageSummary] {
         let q = searchText.trimmingCharacters(in: .whitespacesAndNewlines).lowercased()
         if q.isEmpty { return store.images }
@@ -120,6 +130,13 @@ struct DockerResourcesView: View {
             }
             .sheet(isPresented: $showPullSheet) {
                 pullImageSheet
+            }
+            .sheet(item: $createFromImage) { img in
+                DockerCreateContainerView(initialImage: img.primaryTag)
+                    .environmentObject(store)
+            }
+            .sheet(item: $retaggingImage) { img in
+                retagImageSheet(img)
             }
             .confirmationDialog(pruneDialogTitle, isPresented: $showPruneConfirm, titleVisibility: .visible) {
                 Button("立即清理", role: .destructive) {
@@ -229,16 +246,30 @@ struct DockerResourcesView: View {
                             .foregroundStyle(Color.secondary)
                         }
                         Spacer()
-                        Button(role: .destructive) {
-                            Task { await store.removeImage(id: img.id, force: false) }
+                        Menu {
+                            if !img.dangling {
+                                Button {
+                                    createFromImage = img
+                                } label: {
+                                    Label("以此镜像创建容器", systemImage: "plus.square.on.square")
+                                }
+                            }
+                            Button {
+                                openRetagSheet(for: img)
+                            } label: {
+                                Label("修改 Tag", systemImage: "tag")
+                            }
+                            Divider()
+                            Button(role: .destructive) {
+                                Task { await store.removeImage(id: img.id, force: false) }
+                            } label: {
+                                Label("删除镜像", systemImage: "trash")
+                            }
                         } label: {
-                            Image(systemName: "trash")
-                                .font(.caption)
-                                .foregroundStyle(Color.red)
-                                .padding(7)
-                                .background(Color.red.opacity(0.1), in: Circle())
+                            Image(systemName: "ellipsis.circle.fill")
+                                .font(.title3)
+                                .foregroundStyle(Color.secondary)
                         }
-                        .buttonStyle(.plain)
                     }
                     .padding(.vertical, 7)
                 }
@@ -407,6 +438,128 @@ struct DockerResourcesView: View {
                         }
                     }
                     .disabled(isPulling || pullImageName.trimmingCharacters(in: .whitespaces).isEmpty)
+                }
+            }
+        }
+    }
+
+    // MARK: - Retag Image Sheet
+
+    private func openRetagSheet(for img: DockerImageSummary) {
+        let primary = img.primaryTag
+        retagError = nil
+        retagDeleteOld = !img.dangling
+        if primary == "<none>:<none>" {
+            retagOldRef = ""
+            retagNewRepo = ""
+            retagNewTag = "latest"
+        } else {
+            retagOldRef = primary
+            let parts = splitImageRepoTag(primary)
+            retagNewRepo = parts.repo
+            retagNewTag = parts.tag
+        }
+        retaggingImage = img
+    }
+
+    /// Splits a Docker image reference into (repo, tag) safely even when registry includes a port (e.g. host:5000/ns/app:v1).
+    private func splitImageRepoTag(_ ref: String) -> (repo: String, tag: String) {
+        let lastSlash = ref.lastIndex(of: "/")
+        let lastColon = ref.lastIndex(of: ":")
+        if let colon = lastColon, lastSlash == nil || colon > lastSlash! {
+            let repo = String(ref[..<colon])
+            let tag = String(ref[ref.index(after: colon)...])
+            return (repo, tag.isEmpty ? "latest" : tag)
+        }
+        return (ref, "latest")
+    }
+
+    private func retagImageSheet(_ img: DockerImageSummary) -> some View {
+        NavigationStack {
+            Form {
+                Section("原镜像信息") {
+                    HStack {
+                        Text("镜像 ID")
+                            .foregroundStyle(Color.secondary)
+                        Spacer()
+                        Text(img.shortId)
+                            .font(.caption.monospaced())
+                    }
+                    HStack {
+                        Text("原 Tag")
+                            .foregroundStyle(Color.secondary)
+                        Spacer()
+                        Text(retagOldRef.isEmpty ? "<none>:<none>" : retagOldRef)
+                            .font(.caption.monospaced())
+                            .lineLimit(1)
+                    }
+                }
+
+                Section {
+                    TextField("新仓库名（如 nginx 或 registry/app）", text: $retagNewRepo)
+                        .textInputAutocapitalization(.never)
+                        .autocorrectionDisabled()
+                        .font(.subheadline.monospaced())
+                    TextField("新版本号 / Tag（如 v1.2 或 latest）", text: $retagNewTag)
+                        .textInputAutocapitalization(.never)
+                        .autocorrectionDisabled()
+                        .font(.subheadline.monospaced())
+
+                    if !retagOldRef.isEmpty {
+                        Toggle("删除原 Tag（重命名）", isOn: $retagDeleteOld)
+                    }
+                } header: {
+                    Text("目标 Tag")
+                } footer: {
+                    Text(
+                        retagDeleteOld && !retagOldRef.isEmpty
+                        ? "开启后将打上新 Tag 并移除原 Tag 引用（底层镜像层保留）；关闭则保留原 Tag 作为新增别名。"
+                        : "将为该镜像新增一个 Tag 别名，原镜像引用不受影响。"
+                    )
+                }
+
+                if let err = retagError {
+                    Section {
+                        Text(err)
+                            .font(.caption)
+                            .foregroundStyle(Color.red)
+                    }
+                }
+            }
+            .navigationTitle("修改镜像 Tag")
+            .navigationBarTitleDisplayMode(.inline)
+            .toolbar {
+                ToolbarItem(placement: .topBarLeading) {
+                    Button("取消") { retaggingImage = nil }
+                        .disabled(isRetagging)
+                }
+                ToolbarItem(placement: .topBarTrailing) {
+                    Button {
+                        Task {
+                            isRetagging = true
+                            retagError = nil
+                            do {
+                                _ = try await store.retagImage(
+                                    id: img.id,
+                                    newRepo: retagNewRepo.trimmingCharacters(in: .whitespaces),
+                                    newTag: retagNewTag.trimmingCharacters(in: .whitespaces),
+                                    oldRef: retagOldRef,
+                                    deleteOldTag: retagDeleteOld
+                                )
+                                retaggingImage = nil
+                            } catch {
+                                retagError = error.localizedDescription
+                            }
+                            isRetagging = false
+                        }
+                    } label: {
+                        if isRetagging {
+                            ProgressView().controlSize(.small)
+                        } else {
+                            Text("保存").fontWeight(.semibold)
+                        }
+                    }
+                    .disabled(isRetagging || retagNewRepo.trimmingCharacters(in: .whitespaces).isEmpty)
                 }
             }
         }

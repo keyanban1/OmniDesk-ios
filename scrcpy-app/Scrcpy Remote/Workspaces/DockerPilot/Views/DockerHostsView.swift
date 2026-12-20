@@ -178,6 +178,7 @@ struct DockerHostEditView: View {
     @State private var sshPrivateKey: String = ""
     @State private var sshPassphrase: String = ""
     @State private var socketPath: String = "/var/run/docker.sock"
+    @State private var composePathsText: String = ""
 
     // Remote API fields
     @State private var useTLS: Bool = false
@@ -290,6 +291,20 @@ struct DockerHostEditView: View {
                             .textInputAutocapitalization(.never)
                             .autocorrectionDisabled()
                             .font(.subheadline.monospaced())
+
+                        VStack(alignment: .leading, spacing: 6) {
+                            Text("Compose 扫描目录（每行一个路径，可选）")
+                                .font(.caption)
+                                .foregroundStyle(Color.secondary)
+                            TextEditor(text: $composePathsText)
+                                .font(.system(size: 12, design: .monospaced))
+                                .textInputAutocapitalization(.never)
+                                .autocorrectionDisabled()
+                                .frame(minHeight: 62)
+                            Text("例如 /opt/docker 或 /srv；会自动发现目录中未启动/已 down 的 docker-compose.yml 服务。")
+                                .font(.caption2)
+                                .foregroundStyle(Color.secondary)
+                        }
                     }
                 } else {
                     Section("Remote API 设置") {
@@ -393,6 +408,7 @@ struct DockerHostEditView: View {
         sshUser = h.sshUser
         sshAuthType = h.sshAuthType
         socketPath = h.socketPath
+        composePathsText = h.composePaths.joined(separator: "\n")
         useTLS = h.useTLS
         allowInsecureTLS = h.allowInsecureTLS
         authHeaderName = h.authHeaderName
@@ -409,6 +425,11 @@ struct DockerHostEditView: View {
         let parsedPort = Int(portText.trimmingCharacters(in: .whitespaces)) ?? defaultPort
         let cleanSocket = socketPath.trimmingCharacters(in: .whitespaces)
 
+        let parsedComposePaths = composePathsText
+            .components(separatedBy: CharacterSet(charactersIn: "\n,"))
+            .map { $0.trimmingCharacters(in: .whitespacesAndNewlines) }
+            .filter { !$0.isEmpty }
+
         let profile = DockerHostProfile(
             id: existing?.id ?? UUID().uuidString,
             name: name.trimmingCharacters(in: .whitespaces),
@@ -422,7 +443,8 @@ struct DockerHostEditView: View {
             socketPath: cleanSocket.isEmpty ? "/var/run/docker.sock" : cleanSocket,
             useTLS: useTLS,
             allowInsecureTLS: allowInsecureTLS,
-            authHeaderName: authHeaderName.trimmingCharacters(in: .whitespaces)
+            authHeaderName: authHeaderName.trimmingCharacters(in: .whitespaces),
+            composePaths: parsedComposePaths
         )
         let secrets = DockerHostSecrets(
             sshPassword: sshPassword,

@@ -586,3 +586,280 @@ func TestWebSocketLiveLogsAndExecHijack(t *testing.T) {
 	t.Fatalf("expected resize 120x40, got %sx%s", resizedW, resizedH)
 	mu.Unlock()
 }
+
+func TestParseComposeYAMLAndSSHComposeDiscoveryAndAction(t *testing.T) {
+	sampleYAML := `
+# Sample compose stack
+name: MediaStack
+services:
+  jellyfin:
+    image: "jellyfin/jellyfin:latest" # media server
+    container_name: jellyfin_main
+    restart: unless-stopped
+  sonarr:
+    image: lscr.io/linuxserver/sonarr:latest
+  qbittorrent:
+    image: lscr.io/linuxserver/qbittorrent:latest
+`
+	parsed := parseComposeYAML(sampleYAML, "media")
+	if parsed.ProjectName != "mediastack" {
+		t.Fatalf("expected project name mediastack, got %q", parsed.ProjectName)
+	}
+	if len(parsed.Services) != 3 {
+		t.Fatalf("expected 3 services, got %+v", parsed.Services)
+	}
+	if parsed.Services[0].Name != "jellyfin" || parsed.Services[0].Image != "jellyfin/jellyfin:latest" || parsed.Services[0].ContainerName != "jellyfin_main" {
+		t.Fatalf("unexpected service[0]: %+v", parsed.Services[0])
+	}
+
+	// Start mock Docker server + SSH server supporting both streamlocal & exec sessions.
+	dockerSrv := newMockDockerServer(t, "", nil)
+	defer dockerSrv.Close()
+	dockerAddr := strings.TrimPrefix(dockerSrv.URL, "http://")
+
+	_, priv, err := ed25519.GenerateKey(rand.Reader)
+	if err != nil {
+		t.Fatal(err)
+	}
+	signer, err := ssh.NewSignerFromKey(priv)
+	if err != nil {
+		t.Fatal(err)
+	}
+
+	var lastExecCmd string
+	var cmdMu sync.Mutex
+
+	srvCfg := &ssh.ServerConfig{
+		PasswordCallback: func(c ssh.ConnMetadata, pass []byte) (*ssh.Permissions, error) {
+			return &ssh.Permissions{}, nil
+		},
+	}
+	srvCfg.AddHostKey(signer)
+
+	ln, err := net.Listen("tcp", "127.0.0.1:0")
+	if err != nil {
+		t.Fatal(err)
+	}
+	defer ln.Close()
+
+	go func() {
+		for {
+			raw, err := ln.Accept()
+			if err != nil {
+				return
+			}
+			go func(c net.Conn) {
+				defer c.Close()
+				sshConn, chans, reqs, err := ssh.NewServerConn(c, srvCfg)
+				if err != nil {
+					return
+				}
+				defer sshConn.Close()
+				go ssh.DiscardRequests(reqs)
+
+				for newChan := range chans {
+					switch newChan.ChannelType() {
+					case "direct-streamlocal@openssh.com":
+						ch, chReqs, err := newChan.Accept()
+						if err != nil {
+							continue
+						}
+						go ssh.DiscardRequests(chReqs)
+						go func() {
+							defer ch.Close()
+							up, err := net.Dial("tcp", dockerAddr)
+							if err != nil {
+								return
+							}
+							defer up.Close()
+							go func() { _, _ = io.Copy(up, ch); _ = up.Close() }()
+							_, _ = io.Copy(ch, up)
+						}()
+					case "session":
+						ch, chReqs, err := newChan.Accept()
+						if err != nil {
+							continue
+						}
+						go func() {
+							defer ch.Close()
+							for req := range chReqs {
+								if req.Type == "exec" {
+									var execReq struct{ Command string }
+									_ = ssh.Unmarshal(req.Payload, &execReq)
+									_ = req.Reply(true, nil)
+
+									if strings.Contains(execReq.Command, composeFileSentinelPrefix) {
+										_, _ = fmt.Fprintf(ch, "%s/opt/docker/edge-stack/docker-compose.yml%s\nservices:\n  nginx:\n    image: nginx:alpine\n  worker:\n    image: alpine:3.20\n",
+											composeFileSentinelPrefix, composeFileSentinelSuffix)
+									} else {
+										cmdMu.Lock()
+										lastExecCmd = execReq.Command
+										cmdMu.Unlock()
+										_, _ = io.WriteString(ch, "Container edge-stack-worker-1 Started\n")
+									}
+									_, _ = ch.SendRequest("exit-status", false, ssh.Marshal(struct{ Status uint32 }{Status: 0}))
+									return
+								}
+							}
+						}()
+					default:
+						_ = newChan.Reject(ssh.UnknownChannelType, "unsupported")
+					}
+				}
+			}(raw)
+		}
+	}()
+
+	host, portStr, _ := net.SplitHostPort(ln.Addr().String())
+	port, _ := strconv.Atoi(portStr)
+
+	mgr := NewManager(nil, nil)
+	defer mgr.Stop()
+
+	st := mgr.Configure(context.Background(), HostConfig{
+		ID:           "compose-host",
+		Name:         "Compose Host",
+		Mode:         "ssh_socket",
+		RouteMode:    "lan",
+		LANHost:      host,
+		Port:         port,
+		SSHUser:      "root",
+		SSHAuthType:  "password",
+		SSHPassword:  "ok",
+		ComposePaths: []string{"/opt/docker"},
+	})
+	if !st.Connected {
+		t.Fatalf("expected connected, got %+v", st)
+	}
+
+	ov, err := mgr.Overview(context.Background())
+	if err != nil {
+		t.Fatalf("Overview failed: %v", err)
+	}
+	if len(ov.ComposeProjects) != 1 {
+		t.Fatalf("expected 1 compose project, got %+v", ov.ComposeProjects)
+	}
+	proj := ov.ComposeProjects[0]
+	if proj.ProjectName != "edge-stack" || proj.RunningCount != 1 || proj.MissingCount != 1 || !proj.CanControl {
+		t.Fatalf("expected 1 running + 1 not_created in edge-stack, got %+v", proj)
+	}
+
+	res, err := mgr.RunComposeAction(context.Background(), ComposeActionRequest{
+		ProjectName: "edge-stack",
+		WorkingDir:  "/opt/docker/edge-stack",
+		ComposeFile: "/opt/docker/edge-stack/docker-compose.yml",
+		Action:      "up",
+		Service:     "worker",
+	})
+	if err != nil || !res.OK {
+		t.Fatalf("RunComposeAction failed: %+v err=%v", res, err)
+	}
+	cmdMu.Lock()
+	gotCmd := lastExecCmd
+	cmdMu.Unlock()
+	if !strings.Contains(gotCmd, "up -d 'worker'") {
+		t.Fatalf("unexpected compose command: %q", gotCmd)
+	}
+}
+
+func TestCreateContainerWithAutoPullAndRetagImage(t *testing.T) {
+	var pulled, started, tagged, deletedOld bool
+	var createdCalls int
+
+	mux := http.NewServeMux()
+	mux.HandleFunc("/version", func(w http.ResponseWriter, r *http.Request) {
+		_ = json.NewEncoder(w).Encode(map[string]any{"Version": "27.3.1", "ApiVersion": "1.47"})
+	})
+	mux.HandleFunc("/containers/create", func(w http.ResponseWriter, r *http.Request) {
+		createdCalls++
+		if createdCalls == 1 {
+			w.WriteHeader(http.StatusNotFound)
+			_, _ = w.Write([]byte(`{"message":"No such image: alpine:3.20"}`))
+			return
+		}
+		var body map[string]any
+		_ = json.NewDecoder(r.Body).Decode(&body)
+		if body["Image"] != "alpine:3.20" {
+			t.Errorf("expected image alpine:3.20, got %v", body["Image"])
+		}
+		w.WriteHeader(http.StatusCreated)
+		_ = json.NewEncoder(w).Encode(map[string]any{"Id": "newcontainer999"})
+	})
+	mux.HandleFunc("/images/create", func(w http.ResponseWriter, r *http.Request) {
+		pulled = true
+		w.WriteHeader(http.StatusOK)
+		_, _ = w.Write([]byte("{\"status\":\"Pulled\"}\n"))
+	})
+	mux.HandleFunc("/containers/newcontainer999/start", func(w http.ResponseWriter, r *http.Request) {
+		started = true
+		w.WriteHeader(http.StatusNoContent)
+	})
+	mux.HandleFunc("/images/sha256:img1/tag", func(w http.ResponseWriter, r *http.Request) {
+		if r.URL.Query().Get("repo") == "myrepo/app" && r.URL.Query().Get("tag") == "v2" {
+			tagged = true
+			w.WriteHeader(http.StatusCreated)
+			return
+		}
+		w.WriteHeader(http.StatusBadRequest)
+	})
+	mux.HandleFunc("/images/myrepo%2Fapp:v1", func(w http.ResponseWriter, r *http.Request) {
+		if r.Method == http.MethodDelete {
+			deletedOld = true
+			w.WriteHeader(http.StatusOK)
+			_, _ = w.Write([]byte(`[{"Untagged":"myrepo/app:v1"}]`))
+		}
+	})
+	mux.HandleFunc("/images/myrepo/app:v1", func(w http.ResponseWriter, r *http.Request) {
+		if r.Method == http.MethodDelete {
+			deletedOld = true
+			w.WriteHeader(http.StatusOK)
+			_, _ = w.Write([]byte(`[{"Untagged":"myrepo/app:v1"}]`))
+		}
+	})
+
+	srv := httptest.NewServer(mux)
+	defer srv.Close()
+	host, portStr, _ := net.SplitHostPort(strings.TrimPrefix(srv.URL, "http://"))
+	port, _ := strconv.Atoi(portStr)
+
+	mgr := NewManager(nil, nil)
+	defer mgr.Stop()
+	mgr.Configure(context.Background(), HostConfig{
+		ID:        "create-host",
+		Name:      "Create Host",
+		Mode:      "remote_api",
+		RouteMode: "lan",
+		LANHost:   host,
+		Port:      port,
+	})
+
+	createRes, err := mgr.CreateContainer(context.Background(), CreateContainerRequest{
+		Name:             "test-alpine",
+		Image:            "alpine:3.20",
+		AutoPull:         true,
+		Ports:            []CreatePortBinding{{HostPort: "8088", ContainerPort: "80", Protocol: "tcp"}},
+		Mounts:           []CreateMountBinding{{Source: "/tmp/data", Target: "/data", ReadOnly: true}},
+		Env:              []string{"FOO=bar"},
+		RestartPolicy:    "unless-stopped",
+		StartImmediately: true,
+	})
+	if err != nil {
+		t.Fatalf("CreateContainer failed: %v", err)
+	}
+	if createRes.ID != "newcontainer999" || !createRes.Pulled || !createRes.Started || !pulled || !started {
+		t.Fatalf("unexpected CreateContainer result: %+v pulled=%v started=%v", createRes, pulled, started)
+	}
+
+	retagRes, err := mgr.RetagImage(context.Background(), "sha256:img1", RetagImageRequest{
+		NewRepo:      "myrepo/app",
+		NewTag:       "v2",
+		OldRef:       "myrepo/app:v1",
+		DeleteOldTag: true,
+	})
+	if err != nil {
+		t.Fatalf("RetagImage failed: %v", err)
+	}
+	if !retagRes.OK || retagRes.NewRef != "myrepo/app:v2" || !retagRes.DeletedOld || !tagged || !deletedOld {
+		t.Fatalf("unexpected RetagImage result: %+v tagged=%v deletedOld=%v", retagRes, tagged, deletedOld)
+	}
+}

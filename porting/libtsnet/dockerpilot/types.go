@@ -19,8 +19,9 @@ type HostConfig struct {
 	SocketPath       string `json:"socketPath"`       // default "/var/run/docker.sock"
 	UseTLS           bool   `json:"useTLS"`           // for remote_api
 	AllowInsecureTLS bool   `json:"allowInsecureTLS"` // for remote_api
-	AuthHeaderName   string `json:"authHeaderName,omitempty"`
-	AuthHeaderValue  string `json:"authHeaderValue,omitempty"`
+	AuthHeaderName   string   `json:"authHeaderName,omitempty"`
+	AuthHeaderValue  string   `json:"authHeaderValue,omitempty"`
+	ComposePaths     []string `json:"composePaths,omitempty"` // SSH scan roots, e.g. ["/opt/docker", "/srv"]
 }
 
 func (c *HostConfig) normalize() {
@@ -127,11 +128,107 @@ type ContainerSummary struct {
 	Labels         map[string]string `json:"labels,omitempty"`
 }
 
-// OverviewResponse combines host status, host info, and all containers.
+// ComposeServiceSummary describes one service declared in a Compose file and its live container match.
+type ComposeServiceSummary struct {
+	ServiceName   string `json:"serviceName"`
+	Image         string `json:"image"`
+	ContainerName string `json:"containerName,omitempty"`
+	ContainerID   string `json:"containerId,omitempty"`
+	State         string `json:"state"`  // running, exited, paused, restarting, not_created
+	Status        string `json:"status"` // e.g. "Up 2 hours" or "未创建"
+	Health        string `json:"health"` // healthy, unhealthy, starting, none
+}
+
+// ComposeProjectSummary aggregates a Compose stack discovered via SSH scan or container labels.
+type ComposeProjectSummary struct {
+	ProjectName  string                  `json:"projectName"`
+	WorkingDir   string                  `json:"workingDir"`
+	ComposeFile  string                  `json:"composeFile"`
+	CanControl   bool                    `json:"canControl"`
+	TotalCount   int                     `json:"totalCount"`
+	RunningCount int                     `json:"runningCount"`
+	StoppedCount int                     `json:"stoppedCount"`
+	MissingCount int                     `json:"missingCount"`
+	Services     []ComposeServiceSummary `json:"services"`
+}
+
+// ComposeActionRequest triggers a docker compose stack or service command over SSH.
+type ComposeActionRequest struct {
+	ProjectName string `json:"projectName"`
+	WorkingDir  string `json:"workingDir"`
+	ComposeFile string `json:"composeFile"`
+	Action      string `json:"action"`            // up, down, restart, pull
+	Service     string `json:"service,omitempty"` // optional single service
+}
+
+// ComposeActionResult holds the command execution result for a Compose action.
+type ComposeActionResult struct {
+	OK      bool   `json:"ok"`
+	Output  string `json:"output"`
+	Message string `json:"message"`
+}
+
+// OverviewResponse combines host status, host info, containers, and Compose projects.
 type OverviewResponse struct {
-	Status     ConnectionStatus   `json:"status"`
-	HostInfo   HostInfoSummary    `json:"hostInfo"`
-	Containers []ContainerSummary `json:"containers"`
+	Status          ConnectionStatus        `json:"status"`
+	HostInfo        HostInfoSummary         `json:"hostInfo"`
+	Containers      []ContainerSummary      `json:"containers"`
+	ComposeProjects []ComposeProjectSummary `json:"composeProjects"`
+}
+
+// CreatePortBinding maps a host port to a container port.
+type CreatePortBinding struct {
+	HostIP        string `json:"hostIp,omitempty"`
+	HostPort      string `json:"hostPort"`
+	ContainerPort string `json:"containerPort"`
+	Protocol      string `json:"protocol"` // tcp or udp
+}
+
+// CreateMountBinding maps a host directory or named volume into a container path.
+type CreateMountBinding struct {
+	Source   string `json:"source"`
+	Target   string `json:"target"`
+	ReadOnly bool   `json:"readOnly"`
+}
+
+// CreateContainerRequest defines parameters for creating (and optionally starting) a container.
+type CreateContainerRequest struct {
+	Name             string               `json:"name"`
+	Image            string               `json:"image"`
+	AutoPull         bool                 `json:"autoPull"`
+	Ports            []CreatePortBinding  `json:"ports"`
+	Mounts           []CreateMountBinding `json:"mounts"`
+	Env              []string             `json:"env"`
+	Network          string               `json:"network"`
+	RestartPolicy    string               `json:"restartPolicy"` // no, always, unless-stopped, on-failure
+	Cmd              []string             `json:"cmd"`
+	Privileged       bool                 `json:"privileged"`
+	TTY              bool                 `json:"tty"`
+	StartImmediately bool                 `json:"startImmediately"`
+}
+
+// CreateContainerResponse returns the newly created container ID and warnings.
+type CreateContainerResponse struct {
+	ID       string   `json:"id"`
+	Started  bool     `json:"started"`
+	Pulled   bool     `json:"pulled"`
+	Warnings []string `json:"warnings,omitempty"`
+}
+
+// RetagImageRequest tags an existing image with a new repo/tag and optionally removes the old tag.
+type RetagImageRequest struct {
+	NewRepo      string `json:"newRepo"`
+	NewTag       string `json:"newTag"`
+	OldRef       string `json:"oldRef,omitempty"`
+	DeleteOldTag bool   `json:"deleteOldTag"`
+}
+
+// RetagImageResult summarizes the retag outcome.
+type RetagImageResult struct {
+	OK         bool   `json:"ok"`
+	NewRef     string `json:"newRef"`
+	DeletedOld bool   `json:"deletedOld"`
+	Warning    string `json:"warning,omitempty"`
 }
 
 // ContainerStats holds computed resource metrics for a single container.
