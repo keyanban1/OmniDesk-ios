@@ -6,7 +6,6 @@
 //  Preserves terminal screen buffer and session state when switching tabs.
 //
 
-import SwiftTerm
 import SwiftUI
 import UIKit
 
@@ -668,6 +667,7 @@ private struct ShellTerminalRepresentable: UIViewRepresentable {
             self.tab = tab
         }
 
+        @MainActor
         @objc func handlePinch(_ gr: UIPinchGestureRecognizer) {
             guard let tab else { return }
             switch gr.state {
@@ -676,10 +676,8 @@ private struct ShellTerminalRepresentable: UIViewRepresentable {
             case .changed:
                 let scaled = max(10.0, min(26.0, (startFontSize * Double(gr.scale)).rounded()))
                 if scaled != tab.fontSize {
-                    Task { @MainActor in
-                        tab.fontSize = scaled
-                        tab.applyThemeAndFont()
-                    }
+                    tab.fontSize = scaled
+                    tab.applyThemeAndFont()
                 }
             default:
                 break
