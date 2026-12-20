@@ -416,6 +416,76 @@ final class DockerPilotStore: ObservableObject {
         }
     }
 
+    func readComposeFile(project: DockerComposeProjectSummary) async throws -> DockerComposeFileResponse {
+        try BridgeClient.shared.ensureRunning()
+        let req = DockerComposeFileRequest(
+            workingDir: project.workingDir,
+            composeFile: project.composeFile
+        )
+        return try await BridgeClient.shared.requestEncodableJSON(
+            method: "POST",
+            path: "/_bridge/docker/compose/read",
+            body: req,
+            timeoutSeconds: 20
+        )
+    }
+
+    func validateComposeFile(
+        project: DockerComposeProjectSummary,
+        content: String,
+        envContent: String,
+        includeEnv: Bool
+    ) async throws -> DockerComposeValidateResult {
+        try BridgeClient.shared.ensureRunning()
+        let req = DockerComposeValidateRequest(
+            workingDir: project.workingDir,
+            composeFile: project.composeFile,
+            content: content,
+            envContent: envContent,
+            includeEnv: includeEnv
+        )
+        return try await BridgeClient.shared.requestEncodableJSON(
+            method: "POST",
+            path: "/_bridge/docker/compose/validate",
+            body: req,
+            timeoutSeconds: 30
+        )
+    }
+
+    func saveComposeFile(
+        project: DockerComposeProjectSummary,
+        content: String,
+        envContent: String,
+        saveEnv: Bool,
+        applyUpdate: Bool,
+        pullBeforeUp: Bool,
+        removeOrphans: Bool
+    ) async throws -> DockerComposeSaveResult {
+        try BridgeClient.shared.ensureRunning()
+        let req = DockerComposeSaveRequest(
+            projectName: project.projectName,
+            workingDir: project.workingDir,
+            composeFile: project.composeFile,
+            content: content,
+            envContent: envContent,
+            saveEnv: saveEnv,
+            applyUpdate: applyUpdate,
+            pullBeforeUp: pullBeforeUp,
+            removeOrphans: removeOrphans
+        )
+        let res: DockerComposeSaveResult = try await BridgeClient.shared.requestEncodableJSON(
+            method: "POST",
+            path: "/_bridge/docker/compose/save",
+            body: req,
+            timeoutSeconds: 260
+        )
+        flashNotice(res.message)
+        if res.saved || res.applied {
+            await refreshOverview()
+        }
+        return res
+    }
+
     func fetchHostMetrics() async throws -> DockerHostMetrics {
         try BridgeClient.shared.ensureRunning()
         return try await BridgeClient.shared.requestRawJSON(

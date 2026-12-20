@@ -1856,6 +1856,48 @@ func (m *Manager) ServeHTTP(w http.ResponseWriter, r *http.Request) {
 		writeJSON(w, http.StatusOK, res)
 		return
 
+	case path == "compose/read" && r.Method == http.MethodPost:
+		var body ComposeFileRequest
+		if err := json.NewDecoder(io.LimitReader(r.Body, 64*1024)).Decode(&body); err != nil {
+			writeJSON(w, http.StatusBadRequest, map[string]any{"error": err.Error()})
+			return
+		}
+		res, err := m.ReadComposeFile(r.Context(), body)
+		if err != nil {
+			writeJSON(w, http.StatusBadGateway, map[string]any{"error": err.Error()})
+			return
+		}
+		writeJSON(w, http.StatusOK, res)
+		return
+
+	case path == "compose/validate" && r.Method == http.MethodPost:
+		var body ComposeValidateRequest
+		if err := json.NewDecoder(io.LimitReader(r.Body, 2<<20)).Decode(&body); err != nil {
+			writeJSON(w, http.StatusBadRequest, map[string]any{"error": err.Error()})
+			return
+		}
+		res, err := m.ValidateComposeFile(r.Context(), body)
+		if err != nil {
+			writeJSON(w, http.StatusBadGateway, map[string]any{"error": err.Error()})
+			return
+		}
+		writeJSON(w, http.StatusOK, res)
+		return
+
+	case path == "compose/save" && r.Method == http.MethodPost:
+		var body ComposeSaveRequest
+		if err := json.NewDecoder(io.LimitReader(r.Body, 2<<20)).Decode(&body); err != nil {
+			writeJSON(w, http.StatusBadRequest, map[string]any{"error": err.Error()})
+			return
+		}
+		res, err := m.SaveAndApplyComposeFile(r.Context(), body)
+		if err != nil {
+			writeJSON(w, http.StatusBadGateway, map[string]any{"error": err.Error(), "output": res.Output, "saved": res.Saved, "validated": res.Validated})
+			return
+		}
+		writeJSON(w, http.StatusOK, res)
+		return
+
 	case path == "containers" && r.Method == http.MethodGet:
 		list, err := m.ListContainers(r.Context())
 		if err != nil {

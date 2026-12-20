@@ -5,6 +5,7 @@ import (
 	"context"
 	"crypto/ed25519"
 	"crypto/rand"
+	"encoding/base64"
 	"encoding/binary"
 	"encoding/json"
 	"fmt"
@@ -760,7 +761,7 @@ services:
 	cmdMu.Lock()
 	gotCmd := lastExecCmd
 	cmdMu.Unlock()
-	if !strings.Contains(gotCmd, "up -d 'worker'") {
+	if !strings.Contains(gotCmd, "up -d -- 'worker'") {
 		t.Fatalf("unexpected compose command: %q", gotCmd)
 	}
 
@@ -913,5 +914,221 @@ func TestCreateContainerWithAutoPullAndRetagImage(t *testing.T) {
 	}
 	if !retagRes.OK || retagRes.NewRef != "myrepo/app:v2" || !retagRes.DeletedOld || !tagged || !deletedOld {
 		t.Fatalf("unexpected RetagImage result: %+v tagged=%v deletedOld=%v", retagRes, tagged, deletedOld)
+	}
+}
+
+func TestComposeReadValidateSaveAndUpdate(t *testing.T) {
+	dockerSrv := newMockDockerServer(t, "", nil)
+	defer dockerSrv.Close()
+	dockerAddr := strings.TrimPrefix(dockerSrv.URL, "http://")
+
+	_, priv, err := ed25519.GenerateKey(rand.Reader)
+	if err != nil {
+		t.Fatal(err)
+	}
+	signer, err := ssh.NewSignerFromKey(priv)
+	if err != nil {
+		t.Fatal(err)
+	}
+
+	var mu sync.Mutex
+	var execHistory []string
+	failValidate := false
+
+	srvCfg := &ssh.ServerConfig{
+		PasswordCallback: func(c ssh.ConnMetadata, pass []byte) (*ssh.Permissions, error) {
+			return &ssh.Permissions{}, nil
+		},
+	}
+	srvCfg.AddHostKey(signer)
+
+	ln, err := net.Listen("tcp", "127.0.0.1:0")
+	if err != nil {
+		t.Fatal(err)
+	}
+	defer ln.Close()
+
+	sampleYAML := "services:\n  web:\n    image: nginx:alpine\n"
+	sampleEnv := "PORT=8080\n"
+
+	go func() {
+		for {
+			raw, err := ln.Accept()
+			if err != nil {
+				return
+			}
+			go func(c net.Conn) {
+				defer c.Close()
+				sshConn, chans, reqs, err := ssh.NewServerConn(c, srvCfg)
+				if err != nil {
+					return
+				}
+				defer sshConn.Close()
+				go ssh.DiscardRequests(reqs)
+
+				for newChan := range chans {
+					switch newChan.ChannelType() {
+					case "direct-streamlocal@openssh.com":
+						ch, chReqs, err := newChan.Accept()
+						if err != nil {
+							continue
+						}
+						go ssh.DiscardRequests(chReqs)
+						go func() {
+							defer ch.Close()
+							up, err := net.Dial("tcp", dockerAddr)
+							if err != nil {
+								return
+							}
+							defer up.Close()
+							go func() { _, _ = io.Copy(up, ch); _ = up.Close() }()
+							_, _ = io.Copy(ch, up)
+						}()
+					case "session":
+						ch, chReqs, err := newChan.Accept()
+						if err != nil {
+							continue
+						}
+						go func() {
+							defer ch.Close()
+							for req := range chReqs {
+								if req.Type == "exec" {
+									var execReq struct{ Command string }
+									_ = ssh.Unmarshal(req.Payload, &execReq)
+									_ = req.Reply(true, nil)
+
+									mu.Lock()
+									execHistory = append(execHistory, execReq.Command)
+									shouldFailVal := failValidate
+									mu.Unlock()
+
+									exitCode := uint32(0)
+									switch {
+									case strings.Contains(execReq.Command, composeReadYamlMarker):
+										_, _ = fmt.Fprintf(ch, "%s\n%s\n%s1\n%s\n%s\n",
+											composeReadYamlMarker,
+											base64.StdEncoding.EncodeToString([]byte(sampleYAML)),
+											composeReadEnvExists,
+											composeReadEnvMarker,
+											base64.StdEncoding.EncodeToString([]byte(sampleEnv)),
+										)
+									case strings.Contains(execReq.Command, "config -q"):
+										if shouldFailVal {
+											_, _ = io.WriteString(ch, "yaml: line 3: mapping values are not allowed in this context\n")
+											exitCode = 1
+										}
+									case strings.Contains(execReq.Command, "up -d"):
+										_, _ = io.WriteString(ch, "Container web Recreated\nContainer web Started\n")
+									}
+									_, _ = ch.SendRequest("exit-status", false, ssh.Marshal(struct{ Status uint32 }{Status: exitCode}))
+									return
+								}
+							}
+						}()
+					default:
+						_ = newChan.Reject(ssh.UnknownChannelType, "unsupported")
+					}
+				}
+			}(raw)
+		}
+	}()
+
+	host, portStr, _ := net.SplitHostPort(ln.Addr().String())
+	port, _ := strconv.Atoi(portStr)
+
+	mgr := NewManager(nil, nil)
+	defer mgr.Stop()
+	mgr.Configure(context.Background(), HostConfig{
+		ID:          "edit-host",
+		Name:        "Edit Host",
+		Mode:        "ssh_socket",
+		RouteMode:   "lan",
+		LANHost:     host,
+		Port:        port,
+		SSHUser:     "root",
+		SSHAuthType: "password",
+		SSHPassword: "ok",
+	})
+
+	// 1. Read Compose + .env
+	readRes, err := mgr.ReadComposeFile(context.Background(), ComposeFileRequest{
+		WorkingDir:  "/opt/docker/demo",
+		ComposeFile: "/opt/docker/demo/docker-compose.yml",
+	})
+	if err != nil {
+		t.Fatalf("ReadComposeFile failed: %v", err)
+	}
+	if readRes.Content != sampleYAML || !readRes.EnvExists || readRes.EnvContent != sampleEnv {
+		t.Fatalf("unexpected ReadComposeFile result: %+v", readRes)
+	}
+
+	// 2. Failed validation must block SaveAndApplyComposeFile
+	mu.Lock()
+	failValidate = true
+	mu.Unlock()
+	_, saveErr := mgr.SaveAndApplyComposeFile(context.Background(), ComposeSaveRequest{
+		ProjectName:   "demo",
+		WorkingDir:    "/opt/docker/demo",
+		ComposeFile:   "/opt/docker/demo/docker-compose.yml",
+		Content:       "services:\n  bad: [",
+		ApplyUpdate:   true,
+		RemoveOrphans: true,
+	})
+	if saveErr == nil || !strings.Contains(saveErr.Error(), "校验未通过") {
+		t.Fatalf("expected validation failure to block save, got err=%v", saveErr)
+	}
+
+	// 3. Passing validation saves with .bak + pull + up -d --remove-orphans
+	mu.Lock()
+	failValidate = false
+	execHistory = nil
+	mu.Unlock()
+
+	saveRes, err := mgr.SaveAndApplyComposeFile(context.Background(), ComposeSaveRequest{
+		ProjectName:   "demo",
+		WorkingDir:    "/opt/docker/demo",
+		ComposeFile:   "/opt/docker/demo/docker-compose.yml",
+		Content:       sampleYAML,
+		EnvContent:    "PORT=9090\n",
+		SaveEnv:       true,
+		ApplyUpdate:   true,
+		PullBeforeUp:  true,
+		RemoveOrphans: true,
+	})
+	if err != nil {
+		t.Fatalf("SaveAndApplyComposeFile failed: %v", err)
+	}
+	if !saveRes.OK || !saveRes.Validated || !saveRes.Saved || !saveRes.Applied || !strings.Contains(saveRes.Output, "Recreated") {
+		t.Fatalf("unexpected SaveAndApplyComposeFile result: %+v", saveRes)
+	}
+
+	mu.Lock()
+	hist := append([]string(nil), execHistory...)
+	mu.Unlock()
+	if len(hist) != 3 {
+		t.Fatalf("expected 3 SSH commands (validate, save, apply), got %d", len(hist))
+	}
+	if !strings.Contains(hist[0], "config -q") || !strings.Contains(hist[1], ".bak") || !strings.Contains(hist[2], "pull &&") || !strings.Contains(hist[2], "--remove-orphans") {
+		t.Fatalf("unexpected SSH command sequence: %#v", hist)
+	}
+
+	// 4. Security validation checks: reject non-YAML files, invalid paths, and option-like service names.
+	if _, err := validateComposeFilePath("/etc/passwd"); err == nil {
+		t.Fatalf("expected non-yaml path /etc/passwd to be rejected")
+	}
+	if _, err := validateHostPath("relative/path"); err == nil {
+		t.Fatalf("expected relative path to be rejected")
+	}
+	if _, err := validateHostPath("/opt/docker\nrm"); err == nil {
+		t.Fatalf("expected newline in path to be rejected")
+	}
+	if _, err := validateComposeService("--force-recreate"); err == nil {
+		t.Fatalf("expected leading-dash service name to be rejected")
+	}
+	if _, err := validateComposeService("web;id"); err == nil {
+		t.Fatalf("expected metacharacter service name to be rejected")
+	}
+	if got, err := validateComposeService("web_app-1.0"); err != nil || got != "web_app-1.0" {
+		t.Fatalf("expected valid service name to pass, got %q err=%v", got, err)
 	}
 }

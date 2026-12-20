@@ -12,6 +12,8 @@ struct DockerDashboardView: View {
     @Binding var selectedTab: Int
     @Binding var showAddHostSheet: Bool
 
+    @State private var editingComposeProject: DockerComposeProjectSummary? = nil
+
     private var problematicContainers: [DockerContainerSummary] {
         store.containers.filter(\.isProblematic)
     }
@@ -125,6 +127,10 @@ struct DockerDashboardView: View {
             }
             .refreshable {
                 await store.refreshOverview()
+            }
+            .sheet(item: $editingComposeProject) { proj in
+                DockerComposeEditorView(project: proj)
+                    .environmentObject(store)
             }
         }
     }
@@ -391,6 +397,12 @@ struct DockerDashboardView: View {
                                 ProgressView().controlSize(.small)
                             } else {
                                 Menu {
+                                    if !stack.composeFile.isEmpty {
+                                        Button {
+                                            editingComposeProject = stack
+                                        } label: { Label("编辑 Compose 文件", systemImage: "pencil.and.outline") }
+                                        Divider()
+                                    }
                                     Button {
                                         Task { await store.runComposeAction(project: stack, action: "up") }
                                     } label: { Label("整栈启动 (up -d)", systemImage: "play.fill") }

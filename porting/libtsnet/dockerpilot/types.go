@@ -168,6 +168,62 @@ type ComposeActionResult struct {
 	Message string `json:"message"`
 }
 
+// ComposeFileRequest identifies a Compose file to read over SSH.
+type ComposeFileRequest struct {
+	WorkingDir  string `json:"workingDir"`
+	ComposeFile string `json:"composeFile"`
+}
+
+// ComposeFileResponse returns the Compose YAML and sibling .env file content.
+type ComposeFileResponse struct {
+	WorkingDir  string `json:"workingDir"`
+	ComposeFile string `json:"composeFile"`
+	Content     string `json:"content"`
+	EnvPath     string `json:"envPath"`
+	EnvExists   bool   `json:"envExists"`
+	EnvContent  string `json:"envContent"`
+}
+
+// ComposeValidateRequest validates draft Compose YAML (and optional draft .env) on the host.
+type ComposeValidateRequest struct {
+	WorkingDir  string `json:"workingDir"`
+	ComposeFile string `json:"composeFile"`
+	Content     string `json:"content"`
+	EnvContent  string `json:"envContent"`
+	IncludeEnv  bool   `json:"includeEnv"`
+}
+
+// ComposeValidateResult reports host `docker compose config -q` validation results.
+type ComposeValidateResult struct {
+	Valid   bool   `json:"valid"`
+	Message string `json:"message"`
+	Output  string `json:"output"`
+}
+
+// ComposeSaveRequest validates, backs up (.bak), saves, and optionally updates a Compose stack.
+type ComposeSaveRequest struct {
+	ProjectName   string `json:"projectName"`
+	WorkingDir    string `json:"workingDir"`
+	ComposeFile   string `json:"composeFile"`
+	Content       string `json:"content"`
+	EnvContent    string `json:"envContent"`
+	SaveEnv       bool   `json:"saveEnv"`
+	ApplyUpdate   bool   `json:"applyUpdate"`
+	PullBeforeUp  bool   `json:"pullBeforeUp"`
+	RemoveOrphans bool   `json:"removeOrphans"`
+}
+
+// ComposeSaveResult reports validation, backup, save, and container update outcome.
+type ComposeSaveResult struct {
+	OK         bool   `json:"ok"`
+	Validated  bool   `json:"validated"`
+	Saved      bool   `json:"saved"`
+	Applied    bool   `json:"applied"`
+	BackupFile string `json:"backupFile,omitempty"`
+	Output     string `json:"output"`
+	Message    string `json:"message"`
+}
+
 // OverviewResponse combines host status, host info, containers, and Compose projects.
 type OverviewResponse struct {
 	Status          ConnectionStatus        `json:"status"`

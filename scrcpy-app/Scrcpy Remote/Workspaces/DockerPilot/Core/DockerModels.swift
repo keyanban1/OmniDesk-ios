@@ -459,6 +459,100 @@ struct DockerComposeActionResult: Codable {
     }
 }
 
+struct DockerComposeFileRequest: Encodable {
+    let workingDir: String
+    let composeFile: String
+}
+
+struct DockerComposeFileResponse: Codable {
+    var workingDir: String = ""
+    var composeFile: String = ""
+    var content: String = ""
+    var envPath: String = ""
+    var envExists: Bool = false
+    var envContent: String = ""
+
+    enum CodingKeys: String, CodingKey {
+        case workingDir, composeFile, content, envPath, envExists, envContent
+    }
+
+    init(from decoder: Decoder) throws {
+        let c = try decoder.container(keyedBy: CodingKeys.self)
+        workingDir = try c.decodeIfPresent(String.self, forKey: .workingDir) ?? ""
+        composeFile = try c.decodeIfPresent(String.self, forKey: .composeFile) ?? ""
+        content = try c.decodeIfPresent(String.self, forKey: .content) ?? ""
+        envPath = try c.decodeIfPresent(String.self, forKey: .envPath) ?? ""
+        envExists = try c.decodeIfPresent(Bool.self, forKey: .envExists) ?? false
+        envContent = try c.decodeIfPresent(String.self, forKey: .envContent) ?? ""
+    }
+}
+
+struct DockerComposeValidateRequest: Encodable {
+    let workingDir: String
+    let composeFile: String
+    let content: String
+    let envContent: String
+    let includeEnv: Bool
+}
+
+struct DockerComposeValidateResult: Codable, Equatable {
+    var valid: Bool = false
+    var message: String = ""
+    var output: String = ""
+
+    enum CodingKeys: String, CodingKey { case valid, message, output }
+
+    init(valid: Bool = false, message: String = "", output: String = "") {
+        self.valid = valid
+        self.message = message
+        self.output = output
+    }
+
+    init(from decoder: Decoder) throws {
+        let c = try decoder.container(keyedBy: CodingKeys.self)
+        valid = try c.decodeIfPresent(Bool.self, forKey: .valid) ?? false
+        message = try c.decodeIfPresent(String.self, forKey: .message) ?? ""
+        output = try c.decodeIfPresent(String.self, forKey: .output) ?? ""
+    }
+}
+
+struct DockerComposeSaveRequest: Encodable {
+    let projectName: String
+    let workingDir: String
+    let composeFile: String
+    let content: String
+    let envContent: String
+    let saveEnv: Bool
+    let applyUpdate: Bool
+    let pullBeforeUp: Bool
+    let removeOrphans: Bool
+}
+
+struct DockerComposeSaveResult: Codable, Equatable {
+    var ok: Bool = false
+    var validated: Bool = false
+    var saved: Bool = false
+    var applied: Bool = false
+    var backupFile: String = ""
+    var output: String = ""
+    var message: String = ""
+
+    enum CodingKeys: String, CodingKey {
+        case ok, validated, saved, applied, backupFile, output, message
+    }
+
+    init(from decoder: Decoder) throws {
+        let c = try decoder.container(keyedBy: CodingKeys.self)
+        ok = try c.decodeIfPresent(Bool.self, forKey: .ok) ?? false
+        validated = try c.decodeIfPresent(Bool.self, forKey: .validated) ?? false
+        saved = try c.decodeIfPresent(Bool.self, forKey: .saved) ?? false
+        applied = try c.decodeIfPresent(Bool.self, forKey: .applied) ?? false
+        backupFile = try c.decodeIfPresent(String.self, forKey: .backupFile) ?? ""
+        output = try c.decodeIfPresent(String.self, forKey: .output) ?? ""
+        message = try c.decodeIfPresent(String.self, forKey: .message) ?? ""
+    }
+}
+
 struct DockerOverviewResponse: Codable {
     var status: DockerConnectionStatus
     var hostInfo: DockerHostInfo

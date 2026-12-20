@@ -2,9 +2,11 @@ package dockerpilot
 
 import (
 	"context"
+	"encoding/base64"
 	"errors"
 	"fmt"
 	"path"
+	"regexp"
 	"sort"
 	"strings"
 	"time"
@@ -182,8 +184,47 @@ func normalizeComposeProjectName(raw string) string {
 	return s
 }
 
+var validComposeServiceName = regexp.MustCompile(`^[A-Za-z0-9][A-Za-z0-9._-]{0,127}$`)
+
 func shellQuote(s string) string {
 	return "'" + strings.ReplaceAll(s, "'", `'\''`) + "'"
+}
+
+func validateHostPath(p string) (string, error) {
+	cleaned := strings.TrimSpace(p)
+	if cleaned == "" {
+		return "", errors.New("路径不能为空")
+	}
+	if strings.ContainsAny(cleaned, "\x00\r\n") {
+		return "", errors.New("路径包含非法控制字符")
+	}
+	if !strings.HasPrefix(cleaned, "/") {
+		return "", errors.New("仅允许绝对路径（需以 / 开头）")
+	}
+	return path.Clean(cleaned), nil
+}
+
+func validateComposeFilePath(p string) (string, error) {
+	cleaned, err := validateHostPath(p)
+	if err != nil {
+		return "", err
+	}
+	lower := strings.ToLower(path.Base(cleaned))
+	if !strings.HasSuffix(lower, ".yml") && !strings.HasSuffix(lower, ".yaml") {
+		return "", errors.New("仅允许读写 .yml / .yaml 类型的 Compose 文件")
+	}
+	return cleaned, nil
+}
+
+func validateComposeService(svc string) (string, error) {
+	trimmed := strings.TrimSpace(svc)
+	if trimmed == "" {
+		return "", nil
+	}
+	if !validComposeServiceName.MatchString(trimmed) {
+		return "", fmt.Errorf("非法的 Compose 服务名: %q", trimmed)
+	}
+	return trimmed, nil
 }
 
 func (m *Manager) runSSHCommand(ctx context.Context, tr *sessionTransport, cmd string) (string, error) {
@@ -433,7 +474,14 @@ func recomputeComposeCounters(p *ComposeProjectSummary) {
 func (m *Manager) scanComposeFilesViaSSH(ctx context.Context, tr *sessionTransport, roots []string) (map[string]string, error) {
 	var quotedRoots []string
 	for _, r := range roots {
-		quotedRoots = append(quotedRoots, shellQuote(r))
+		validRoot, err := validateHostPath(r)
+		if err != nil {
+			continue
+		}
+		quotedRoots = append(quotedRoots, shellQuote(validRoot))
+	}
+	if len(quotedRoots) == 0 {
+		return map[string]string{}, nil
 	}
 
 	// Single POSIX shell command: find compose files up to depth 3 in existing roots and emit delimited contents.
@@ -495,34 +543,44 @@ func (m *Manager) RunComposeAction(ctx context.Context, req ComposeActionRequest
 
 	workDir := strings.TrimSpace(req.WorkingDir)
 	composeFile := strings.TrimSpace(req.ComposeFile)
+	if composeFile != "" {
+		composeFile, err = validateComposeFilePath(composeFile)
+		if err != nil {
+			return ComposeActionResult{}, err
+		}
+	}
 	if workDir == "" && composeFile != "" {
 		workDir = path.Dir(composeFile)
 	}
-	if workDir == "" {
-		return ComposeActionResult{}, errors.New("缺少 Compose 项目目录路径")
+	workDir, err = validateHostPath(workDir)
+	if err != nil {
+		return ComposeActionResult{}, errors.New("Compose 项目目录路径无效: " + err.Error())
 	}
 
 	action := strings.ToLower(strings.TrimSpace(req.Action))
-	svc := strings.TrimSpace(req.Service)
+	svc, err := validateComposeService(req.Service)
+	if err != nil {
+		return ComposeActionResult{}, err
+	}
 
 	var subCmd string
 	switch action {
 	case "up":
 		subCmd = "up -d"
 		if svc != "" {
-			subCmd += " " + shellQuote(svc)
+			subCmd += " -- " + shellQuote(svc)
 		}
 	case "down":
 		subCmd = "down"
 	case "restart":
 		subCmd = "restart"
 		if svc != "" {
-			subCmd += " " + shellQuote(svc)
+			subCmd += " -- " + shellQuote(svc)
 		}
 	case "pull":
 		subCmd = "pull"
 		if svc != "" {
-			subCmd += " " + shellQuote(svc)
+			subCmd += " -- " + shellQuote(svc)
 		}
 	default:
 		return ComposeActionResult{}, fmt.Errorf("不支持的 Compose 操作: %s", req.Action)
@@ -534,7 +592,7 @@ func (m *Manager) RunComposeAction(ctx context.Context, req ComposeActionRequest
 	}
 
 	fullCmd := fmt.Sprintf(
-		`cd %s && if docker compose version >/dev/null 2>&1; then docker compose %s%s; elif command -v docker-compose >/dev/null 2>&1; then docker-compose %s%s; else echo "未找到 docker compose 或 docker-compose 命令" >&2; exit 127; fi`,
+		`cd -- %s && if docker compose version >/dev/null 2>&1; then docker compose %s%s; elif command -v docker-compose >/dev/null 2>&1; then docker-compose %s%s; else echo "未找到 docker compose 或 docker-compose 命令" >&2; exit 127; fi`,
 		shellQuote(workDir), fileFlag, subCmd, fileFlag, subCmd,
 	)
 
@@ -568,6 +626,382 @@ func (m *Manager) RunComposeAction(ctx context.Context, req ComposeActionRequest
 		OK:      true,
 		Output:  trimmedOut,
 		Message: fmt.Sprintf("已执行 %s (%s)", action, targetLabel),
+	}, nil
+}
+
+const (
+	composeReadYamlMarker = "===OMNIDECK_YAML_B64==="
+	composeReadEnvMarker  = "===OMNIDECK_ENV_B64==="
+	composeReadEnvExists  = "===OMNIDECK_ENV_EXISTS==="
+)
+
+// ReadComposeFile loads a host Compose file and its sibling .env file safely over SSH.
+func (m *Manager) ReadComposeFile(ctx context.Context, req ComposeFileRequest) (ComposeFileResponse, error) {
+	tr, err := m.getActiveTransport()
+	if err != nil {
+		return ComposeFileResponse{}, err
+	}
+	if tr.cfg.Mode != "ssh_socket" {
+		return ComposeFileResponse{}, errors.New("在线编辑 Compose 文件需要宿主机使用「SSH 隧道 (docker.sock)」连接模式")
+	}
+	composeFile, err := validateComposeFilePath(req.ComposeFile)
+	if err != nil {
+		return ComposeFileResponse{}, err
+	}
+	workDir := strings.TrimSpace(req.WorkingDir)
+	if workDir == "" {
+		workDir = path.Dir(composeFile)
+	}
+	workDir, err = validateHostPath(workDir)
+	if err != nil {
+		return ComposeFileResponse{}, err
+	}
+	envPath := path.Join(workDir, ".env")
+
+	script := fmt.Sprintf(`if [ ! -f %s ]; then
+  printf '文件不存在: %%s\n' %s >&2
+  exit 2
+fi
+echo '%s'
+base64 %s | tr -d '\r\n'
+echo ''
+if [ -f %s ]; then
+  echo '%s1'
+  echo '%s'
+  base64 %s | tr -d '\r\n'
+  echo ''
+else
+  echo '%s0'
+fi`,
+		shellQuote(composeFile), shellQuote(composeFile),
+		composeReadYamlMarker, shellQuote(composeFile),
+		shellQuote(envPath), composeReadEnvExists, composeReadEnvMarker, shellQuote(envPath),
+		composeReadEnvExists,
+	)
+
+	execCtx, cancel := context.WithTimeout(ctx, 15*time.Second)
+	defer cancel()
+
+	out, runErr := m.runSSHCommand(execCtx, tr, script)
+	if runErr != nil {
+		msg := strings.TrimSpace(out)
+		if msg == "" {
+			msg = runErr.Error()
+		}
+		return ComposeFileResponse{}, fmt.Errorf("读取 Compose 文件失败: %s", msg)
+	}
+
+	yamlContent, envExists, envContent, parseErr := parseReadComposeResponse(out)
+	if parseErr != nil {
+		return ComposeFileResponse{}, parseErr
+	}
+
+	return ComposeFileResponse{
+		WorkingDir:  workDir,
+		ComposeFile: composeFile,
+		Content:     yamlContent,
+		EnvPath:     envPath,
+		EnvExists:   envExists,
+		EnvContent:  envContent,
+	}, nil
+}
+
+func parseReadComposeResponse(out string) (yamlContent string, envExists bool, envContent string, err error) {
+	out = strings.ReplaceAll(out, "\r\n", "\n")
+	lines := strings.Split(out, "\n")
+
+	var yamlB64, envB64 string
+	mode := ""
+	for _, line := range lines {
+		switch {
+		case line == composeReadYamlMarker:
+			mode = "yaml"
+			continue
+		case line == composeReadEnvMarker:
+			mode = "env"
+			continue
+		case strings.HasPrefix(line, composeReadEnvExists):
+			mode = ""
+			envExists = strings.TrimSpace(strings.TrimPrefix(line, composeReadEnvExists)) == "1"
+			continue
+		}
+		if mode == "yaml" {
+			yamlB64 += strings.TrimSpace(line)
+		} else if mode == "env" {
+			envB64 += strings.TrimSpace(line)
+		}
+	}
+
+	if yamlB64 != "" {
+		decoded, decErr := base64.StdEncoding.DecodeString(yamlB64)
+		if decErr != nil {
+			return "", false, "", fmt.Errorf("解码 Compose 文件失败: %w", decErr)
+		}
+		yamlContent = string(decoded)
+	}
+	if envExists && envB64 != "" {
+		if decoded, decErr := base64.StdEncoding.DecodeString(envB64); decErr == nil {
+			envContent = string(decoded)
+		}
+	}
+	return yamlContent, envExists, envContent, nil
+}
+
+// ValidateComposeFile validates draft Compose YAML (and optional draft .env) on the host
+// via `docker compose -f <tmp> config -q` without modifying the live file.
+func (m *Manager) ValidateComposeFile(ctx context.Context, req ComposeValidateRequest) (ComposeValidateResult, error) {
+	tr, err := m.getActiveTransport()
+	if err != nil {
+		return ComposeValidateResult{}, err
+	}
+	if tr.cfg.Mode != "ssh_socket" {
+		return ComposeValidateResult{}, errors.New("Compose 文件检测需要宿主机使用「SSH 隧道 (docker.sock)」连接模式")
+	}
+	if strings.TrimSpace(req.Content) == "" {
+		return ComposeValidateResult{Valid: false, Message: "Compose 文件内容不能为空"}, nil
+	}
+	composeFile := strings.TrimSpace(req.ComposeFile)
+	if composeFile != "" {
+		composeFile, err = validateComposeFilePath(composeFile)
+		if err != nil {
+			return ComposeValidateResult{}, err
+		}
+	}
+	workDir := strings.TrimSpace(req.WorkingDir)
+	if workDir == "" && composeFile != "" {
+		workDir = path.Dir(composeFile)
+	}
+	workDir, err = validateHostPath(workDir)
+	if err != nil {
+		return ComposeValidateResult{}, errors.New("Compose 项目目录路径无效: " + err.Error())
+	}
+
+	yamlB64 := base64.StdEncoding.EncodeToString([]byte(req.Content))
+	envSection := ""
+	envFlag := ""
+	if req.IncludeEnv {
+		envB64 := base64.StdEncoding.EncodeToString([]byte(req.EnvContent))
+		envSection = fmt.Sprintf(`TMP_ENV=%s/.omnidesk-validate-$$.env
+printf '%%s' %s | base64 -d > "$TMP_ENV"`, shellQuote(workDir), shellQuote(envB64))
+		envFlag = `--env-file "$TMP_ENV" `
+	}
+
+	script := fmt.Sprintf(`set -e
+TMP_YAML=%s/.omnidesk-validate-$$.yml
+TMP_ENV=""
+cleanup() { rm -f "$TMP_YAML" "$TMP_ENV" 2>/dev/null || true; }
+trap cleanup EXIT
+printf '%%s' %s | base64 -d > "$TMP_YAML"
+%s
+cd -- %s
+if docker compose version >/dev/null 2>&1; then
+  docker compose %s-f "$TMP_YAML" config -q
+elif command -v docker-compose >/dev/null 2>&1; then
+  docker-compose %s-f "$TMP_YAML" config -q
+else
+  echo "未找到 docker compose 或 docker-compose 命令" >&2
+  exit 127
+fi`,
+		shellQuote(workDir),
+		shellQuote(yamlB64),
+		envSection,
+		shellQuote(workDir),
+		envFlag,
+		envFlag,
+	)
+
+	execCtx, cancel := context.WithTimeout(ctx, 25*time.Second)
+	defer cancel()
+
+	out, runErr := m.runSSHCommand(execCtx, tr, script)
+	trimmed := strings.TrimSpace(out)
+	if len(trimmed) > 4096 {
+		trimmed = trimmed[len(trimmed)-4096:]
+	}
+
+	if runErr != nil {
+		msg := trimmed
+		if msg == "" {
+			msg = runErr.Error()
+		}
+		if m.logger != nil {
+			m.logger.Warn("docker", "compose validate failed (%s): %s", composeFile, msg)
+		}
+		return ComposeValidateResult{
+			Valid:   false,
+			Message: msg,
+			Output:  trimmed,
+		}, nil
+	}
+
+	return ComposeValidateResult{
+		Valid:   true,
+		Message: "检测通过：Compose 语法与结构有效",
+		Output:  trimmed,
+	}, nil
+}
+
+// SaveAndApplyComposeFile validates first, backs up existing files to .bak, writes atomically
+// preserving permissions, and optionally runs pull + up -d [--remove-orphans].
+func (m *Manager) SaveAndApplyComposeFile(ctx context.Context, req ComposeSaveRequest) (ComposeSaveResult, error) {
+	tr, err := m.getActiveTransport()
+	if err != nil {
+		return ComposeSaveResult{}, err
+	}
+	if tr.cfg.Mode != "ssh_socket" {
+		return ComposeSaveResult{}, errors.New("保存与更新 Compose 需要宿主机使用「SSH 隧道 (docker.sock)」连接模式")
+	}
+	composeFile, err := validateComposeFilePath(req.ComposeFile)
+	if err != nil {
+		return ComposeSaveResult{}, err
+	}
+	workDir := strings.TrimSpace(req.WorkingDir)
+	if workDir == "" {
+		workDir = path.Dir(composeFile)
+	}
+	workDir, err = validateHostPath(workDir)
+	if err != nil {
+		return ComposeSaveResult{}, err
+	}
+
+	// 1. Mandatory validation before touching live files.
+	valRes, valErr := m.ValidateComposeFile(ctx, ComposeValidateRequest{
+		WorkingDir:  workDir,
+		ComposeFile: composeFile,
+		Content:     req.Content,
+		EnvContent:  req.EnvContent,
+		IncludeEnv:  req.SaveEnv,
+	})
+	if valErr != nil {
+		return ComposeSaveResult{OK: false, Validated: false, Message: valErr.Error()}, valErr
+	}
+	if !valRes.Valid {
+		return ComposeSaveResult{
+			OK:        false,
+			Validated: false,
+			Output:    valRes.Output,
+			Message:   "校验未通过，未保存文件：\n" + valRes.Message,
+		}, fmt.Errorf("校验未通过: %s", valRes.Message)
+	}
+
+	// 2. Backup (.bak) and write files preserving existing inode permissions.
+	yamlB64 := base64.StdEncoding.EncodeToString([]byte(req.Content))
+	backupFile := composeFile + ".bak"
+	envWriteBlock := ""
+	if req.SaveEnv {
+		envPath := path.Join(workDir, ".env")
+		envB64 := base64.StdEncoding.EncodeToString([]byte(req.EnvContent))
+		envWriteBlock = fmt.Sprintf(`ENV_TARGET=%s
+TMP_ENV=%s/.omnidesk-save-$$.env
+printf '%%s' %s | base64 -d > "$TMP_ENV"
+if [ -f "$ENV_TARGET" ]; then cp -p "$ENV_TARGET" "${ENV_TARGET}.bak" 2>/dev/null || cp "$ENV_TARGET" "${ENV_TARGET}.bak"; fi
+cat "$TMP_ENV" > "$ENV_TARGET"`,
+			shellQuote(envPath), shellQuote(workDir), shellQuote(envB64))
+	}
+
+	saveScript := fmt.Sprintf(`set -e
+TARGET=%s
+TMP_YAML=%s/.omnidesk-save-$$.yml
+TMP_ENV=""
+cleanup() { rm -f "$TMP_YAML" "$TMP_ENV" 2>/dev/null || true; }
+trap cleanup EXIT
+printf '%%s' %s | base64 -d > "$TMP_YAML"
+if [ -f "$TARGET" ]; then cp -p "$TARGET" "${TARGET}.bak" 2>/dev/null || cp "$TARGET" "${TARGET}.bak"; fi
+cat "$TMP_YAML" > "$TARGET"
+%s`,
+		shellQuote(composeFile),
+		shellQuote(workDir),
+		shellQuote(yamlB64),
+		envWriteBlock,
+	)
+
+	saveCtx, saveCancel := context.WithTimeout(ctx, 20*time.Second)
+	saveOut, saveErr := m.runSSHCommand(saveCtx, tr, saveScript)
+	saveCancel()
+	if saveErr != nil {
+		msg := strings.TrimSpace(saveOut)
+		if msg == "" {
+			msg = saveErr.Error()
+		}
+		return ComposeSaveResult{
+			OK:        false,
+			Validated: true,
+			Saved:     false,
+			Output:    msg,
+			Message:   "写入 Compose 文件失败: " + msg,
+		}, fmt.Errorf("写入 Compose 文件失败: %s", msg)
+	}
+
+	if m.logger != nil {
+		m.logger.Info("docker", "saved compose file %s (backup=%s, saveEnv=%v)", composeFile, backupFile, req.SaveEnv)
+	}
+
+	if !req.ApplyUpdate {
+		return ComposeSaveResult{
+			OK:         true,
+			Validated:  true,
+			Saved:      true,
+			Applied:    false,
+			BackupFile: backupFile,
+			Message:    "已通过检测并保存（原文件已备份为 .bak）",
+		}, nil
+	}
+
+	// 3. Apply container updates (optional pull + up -d [--remove-orphans]).
+	upFlags := "up -d"
+	if req.RemoveOrphans {
+		upFlags += " --remove-orphans"
+	}
+	fileFlag := "-f " + shellQuote(composeFile)
+	var applyChain string
+	if req.PullBeforeUp {
+		applyChain = fmt.Sprintf(`$DC %s pull && $DC %s %s`, fileFlag, fileFlag, upFlags)
+	} else {
+		applyChain = fmt.Sprintf(`$DC %s %s`, fileFlag, upFlags)
+	}
+
+	applyScript := fmt.Sprintf(`cd -- %s && if docker compose version >/dev/null 2>&1; then DC="docker compose"; elif command -v docker-compose >/dev/null 2>&1; then DC="docker-compose"; else echo "未找到 docker compose 或 docker-compose 命令" >&2; exit 127; fi; %s`,
+		shellQuote(workDir), applyChain)
+
+	applyCtx, applyCancel := context.WithTimeout(ctx, 4*time.Minute)
+	applyOut, applyErr := m.runSSHCommand(applyCtx, tr, applyScript)
+	applyCancel()
+
+	trimmedApply := strings.TrimSpace(applyOut)
+	if len(trimmedApply) > 4096 {
+		trimmedApply = trimmedApply[len(trimmedApply)-4096:]
+	}
+
+	if applyErr != nil {
+		msg := trimmedApply
+		if msg == "" {
+			msg = applyErr.Error()
+		}
+		if m.logger != nil {
+			m.logger.Warn("docker", "compose apply failed (%s): %s", req.ProjectName, msg)
+		}
+		return ComposeSaveResult{
+			OK:         false,
+			Validated:  true,
+			Saved:      true,
+			Applied:    false,
+			BackupFile: backupFile,
+			Output:     trimmedApply,
+			Message:    "文件已保存，但更新容器失败: " + msg,
+		}, fmt.Errorf("文件已保存，但更新容器失败: %s", msg)
+	}
+
+	if m.logger != nil {
+		m.logger.Info("docker", "compose saved and applied project=%s pull=%v removeOrphans=%v", req.ProjectName, req.PullBeforeUp, req.RemoveOrphans)
+	}
+	return ComposeSaveResult{
+		OK:         true,
+		Validated:  true,
+		Saved:      true,
+		Applied:    true,
+		BackupFile: backupFile,
+		Output:     trimmedApply,
+		Message:    fmt.Sprintf("已保存并更新 Compose 项目（%s）", req.ProjectName),
 	}, nil
 }
 

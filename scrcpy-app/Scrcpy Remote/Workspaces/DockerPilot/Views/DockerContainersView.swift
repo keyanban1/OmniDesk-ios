@@ -36,6 +36,7 @@ struct DockerContainersView: View {
     @State private var logsSheetContainer: DockerContainerSummary? = nil
     @State private var execSheetContainer: DockerContainerSummary? = nil
     @State private var showCreateSheet: Bool = false
+    @State private var editingComposeProject: DockerComposeProjectSummary? = nil
 
     private var allComposeProjectNames: [String] {
         var names = Set<String>()
@@ -303,6 +304,10 @@ struct DockerContainersView: View {
                 DockerCreateContainerView()
                     .environmentObject(store)
             }
+            .sheet(item: $editingComposeProject) { proj in
+                DockerComposeEditorView(project: proj)
+                    .environmentObject(store)
+            }
             .sheet(item: $logsSheetContainer) { c in
                 NavigationStack {
                     DockerContainerLogsView(container: c, isModal: true)
@@ -361,6 +366,12 @@ struct DockerContainersView: View {
                     ProgressView().controlSize(.mini)
                 } else {
                     Menu {
+                        if !proj.composeFile.isEmpty {
+                            Button {
+                                editingComposeProject = proj
+                            } label: { Label("编辑 Compose 文件", systemImage: "pencil.and.outline") }
+                            Divider()
+                        }
                         Button {
                             Task { await store.runComposeAction(project: proj, action: "up") }
                         } label: { Label("整栈启动 (up -d)", systemImage: "play.fill") }
