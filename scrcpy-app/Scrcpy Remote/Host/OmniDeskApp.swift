@@ -104,6 +104,9 @@ struct OmniDeskApp: App {
                     if workspaceManager.isMounted(.nodePilot) {
                         pveAppState.handleDidEnterBackground()
                     }
+                    if workspaceManager.isMounted(.dockerPilot) {
+                        dockerPilotStore.handleDidEnterBackground()
+                    }
                 case .active:
                     syncUnifiedAppearance()
                     unifiedLogStore.syncOnForeground()

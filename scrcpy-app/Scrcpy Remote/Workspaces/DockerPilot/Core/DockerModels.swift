@@ -558,6 +558,65 @@ struct DockerRetagImageResult: Codable {
     }
 }
 
+struct DockerBindMountSummary: Codable, Identifiable, Equatable {
+    var id: String { "\(source)->\(destination)-\(rw)" }
+    var source: String
+    var destination: String
+    var rw: Bool
+    var containers: [String]
+
+    enum CodingKeys: String, CodingKey {
+        case source, destination, rw, containers
+    }
+
+    init(from decoder: Decoder) throws {
+        let c = try decoder.container(keyedBy: CodingKeys.self)
+        source = try c.decodeIfPresent(String.self, forKey: .source) ?? ""
+        destination = try c.decodeIfPresent(String.self, forKey: .destination) ?? ""
+        rw = try c.decodeIfPresent(Bool.self, forKey: .rw) ?? true
+        containers = try c.decodeIfPresent([String].self, forKey: .containers) ?? []
+    }
+}
+
+struct DockerDaemonActionRequest: Encodable {
+    let action: String
+}
+
+struct DockerDaemonActionResult: Codable {
+    var ok: Bool = false
+    var action: String = ""
+    var output: String = ""
+    var message: String = ""
+
+    enum CodingKeys: String, CodingKey {
+        case ok, action, output, message
+    }
+
+    init(from decoder: Decoder) throws {
+        let c = try decoder.container(keyedBy: CodingKeys.self)
+        ok = try c.decodeIfPresent(Bool.self, forKey: .ok) ?? false
+        action = try c.decodeIfPresent(String.self, forKey: .action) ?? ""
+        output = try c.decodeIfPresent(String.self, forKey: .output) ?? ""
+        message = try c.decodeIfPresent(String.self, forKey: .message) ?? ""
+    }
+}
+
+enum DockerComposeFilterMode: Equatable, Hashable {
+    case all
+    case composeOnly
+    case excludeCompose
+    case project(String)
+
+    var displayLabel: String {
+        switch self {
+        case .all: return "全部容器"
+        case .composeOnly: return "仅 Compose 项目"
+        case .excludeCompose: return "不含 Compose"
+        case .project(let name): return "项目：\(name)"
+        }
+    }
+}
+
 struct DockerContainerStats: Codable, Equatable {
     var containerId: String = ""
     var cpuPercent: Double = 0

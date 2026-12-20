@@ -5,6 +5,7 @@
 //  Central @MainActor state store & Go bridge client for the DockerPilot workspace.
 //
 
+import Combine
 import Foundation
 import SwiftUI
 
@@ -20,17 +21,24 @@ final class DockerPilotStore: ObservableObject {
     @Published var composeProjects: [DockerComposeProjectSummary] = []
     @Published var images: [DockerImageSummary] = []
     @Published var volumes: [DockerVolumeSummary] = []
+    @Published var bindMounts: [DockerBindMountSummary] = []
     @Published var networks: [DockerNetworkSummary] = []
+
+    @Published var composeFilter: DockerComposeFilterMode = .all
 
     @Published var isLoadingOverview: Bool = false
     @Published var isLoadingResources: Bool = false
     @Published var isApplyingHost: Bool = false
+    @Published var isDaemonBusy: Bool = false
     @Published var busyComposeKey: String? = nil
     @Published var errorMessage: String? = nil
     @Published var actionNotice: String? = nil
     @Published var lastUpdated: Date? = nil
 
     private var hasBootstrapped: Bool = false
+    private var tsSyncCancellable: AnyCancellable?
+    private var lastTailscaleRunning: Bool = false
+    private var pendingRefreshAfterTailscale: Bool = false
 
     private enum Keys {
         static let hosts = "omnidesk.dockerpilot.hosts_v1"
@@ -49,6 +57,34 @@ final class DockerPilotStore: ObservableObject {
         let savedActive = ud.string(forKey: Keys.activeHostId) ?? loadedHosts.first?.id ?? ""
         self.hosts = loadedHosts
         self.activeHostId = savedActive
+        self.lastTailscaleRunning = UnifiedTailscaleStore.shared.isRunning
+
+        tsSyncCancellable = UnifiedTailscaleStore.shared.$status
+            .receive(on: DispatchQueue.main)
+            .sink { [weak self] newStatus in
+                Task { @MainActor [weak self] in
+                    await self?.handleTailscaleStatusUpdate(newStatus)
+                }
+            }
+    }
+
+    private func handleTailscaleStatusUpdate(_ newStatus: TsStatus) async {
+        let nowRunning = newStatus.isRunning
+        let becameOnline = nowRunning && !lastTailscaleRunning
+        lastTailscaleRunning = nowRunning
+
+        guard nowRunning else { return }
+        guard activeHost != nil, !isApplyingHost else { return }
+
+        if becameOnline || pendingRefreshAfterTailscale || !status.connected {
+            pendingRefreshAfterTailscale = false
+            AppLogger.shared.info("docker", "Tailscale is online; refreshing DockerPilot active host")
+            let _: [String: Bool]? = try? await BridgeClient.shared.requestRawJSON(
+                method: "POST",
+                path: "/_bridge/docker/reset"
+            )
+            await connectActiveHost(silentIfTailscaleConnecting: false)
+        }
     }
 
     var activeHost: DockerHostProfile? {
@@ -142,6 +178,12 @@ final class DockerPilotStore: ObservableObject {
         }
     }
 
+    func handleDidEnterBackground() {
+        if activeHost != nil {
+            pendingRefreshAfterTailscale = true
+        }
+    }
+
     func handleForegroundResume() async {
         guard activeHost != nil else { return }
         try? BridgeClient.shared.ensureRunning()
@@ -150,6 +192,13 @@ final class DockerPilotStore: ObservableObject {
             method: "POST",
             path: "/_bridge/docker/reset"
         )
+        if shouldSuppressTransientTailscaleError {
+            pendingRefreshAfterTailscale = true
+            errorMessage = nil
+            AppLogger.shared.info("docker", "Tailscale reconnecting on foreground resume; deferring DockerPilot refresh until online")
+            return
+        }
+        pendingRefreshAfterTailscale = false
         await connectActiveHost(silentIfTailscaleConnecting: true)
     }
 
@@ -183,7 +232,9 @@ final class DockerPilotStore: ObservableObject {
             composeProjects = []
             images = []
             volumes = []
+            bindMounts = []
             networks = []
+            composeFilter = .all
             status = DockerConnectionStatus()
             errorMessage = nil
         }
@@ -247,9 +298,11 @@ final class DockerPilotStore: ObservableObject {
             self.status = st
             if st.connected {
                 self.errorMessage = nil
+                self.pendingRefreshAfterTailscale = false
                 await refreshOverview()
             } else if !st.lastError.isEmpty {
                 if silentIfTailscaleConnecting && shouldSuppressTransientTailscaleError {
+                    self.pendingRefreshAfterTailscale = true
                     self.errorMessage = nil
                 } else {
                     self.errorMessage = st.lastError
@@ -257,7 +310,9 @@ final class DockerPilotStore: ObservableObject {
             }
         } catch {
             AppLogger.shared.error("docker", "Configure host \(host.name) failed: \(error.localizedDescription)")
-            if !(silentIfTailscaleConnecting && shouldSuppressTransientTailscaleError) {
+            if silentIfTailscaleConnecting && shouldSuppressTransientTailscaleError {
+                self.pendingRefreshAfterTailscale = true
+            } else {
                 self.errorMessage = error.localizedDescription
             }
         }
@@ -361,6 +416,31 @@ final class DockerPilotStore: ObservableObject {
         }
     }
 
+    func runDaemonAction(_ action: String) async {
+        isDaemonBusy = true
+        defer { isDaemonBusy = false }
+
+        do {
+            try BridgeClient.shared.ensureRunning()
+            let res: DockerDaemonActionResult = try await BridgeClient.shared.requestEncodableJSON(
+                method: "POST",
+                path: "/_bridge/docker/daemon/action",
+                body: DockerDaemonActionRequest(action: action),
+                timeoutSeconds: 95
+            )
+            flashNotice(res.message.isEmpty ? "Docker 服务 \(action) 完成" : res.message)
+            if action == "restart" {
+                try? await Task.sleep(nanoseconds: 1_500_000_000)
+                await connectActiveHost()
+            } else {
+                await refreshOverview()
+            }
+        } catch {
+            AppLogger.shared.error("docker", "Daemon \(action) failed: \(error.localizedDescription)")
+            errorMessage = error.localizedDescription
+        }
+    }
+
     func inspectContainer(id: String) async throws -> DockerContainerDetail {
         let escaped = id.addingPercentEncoding(withAllowedCharacters: .urlPathAllowed) ?? id
         return try await BridgeClient.shared.requestRawJSON(
@@ -395,7 +475,18 @@ final class DockerPilotStore: ObservableObject {
         defer { isLoadingResources = false }
 
         struct ImagesResp: Decodable { let images: [DockerImageSummary] }
-        struct VolumesResp: Decodable { let volumes: [DockerVolumeSummary] }
+        struct VolumesResp: Decodable {
+            let volumes: [DockerVolumeSummary]
+            let bindMounts: [DockerBindMountSummary]
+
+            enum CodingKeys: String, CodingKey { case volumes, bindMounts }
+
+            init(from decoder: Decoder) throws {
+                let c = try decoder.container(keyedBy: CodingKeys.self)
+                volumes = try c.decodeIfPresent([DockerVolumeSummary].self, forKey: .volumes) ?? []
+                bindMounts = try c.decodeIfPresent([DockerBindMountSummary].self, forKey: .bindMounts) ?? []
+            }
+        }
         struct NetworksResp: Decodable { let networks: [DockerNetworkSummary] }
 
         do {
@@ -403,19 +494,46 @@ final class DockerPilotStore: ObservableObject {
             if !status.configured {
                 await connectActiveHost()
             }
-            async let imgsReq: ImagesResp = BridgeClient.shared.requestRawJSON(method: "GET", path: "/_bridge/docker/images")
-            async let volsReq: VolumesResp = BridgeClient.shared.requestRawJSON(method: "GET", path: "/_bridge/docker/volumes")
-            async let netsReq: NetworksResp = BridgeClient.shared.requestRawJSON(method: "GET", path: "/_bridge/docker/networks")
-            let (i, v, n) = try await (imgsReq, volsReq, netsReq)
-            self.images = i.images
-            self.volumes = v.volumes
-            self.networks = n.networks
-            self.errorMessage = nil
         } catch {
-            AppLogger.shared.error("docker", "Resources refresh failed: \(error.localizedDescription)")
             if !shouldSuppressTransientTailscaleError {
                 self.errorMessage = error.localizedDescription
             }
+            return
+        }
+
+        var firstError: String? = nil
+
+        do {
+            let i: ImagesResp = try await BridgeClient.shared.requestRawJSON(method: "GET", path: "/_bridge/docker/images")
+            self.images = i.images
+        } catch {
+            AppLogger.shared.error("docker", "Images refresh failed: \(error.localizedDescription)")
+            firstError = firstError ?? error.localizedDescription
+        }
+
+        do {
+            let v: VolumesResp = try await BridgeClient.shared.requestRawJSON(method: "GET", path: "/_bridge/docker/volumes")
+            self.volumes = v.volumes
+            self.bindMounts = v.bindMounts
+        } catch {
+            AppLogger.shared.error("docker", "Volumes refresh failed: \(error.localizedDescription)")
+            firstError = firstError ?? error.localizedDescription
+        }
+
+        do {
+            let n: NetworksResp = try await BridgeClient.shared.requestRawJSON(method: "GET", path: "/_bridge/docker/networks")
+            self.networks = n.networks
+        } catch {
+            AppLogger.shared.error("docker", "Networks refresh failed: \(error.localizedDescription)")
+            firstError = firstError ?? error.localizedDescription
+        }
+
+        if let err = firstError {
+            if !shouldSuppressTransientTailscaleError {
+                self.errorMessage = err
+            }
+        } else {
+            self.errorMessage = nil
         }
     }
 

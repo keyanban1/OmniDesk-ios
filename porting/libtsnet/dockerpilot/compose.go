@@ -570,3 +570,87 @@ func (m *Manager) RunComposeAction(ctx context.Context, req ComposeActionRequest
 		Message: fmt.Sprintf("已执行 %s (%s)", action, targetLabel),
 	}, nil
 }
+
+// RunDaemonAction reloads or restarts the Docker daemon on the target host over SSH.
+func (m *Manager) RunDaemonAction(ctx context.Context, action string) (DaemonActionResult, error) {
+	tr, err := m.getActiveTransport()
+	if err != nil {
+		return DaemonActionResult{}, err
+	}
+	if tr.cfg.Mode != "ssh_socket" {
+		return DaemonActionResult{}, errors.New("Docker 服务 Reload / Restart 需要宿主机使用「SSH 隧道 (docker.sock)」连接模式")
+	}
+
+	act := strings.ToLower(strings.TrimSpace(action))
+	var cmd string
+	switch act {
+	case "reload":
+		cmd = `SUDO=""; if [ "$(id -u)" -ne 0 ] && command -v sudo >/dev/null 2>&1; then SUDO="sudo -n"; fi
+if command -v systemctl >/dev/null 2>&1; then
+  $SUDO systemctl reload docker
+elif command -v service >/dev/null 2>&1; then
+  $SUDO service docker reload
+elif command -v rc-service >/dev/null 2>&1; then
+  $SUDO rc-service docker reload
+elif command -v pidof >/dev/null 2>&1 && [ -n "$(pidof dockerd)" ]; then
+  $SUDO kill -HUP $(pidof dockerd)
+else
+  echo "未找到支持的 Docker 服务管理命令 (systemctl/service/rc-service)" >&2
+  exit 127
+fi`
+	case "restart":
+		cmd = `SUDO=""; if [ "$(id -u)" -ne 0 ] && command -v sudo >/dev/null 2>&1; then SUDO="sudo -n"; fi
+if command -v systemctl >/dev/null 2>&1; then
+  $SUDO systemctl restart docker
+elif command -v service >/dev/null 2>&1; then
+  $SUDO service docker restart
+elif command -v rc-service >/dev/null 2>&1; then
+  $SUDO rc-service docker restart
+elif command -v synosystemctl >/dev/null 2>&1; then
+  $SUDO synosystemctl restart pkgctl-Docker
+else
+  echo "未找到支持的 Docker 服务管理命令 (systemctl/service/rc-service)" >&2
+  exit 127
+fi`
+	default:
+		return DaemonActionResult{}, fmt.Errorf("不支持的 Docker 服务操作: %s（仅支持 reload / restart）", action)
+	}
+
+	execCtx, cancel := context.WithTimeout(ctx, 90*time.Second)
+	defer cancel()
+
+	output, runErr := m.runSSHCommand(execCtx, tr, cmd)
+	trimmedOut := strings.TrimSpace(output)
+	if len(trimmedOut) > 2048 {
+		trimmedOut = trimmedOut[len(trimmedOut)-2048:]
+	}
+
+	if runErr != nil {
+		if m.logger != nil {
+			m.logger.Warn("docker", "daemon action=%s failed: %v (%s)", act, runErr, trimmedOut)
+		}
+		if trimmedOut != "" {
+			return DaemonActionResult{OK: false, Action: act, Output: trimmedOut, Message: trimmedOut}, fmt.Errorf("Docker 服务 %s 失败: %s", act, trimmedOut)
+		}
+		return DaemonActionResult{OK: false, Action: act, Message: runErr.Error()}, fmt.Errorf("Docker 服务 %s 失败: %w", act, runErr)
+	}
+
+	if act == "restart" {
+		// Drop cached HTTP/Unix connections because dockerd recreated /var/run/docker.sock.
+		tr.close()
+	}
+
+	if m.logger != nil {
+		m.logger.Info("docker", "daemon action=%s succeeded", act)
+	}
+	msg := "Docker 服务配置已重载 (reload)"
+	if act == "restart" {
+		msg = "Docker 服务已重启 (restart)"
+	}
+	return DaemonActionResult{
+		OK:      true,
+		Action:  act,
+		Output:  trimmedOut,
+		Message: msg,
+	}, nil
+}

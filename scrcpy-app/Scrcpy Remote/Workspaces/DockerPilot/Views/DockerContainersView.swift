@@ -37,9 +37,33 @@ struct DockerContainersView: View {
     @State private var execSheetContainer: DockerContainerSummary? = nil
     @State private var showCreateSheet: Bool = false
 
+    private var allComposeProjectNames: [String] {
+        var names = Set<String>()
+        for p in store.composeProjects where !p.projectName.isEmpty {
+            names.insert(p.projectName)
+        }
+        for c in store.containers where !c.composeProject.isEmpty {
+            names.insert(c.composeProject)
+        }
+        return names.sorted { $0.localizedCaseInsensitiveCompare($1) == .orderedAscending }
+    }
+
     private var filteredContainers: [DockerContainerSummary] {
         let q = searchText.trimmingCharacters(in: .whitespacesAndNewlines).lowercased()
         return store.containers.filter { c in
+            // Compose scope filter
+            switch store.composeFilter {
+            case .all:
+                break
+            case .composeOnly:
+                if c.composeProject.isEmpty { return false }
+            case .excludeCompose:
+                if !c.composeProject.isEmpty { return false }
+            case .project(let targetName):
+                if c.composeProject.lowercased() != targetName.lowercased() { return false }
+            }
+
+            // Status filter
             switch filter {
             case .all: break
             case .running: if !c.isRunning { return false }
@@ -58,19 +82,34 @@ struct DockerContainersView: View {
     }
 
     private var groupedBlocks: [ComposeGroupBlock] {
+        let q = searchText.trimmingCharacters(in: .whitespacesAndNewlines).lowercased()
+        let showMissingForFilter = (filter == .all || filter == .stopped)
+            && store.composeFilter != .excludeCompose
+
         if !groupByCompose {
+            // Even in flat list mode, when filtering a specific Compose project, show its unstarted services too.
+            var extraMissing: [DockerComposeServiceSummary] = []
+            var matchedProj: DockerComposeProjectSummary? = nil
+            if case .project(let targetName) = store.composeFilter, showMissingForFilter {
+                if let proj = store.composeProjects.first(where: { $0.projectName.lowercased() == targetName.lowercased() }) {
+                    matchedProj = proj
+                    extraMissing = proj.services.filter { svc in
+                        guard svc.isNotCreated else { return false }
+                        if q.isEmpty { return true }
+                        return svc.serviceName.lowercased().contains(q) || svc.image.lowercased().contains(q)
+                    }
+                }
+            }
+            if filteredContainers.isEmpty && extraMissing.isEmpty { return [] }
             return [
                 ComposeGroupBlock(
-                    title: "全部容器",
-                    project: nil,
+                    title: store.composeFilter.displayLabel,
+                    project: matchedProj,
                     containers: filteredContainers,
-                    unstartedServices: []
+                    unstartedServices: extraMissing
                 )
             ]
         }
-
-        let q = searchText.trimmingCharacters(in: .whitespacesAndNewlines).lowercased()
-        let showMissingForFilter = (filter == .all || filter == .stopped)
 
         var projectsByLower: [String: DockerComposeProjectSummary] = [:]
         for p in store.composeProjects {
@@ -90,8 +129,18 @@ struct DockerContainersView: View {
 
         var allProjectKeys = Set(containersByProject.keys)
         if showMissingForFilter {
-            for p in store.composeProjects {
-                allProjectKeys.insert(p.projectName.lowercased())
+            switch store.composeFilter {
+            case .all, .composeOnly:
+                for p in store.composeProjects {
+                    allProjectKeys.insert(p.projectName.lowercased())
+                }
+            case .project(let targetName):
+                let targetLower = targetName.lowercased()
+                if projectsByLower[targetLower] != nil {
+                    allProjectKeys.insert(targetLower)
+                }
+            case .excludeCompose:
+                break
             }
         }
 
@@ -337,25 +386,108 @@ struct DockerContainersView: View {
     }
 
     private var filterHeaderCard: some View {
-        HStack(spacing: 6) {
-            ForEach(StatusFilter.allCases) { item in
-                let active = filter == item
-                Button {
-                    filter = item
-                } label: {
-                    Text(item.rawValue)
-                        .font(.caption.weight(.semibold))
-                        .foregroundStyle(active ? Color.white : Color.primary)
-                        .padding(.horizontal, 11)
-                        .padding(.vertical, 6)
-                        .background(active ? Color.cyan : AppTheme.cardElevated, in: Capsule())
+        VStack(alignment: .leading, spacing: 10) {
+            HStack(spacing: 6) {
+                ForEach(StatusFilter.allCases) { item in
+                    let active = filter == item
+                    Button {
+                        filter = item
+                    } label: {
+                        Text(item.rawValue)
+                            .font(.caption.weight(.semibold))
+                            .foregroundStyle(active ? Color.white : Color.primary)
+                            .padding(.horizontal, 11)
+                            .padding(.vertical, 6)
+                            .background(active ? Color.cyan : AppTheme.cardElevated, in: Capsule())
+                    }
+                    .buttonStyle(.plain)
                 }
-                .buttonStyle(.plain)
+                Spacer()
+                Text("\(totalVisibleItemsCount)")
+                    .font(.caption.bold().monospacedDigit())
+                    .foregroundStyle(Color.secondary)
             }
-            Spacer()
-            Text("\(totalVisibleItemsCount)")
-                .font(.caption.bold().monospacedDigit())
-                .foregroundStyle(Color.secondary)
+
+            Divider()
+
+            // Compose scope filter bar
+            HStack(spacing: 8) {
+                Menu {
+                    Button {
+                        store.composeFilter = .all
+                    } label: {
+                        HStack {
+                            Text("全部容器")
+                            if store.composeFilter == .all { Image(systemName: "checkmark") }
+                        }
+                    }
+                    Button {
+                        store.composeFilter = .composeOnly
+                    } label: {
+                        HStack {
+                            Text("仅 Compose 项目")
+                            if store.composeFilter == .composeOnly { Image(systemName: "checkmark") }
+                        }
+                    }
+                    Button {
+                        store.composeFilter = .excludeCompose
+                    } label: {
+                        HStack {
+                            Text("不含 Compose（仅独立容器）")
+                            if store.composeFilter == .excludeCompose { Image(systemName: "checkmark") }
+                        }
+                    }
+
+                    if !allComposeProjectNames.isEmpty {
+                        Divider()
+                        Section("按 Compose 项目栈筛选") {
+                            ForEach(allComposeProjectNames, id: \.self) { projName in
+                                Button {
+                                    store.composeFilter = .project(projName)
+                                } label: {
+                                    HStack {
+                                        Text(projName)
+                                        if store.composeFilter == .project(projName) {
+                                            Image(systemName: "checkmark")
+                                        }
+                                    }
+                                }
+                            }
+                        }
+                    }
+                } label: {
+                    HStack(spacing: 6) {
+                        Image(systemName: "line.3.horizontal.decrease.circle.fill")
+                            .foregroundStyle(store.composeFilter == .all ? Color.secondary : Color.cyan)
+                        Text("范围：\(store.composeFilter.displayLabel)")
+                            .font(.caption.weight(.semibold))
+                            .foregroundStyle(store.composeFilter == .all ? Color.primary : Color.cyan)
+                            .lineLimit(1)
+                        Image(systemName: "chevron.down")
+                            .font(.system(size: 9, weight: .bold))
+                            .foregroundStyle(Color.secondary)
+                    }
+                    .padding(.horizontal, 10)
+                    .padding(.vertical, 5.5)
+                    .background(
+                        store.composeFilter == .all ? AppTheme.cardElevated : Color.cyan.opacity(0.14),
+                        in: Capsule()
+                    )
+                }
+
+                Spacer()
+
+                if store.composeFilter != .all {
+                    Button {
+                        store.composeFilter = .all
+                    } label: {
+                        Label("显示全部", systemImage: "xmark.circle.fill")
+                            .font(.caption2.weight(.semibold))
+                            .foregroundStyle(Color.secondary)
+                    }
+                    .buttonStyle(.plain)
+                }
+            }
         }
         .pveCard()
     }

@@ -1548,6 +1548,85 @@ func (m *Manager) ListVolumes(ctx context.Context) ([]VolumeSummary, error) {
 	return out, nil
 }
 
+// ListBindMounts extracts host bind mounts across all containers from /containers/json?all=1.
+func (m *Manager) ListBindMounts(ctx context.Context) ([]BindMountSummary, error) {
+	tr, err := m.getActiveTransport()
+	if err != nil {
+		return nil, err
+	}
+	resp, err := m.doDockerRequest(ctx, tr, http.MethodGet, "/containers/json?all=1", nil, "")
+	if err != nil {
+		return nil, err
+	}
+	defer resp.Body.Close()
+
+	var rawList []struct {
+		Names  []string `json:"Names"`
+		Mounts []struct {
+			Type        string `json:"Type"`
+			Source      string `json:"Source"`
+			Destination string `json:"Destination"`
+			RW          bool   `json:"RW"`
+		} `json:"Mounts"`
+	}
+	if err := json.NewDecoder(resp.Body).Decode(&rawList); err != nil {
+		return nil, err
+	}
+
+	type key struct {
+		src, dst string
+		rw       bool
+	}
+	grouped := make(map[key]*BindMountSummary)
+	for _, c := range rawList {
+		cName := ""
+		if len(c.Names) > 0 {
+			cName = strings.TrimPrefix(c.Names[0], "/")
+		}
+		for _, mt := range c.Mounts {
+			if strings.ToLower(mt.Type) != "bind" || mt.Source == "" {
+				continue
+			}
+			k := key{src: mt.Source, dst: mt.Destination, rw: mt.RW}
+			entry, ok := grouped[k]
+			if !ok {
+				entry = &BindMountSummary{
+					Source:      mt.Source,
+					Destination: mt.Destination,
+					RW:          mt.RW,
+					Containers:  []string{},
+				}
+				grouped[k] = entry
+			}
+			if cName != "" {
+				exists := false
+				for _, existing := range entry.Containers {
+					if existing == cName {
+						exists = true
+						break
+					}
+				}
+				if !exists {
+					entry.Containers = append(entry.Containers, cName)
+				}
+			}
+		}
+	}
+
+	out := make([]BindMountSummary, 0, len(grouped))
+	for _, v := range grouped {
+		sort.Strings(v.Containers)
+		out = append(out, *v)
+	}
+	sort.Slice(out, func(i, j int) bool {
+		if out[i].Source != out[j].Source {
+			return out[i].Source < out[j].Source
+		}
+		return out[i].Destination < out[j].Destination
+	})
+	return out, nil
+}
+
 func (m *Manager) RemoveVolume(ctx context.Context, name string, force bool) error {
 	tr, err := m.getActiveTransport()
 	if err != nil {
@@ -1726,6 +1805,20 @@ func (m *Manager) ServeHTTP(w http.ResponseWriter, r *http.Request) {
 		writeJSON(w, http.StatusOK, ov)
 		return
 
+	case path == "daemon/action" && r.Method == http.MethodPost:
+		var body DaemonActionRequest
+		if err := json.NewDecoder(io.LimitReader(r.Body, 16*1024)).Decode(&body); err != nil {
+			writeJSON(w, http.StatusBadRequest, map[string]any{"error": err.Error()})
+			return
+		}
+		res, err := m.RunDaemonAction(r.Context(), body.Action)
+		if err != nil {
+			writeJSON(w, http.StatusBadGateway, map[string]any{"error": err.Error(), "output": res.Output})
+			return
+		}
+		writeJSON(w, http.StatusOK, res)
+		return
+
 	case path == "compose" && r.Method == http.MethodGet:
 		containers, err := m.ListContainers(r.Context())
 		if err != nil {
@@ -1845,7 +1938,11 @@ func (m *Manager) ServeHTTP(w http.ResponseWriter, r *http.Request) {
 			writeJSON(w, http.StatusBadGateway, map[string]any{"error": err.Error()})
 			return
 		}
-		writeJSON(w, http.StatusOK, map[string]any{"volumes": list})
+		bindMounts, _ := m.ListBindMounts(r.Context())
+		if bindMounts == nil {
+			bindMounts = []BindMountSummary{}
+		}
+		writeJSON(w, http.StatusOK, map[string]any{"volumes": list, "bindMounts": bindMounts})
 		return
 
 	case path == "volumes/prune" && r.Method == http.MethodPost:

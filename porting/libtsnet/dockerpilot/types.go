@@ -329,6 +329,27 @@ type VolumeSummary struct {
 	Labels     map[string]string `json:"labels,omitempty"`
 }
 
+// BindMountSummary aggregates a host directory bind mount actively used by containers.
+type BindMountSummary struct {
+	Source      string   `json:"source"`
+	Destination string   `json:"destination"`
+	RW          bool     `json:"rw"`
+	Containers  []string `json:"containers"`
+}
+
+// DaemonActionRequest requests reloading or restarting the host Docker daemon over SSH.
+type DaemonActionRequest struct {
+	Action string `json:"action"` // "reload" or "restart"
+}
+
+// DaemonActionResult summarizes the result of a Docker daemon reload/restart command.
+type DaemonActionResult struct {
+	OK      bool   `json:"ok"`
+	Action  string `json:"action"`
+	Output  string `json:"output"`
+	Message string `json:"message"`
+}
+
 // NetworkSummary represents a Docker network.
 type NetworkSummary struct {
 	ID             string `json:"id"`

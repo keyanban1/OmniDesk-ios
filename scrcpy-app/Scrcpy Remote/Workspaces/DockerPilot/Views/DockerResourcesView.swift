@@ -50,6 +50,16 @@ struct DockerResourcesView: View {
         return store.volumes.filter { $0.name.lowercased().contains(q) || $0.mountpoint.lowercased().contains(q) }
     }
 
+    private var filteredBindMounts: [DockerBindMountSummary] {
+        let q = searchText.trimmingCharacters(in: .whitespacesAndNewlines).lowercased()
+        if q.isEmpty { return store.bindMounts }
+        return store.bindMounts.filter {
+            $0.source.lowercased().contains(q)
+                || $0.destination.lowercased().contains(q)
+                || $0.containers.contains { $0.lowercased().contains(q) }
+        }
+    }
+
     private var filteredNetworks: [DockerNetworkSummary] {
         let q = searchText.trimmingCharacters(in: .whitespacesAndNewlines).lowercased()
         if q.isEmpty { return store.networks }
@@ -75,6 +85,20 @@ struct DockerResourcesView: View {
                             .padding(.horizontal, 14)
                             .padding(.vertical, 10)
                             .background(Color.green.opacity(0.12), in: RoundedRectangle(cornerRadius: 12, style: .continuous))
+                        }
+
+                        if let err = store.errorMessage, !err.isEmpty {
+                            HStack(spacing: 8) {
+                                Image(systemName: "exclamationmark.triangle.fill")
+                                    .foregroundStyle(Color.red)
+                                Text(err)
+                                    .font(.caption)
+                                    .foregroundStyle(Color.secondary)
+                                Spacer()
+                            }
+                            .padding(.horizontal, 14)
+                            .padding(.vertical, 10)
+                            .background(Color.red.opacity(0.1), in: RoundedRectangle(cornerRadius: 12, style: .continuous))
                         }
 
                         Picker("资源类型", selection: $selectedTab) {
@@ -124,8 +148,16 @@ struct DockerResourcesView: View {
                 await store.refreshResources()
             }
             .task {
-                if store.activeHost != nil && store.images.isEmpty {
+                if store.activeHost != nil && store.images.isEmpty && store.volumes.isEmpty && store.networks.isEmpty {
                     await store.refreshResources()
+                }
+            }
+            .onChange(of: store.activeHostId) { _ in
+                Task { await store.refreshResources() }
+            }
+            .onChange(of: selectedTab) { tab in
+                if tab == .volumes && store.volumes.isEmpty && store.bindMounts.isEmpty && store.activeHost != nil {
+                    Task { await store.refreshResources() }
                 }
             }
             .sheet(isPresented: $showPullSheet) {
@@ -173,9 +205,9 @@ struct DockerResourcesView: View {
                         .font(.caption2)
                         .foregroundStyle(Color.secondary)
                 case .volumes:
-                    Text("共 \(store.volumes.count) 个数据卷")
+                    Text("命名卷 \(store.volumes.count) · 绑定目录 \(store.bindMounts.count)")
                         .font(.subheadline.bold())
-                    Text("清理仅移除未被任何容器挂载的孤立卷")
+                    Text("清理仅移除未被容器挂载的孤立命名卷，不影响宿主机目录")
                         .font(.caption2)
                         .foregroundStyle(Color.secondary)
                 case .networks:
@@ -198,15 +230,16 @@ struct DockerResourcesView: View {
                 .buttonStyle(.borderedProminent)
                 .tint(.cyan)
                 .controlSize(.small)
+            } else {
+                Button(role: .destructive) {
+                    showPruneConfirm = true
+                } label: {
+                    Label("清理", systemImage: "sparkles")
+                        .font(.caption.weight(.semibold))
+                }
+                .buttonStyle(.bordered)
+                .controlSize(.small)
             }
-            Button(role: .destructive) {
-                showPruneConfirm = true
-            } label: {
-                Label("清理", systemImage: "sparkles")
-                    .font(.caption.weight(.semibold))
-            }
-            .buttonStyle(.bordered)
-            .controlSize(.small)
         }
         .pveCard()
     }
@@ -278,51 +311,108 @@ struct DockerResourcesView: View {
         }
     }
 
-    // MARK: - Volumes
+    // MARK: - Volumes & Bind Mounts
 
     @ViewBuilder
     private var volumesSection: some View {
-        if filteredVolumes.isEmpty {
-            emptyResourceCard("暂无数据卷记录")
+        if filteredVolumes.isEmpty && filteredBindMounts.isEmpty {
+            emptyResourceCard("暂无 Docker 命名卷或容器绑定目录记录")
         } else {
-            VStack(spacing: 0) {
-                ForEach(Array(filteredVolumes.enumerated()), id: \.element.id) { idx, vol in
-                    if idx > 0 { Divider() }
-                    HStack(spacing: 10) {
-                        VStack(alignment: .leading, spacing: 3) {
-                            HStack(spacing: 6) {
-                                Text(vol.name)
-                                    .font(.caption.weight(.bold).monospaced())
-                                    .foregroundStyle(Color.primary)
-                                    .lineLimit(1)
-                                Text(vol.driver)
-                                    .font(.system(size: 9, weight: .semibold))
-                                    .foregroundStyle(Color.cyan)
-                                    .padding(.horizontal, 5)
-                                    .padding(.vertical, 1)
-                                    .background(Color.cyan.opacity(0.14), in: Capsule())
+            VStack(spacing: 12) {
+                if !filteredVolumes.isEmpty {
+                    VStack(alignment: .leading, spacing: 6) {
+                        Text("Docker 命名数据卷 (\(filteredVolumes.count))")
+                            .font(.caption.weight(.bold))
+                            .foregroundStyle(Color.secondary)
+                            .padding(.bottom, 2)
+                        ForEach(Array(filteredVolumes.enumerated()), id: \.element.id) { idx, vol in
+                            if idx > 0 { Divider() }
+                            HStack(spacing: 10) {
+                                VStack(alignment: .leading, spacing: 3) {
+                                    HStack(spacing: 6) {
+                                        Text(vol.name)
+                                            .font(.caption.weight(.bold).monospaced())
+                                            .foregroundStyle(Color.primary)
+                                            .lineLimit(1)
+                                        Text(vol.driver)
+                                            .font(.system(size: 9, weight: .semibold))
+                                            .foregroundStyle(Color.cyan)
+                                            .padding(.horizontal, 5)
+                                            .padding(.vertical, 1)
+                                            .background(Color.cyan.opacity(0.14), in: Capsule())
+                                    }
+                                    Text(vol.mountpoint)
+                                        .font(.caption2.monospaced())
+                                        .foregroundStyle(Color.secondary)
+                                        .lineLimit(1)
+                                }
+                                Spacer()
+                                Button(role: .destructive) {
+                                    Task { await store.removeVolume(name: vol.name, force: false) }
+                                } label: {
+                                    Image(systemName: "trash")
+                                        .font(.caption)
+                                        .foregroundStyle(Color.red)
+                                        .padding(7)
+                                        .background(Color.red.opacity(0.1), in: Circle())
+                                }
+                                .buttonStyle(.plain)
                             }
-                            Text(vol.mountpoint)
-                                .font(.caption2.monospaced())
-                                .foregroundStyle(Color.secondary)
-                                .lineLimit(1)
+                            .padding(.vertical, 6)
                         }
-                        Spacer()
-                        Button(role: .destructive) {
-                            Task { await store.removeVolume(name: vol.name, force: false) }
-                        } label: {
-                            Image(systemName: "trash")
-                                .font(.caption)
-                                .foregroundStyle(Color.red)
-                                .padding(7)
-                                .background(Color.red.opacity(0.1), in: Circle())
-                        }
-                        .buttonStyle(.plain)
                     }
-                    .padding(.vertical, 7)
+                    .pveCard()
+                } else {
+                    HStack(spacing: 8) {
+                        Image(systemName: "info.circle.fill")
+                            .foregroundStyle(Color.cyan)
+                        Text("宿主机暂无 Docker 命名卷（docker volume ls 为空），下方列出容器实际挂载的宿主机绑定目录。")
+                            .font(.caption2)
+                            .foregroundStyle(Color.secondary)
+                        Spacer()
+                    }
+                    .padding(.horizontal, 12)
+                    .padding(.vertical, 9)
+                    .background(AppTheme.card, in: RoundedRectangle(cornerRadius: 12, style: .continuous))
+                }
+
+                if !filteredBindMounts.isEmpty {
+                    VStack(alignment: .leading, spacing: 6) {
+                        Text("容器绑定目录 · Bind Mounts (\(filteredBindMounts.count))")
+                            .font(.caption.weight(.bold))
+                            .foregroundStyle(Color.secondary)
+                            .padding(.bottom, 2)
+                        ForEach(Array(filteredBindMounts.enumerated()), id: \.element.id) { idx, mt in
+                            if idx > 0 { Divider() }
+                            VStack(alignment: .leading, spacing: 4) {
+                                HStack(spacing: 6) {
+                                    Text(mt.rw ? "读写" : "只读")
+                                        .font(.system(size: 9, weight: .bold))
+                                        .foregroundStyle(mt.rw ? Color.green : Color.orange)
+                                        .padding(.horizontal, 5)
+                                        .padding(.vertical, 1.5)
+                                        .background((mt.rw ? Color.green : Color.orange).opacity(0.14), in: Capsule())
+                                    Text(mt.containers.joined(separator: ", "))
+                                        .font(.caption2.weight(.semibold))
+                                        .foregroundStyle(Color.cyan)
+                                        .lineLimit(1)
+                                    Spacer()
+                                }
+                                Text("宿主机：\(mt.source)")
+                                    .font(.caption2.monospaced())
+                                    .foregroundStyle(Color.primary)
+                                    .lineLimit(2)
+                                Text("容器内：\(mt.destination)")
+                                    .font(.caption2.monospaced())
+                                    .foregroundStyle(Color.secondary)
+                                    .lineLimit(1)
+                            }
+                            .padding(.vertical, 5)
+                        }
+                    }
+                    .pveCard()
                 }
             }
-            .pveCard()
         }
     }
 

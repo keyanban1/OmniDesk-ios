@@ -100,6 +100,9 @@ func newMockDockerServer(t *testing.T, requiredAuth string, resizeRecorder func(
 				"Ports": []map[string]any{
 					{"IP": "0.0.0.0", "PrivatePort": 80, "PublicPort": 8080, "Type": "tcp"},
 				},
+				"Mounts": []map[string]any{
+					{"Type": "bind", "Source": "/opt/docker/nginx/conf", "Destination": "/etc/nginx", "RW": false},
+				},
 				"NetworkSettings": map[string]any{
 					"Networks": map[string]any{"bridge": map[string]any{}},
 				},
@@ -759,6 +762,28 @@ services:
 	cmdMu.Unlock()
 	if !strings.Contains(gotCmd, "up -d 'worker'") {
 		t.Fatalf("unexpected compose command: %q", gotCmd)
+	}
+
+	// Verify daemon reload & restart commands over SSH
+	reloadRes, err := mgr.RunDaemonAction(context.Background(), "reload")
+	if err != nil || !reloadRes.OK {
+		t.Fatalf("RunDaemonAction reload failed: %+v err=%v", reloadRes, err)
+	}
+	cmdMu.Lock()
+	gotReload := lastExecCmd
+	cmdMu.Unlock()
+	if !strings.Contains(gotReload, "systemctl reload docker") {
+		t.Fatalf("unexpected reload cmd: %q", gotReload)
+	}
+
+	restartRes, err := mgr.RunDaemonAction(context.Background(), "restart")
+	if err != nil || !restartRes.OK {
+		t.Fatalf("RunDaemonAction restart failed: %+v err=%v", restartRes, err)
+	}
+
+	bindMounts, err := mgr.ListBindMounts(context.Background())
+	if err != nil || len(bindMounts) != 1 || bindMounts[0].Source != "/opt/docker/nginx/conf" || len(bindMounts[0].Containers) != 1 {
+		t.Fatalf("unexpected bindMounts: %+v err=%v", bindMounts, err)
 	}
 }
 
