@@ -36,15 +36,79 @@ type Manager struct {
 	logger   *applog.Logger
 	pool     *sshPool
 	forwards *forwardManager
+
+	liveMu      sync.RWMutex
+	liveByKey   map[string][]*ssh.Client
+	liveByID    map[string][]*ssh.Client
 }
 
 func NewManager(dialer tsadapter.Dialer, logger *applog.Logger) *Manager {
 	return &Manager{
-		dialer:   dialer,
-		logger:   logger,
-		pool:     newSSHPool(),
-		forwards: newForwardManager(dialer, logger),
+		dialer:    dialer,
+		logger:    logger,
+		pool:      newSSHPool(),
+		forwards:  newForwardManager(dialer, logger),
+		liveByKey: make(map[string][]*ssh.Client),
+		liveByID:  make(map[string][]*ssh.Client),
 	}
+}
+
+func (m *Manager) registerLiveClient(cfg HostConfig, client *ssh.Client) {
+	if client == nil {
+		return
+	}
+	key := hostPoolKey(cfg)
+	m.liveMu.Lock()
+	defer m.liveMu.Unlock()
+	m.liveByKey[key] = append(m.liveByKey[key], client)
+	if cfg.ID != "" {
+		m.liveByID[cfg.ID] = append(m.liveByID[cfg.ID], client)
+	}
+}
+
+func (m *Manager) unregisterLiveClient(cfg HostConfig, client *ssh.Client) {
+	if client == nil {
+		return
+	}
+	key := hostPoolKey(cfg)
+	m.liveMu.Lock()
+	defer m.liveMu.Unlock()
+	remove := func(list []*ssh.Client) []*ssh.Client {
+		out := list[:0]
+		for _, c := range list {
+			if c != client {
+				out = append(out, c)
+			}
+		}
+		return out
+	}
+	if rem := remove(m.liveByKey[key]); len(rem) == 0 {
+		delete(m.liveByKey, key)
+	} else {
+		m.liveByKey[key] = rem
+	}
+	if cfg.ID != "" {
+		if rem := remove(m.liveByID[cfg.ID]); len(rem) == 0 {
+			delete(m.liveByID, cfg.ID)
+		} else {
+			m.liveByID[cfg.ID] = rem
+		}
+	}
+}
+
+func (m *Manager) getLiveTerminalClient(cfg HostConfig) *ssh.Client {
+	key := hostPoolKey(cfg)
+	m.liveMu.RLock()
+	defer m.liveMu.RUnlock()
+	if list := m.liveByKey[key]; len(list) > 0 {
+		return list[len(list)-1]
+	}
+	if cfg.ID != "" {
+		if list := m.liveByID[cfg.ID]; len(list) > 0 {
+			return list[len(list)-1]
+		}
+	}
+	return nil
 }
 
 func (m *Manager) Stop() {
@@ -133,8 +197,17 @@ func (m *Manager) GenerateED25519Key(req KeygenRequest) (KeygenResult, error) {
 	}, nil
 }
 
-// getOrDialSFTP opens an SFTP client on a pooled SSH connection, retrying once if stale.
+// withSFTP opens an SFTP client, preferring any live connected terminal SSH session
+// for the same host before falling back to the short-lived SFTP SSH pool.
 func (m *Manager) withSFTP(ctx context.Context, cfg HostConfig, fn func(*sftpClient) error) error {
+	if live := m.getLiveTerminalClient(cfg); live != nil {
+		if client, err := newSFTPClient(live); err == nil {
+			opErr := fn(client)
+			client.Close()
+			return opErr
+		}
+	}
+
 	key := hostPoolKey(cfg)
 	for attempt := 0; attempt < 2; attempt++ {
 		chain := m.pool.get(key)
@@ -160,6 +233,27 @@ func (m *Manager) withSFTP(ctx context.Context, cfg HostConfig, fn func(*sftpCli
 		return opErr
 	}
 	return errors.New("SFTP 会话建立失败")
+}
+
+// DetectOS probes the remote host's OS & vendor identity, reusing a live/pooled SSH connection when available.
+func (m *Manager) DetectOS(ctx context.Context, cfg HostConfig) (OSInfo, error) {
+	if live := m.getLiveTerminalClient(cfg); live != nil {
+		info := detectHostOS(ctx, live)
+		if info.VendorID != "" {
+			return info, nil
+		}
+	}
+	key := hostPoolKey(cfg)
+	chain := m.pool.get(key)
+	if chain == nil {
+		var err error
+		chain, err = dialSSHChain(ctx, cfg, m.dialer, m.logger, false, 0)
+		if err != nil {
+			return OSInfo{}, err
+		}
+		m.pool.put(key, chain)
+	}
+	return detectHostOS(ctx, chain.client), nil
 }
 
 // MARK: - Interactive WebSocket SSH Terminal
@@ -222,6 +316,8 @@ func (m *Manager) serveTerminalWebSocket(w http.ResponseWriter, r *http.Request)
 		return
 	}
 	defer chain.Close()
+	m.registerLiveClient(startReq.Host, chain.client)
+	defer m.unregisterLiveClient(startReq.Host, chain.client)
 
 	// 3. Allocate PTY and start remote interactive shell.
 	session, err := chain.client.NewSession()
@@ -270,6 +366,18 @@ func (m *Manager) serveTerminalWebSocket(w http.ResponseWriter, r *http.Request)
 		"fingerprint": chain.fingerprint,
 		"keyType":     chain.keyType,
 	})
+
+	// Detect server OS / vendor asynchronously on a separate exec channel and notify UI.
+	go func(client *ssh.Client) {
+		info := detectHostOS(context.Background(), client)
+		if info.VendorID != "" {
+			_ = sendJSON(map[string]any{
+				"type":        "os_info",
+				"vendorId":    info.VendorID,
+				"displayName": info.DisplayName,
+			})
+		}
+	}(chain.client)
 
 	if startup := strings.TrimSpace(startReq.StartupCommand); startup != "" {
 		_, _ = io.WriteString(stdin, startup+"\n")
@@ -379,6 +487,20 @@ func (m *Manager) ServeHTTP(w http.ResponseWriter, r *http.Request) {
 			return
 		}
 		writeJSON(w, http.StatusOK, m.Probe(r.Context(), cfg))
+		return
+
+	case p == "detect-os" && r.Method == http.MethodPost:
+		var cfg HostConfig
+		if err := json.NewDecoder(io.LimitReader(r.Body, 256*1024)).Decode(&cfg); err != nil {
+			writeJSON(w, http.StatusBadRequest, map[string]any{"error": err.Error()})
+			return
+		}
+		info, err := m.DetectOS(r.Context(), cfg)
+		if err != nil {
+			writeJSON(w, http.StatusBadGateway, map[string]any{"error": err.Error()})
+			return
+		}
+		writeJSON(w, http.StatusOK, info)
 		return
 
 	case p == "keygen" && r.Method == http.MethodPost:

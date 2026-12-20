@@ -685,3 +685,55 @@ func TestLocalPortForwardingEndToEnd(t *testing.T) {
 		t.Fatalf("expected Stop(rule-1) to return true")
 	}
 }
+
+func TestParseOSProbeOutputAndSFTPTailscaleFallback(t *testing.T) {
+	cases := []struct {
+		raw      string
+		wantID   string
+		wantName string
+	}{
+		{raw: "Linux\n---OS---\nID=ubuntu\nPRETTY_NAME=\"Ubuntu 24.04.1 LTS\"\n---EXTRA---\n", wantID: "ubuntu", wantName: "Ubuntu 24.04.1 LTS"},
+		{raw: "Linux\n---OS---\nID=debian\nPRETTY_NAME=\"Debian GNU/Linux 12 (bookworm)\"\n---EXTRA---\nPROXMOX\n", wantID: "proxmox", wantName: "Proxmox VE"},
+		{raw: "Linux\n---OS---\nID=debian\nPRETTY_NAME=\"Debian GNU/Linux 12\"\n---EXTRA---\nFNOS\n", wantID: "fnos", wantName: "飞牛 fnOS"},
+		{raw: "Linux\n---OS---\nID=rocky\nPRETTY_NAME=\"Rocky Linux 9.4\"\n---EXTRA---\n", wantID: "rocky", wantName: "Rocky Linux 9.4"},
+		{raw: "Linux\n---OS---\nID=openwrt\nPRETTY_NAME=\"OpenWrt 23.05\"\n---EXTRA---\n", wantID: "openwrt", wantName: "OpenWrt 23.05"},
+		{raw: "Linux\n---OS---\n---EXTRA---\nSYNOLOGY\n", wantID: "synology", wantName: "Synology DSM"},
+		{raw: "Darwin\n---OS---\nProductName: macOS\n---EXTRA---\n", wantID: "macos", wantName: "macOS"},
+		{raw: "Linux\n---OS---\nID=alinux\nPRETTY_NAME=\"Alibaba Cloud Linux 3\"\n---EXTRA---\n", wantID: "aliyun", wantName: "Alibaba Cloud Linux 3"},
+	}
+	for _, tc := range cases {
+		got := parseOSProbeOutput(tc.raw)
+		if got.VendorID != tc.wantID || got.DisplayName != tc.wantName {
+			t.Fatalf("parseOSProbeOutput(%q) = %+v, want (%s, %s)", tc.raw, got, tc.wantID, tc.wantName)
+		}
+	}
+
+	// Verify tailscale routeMode falls back to direct TCP when reachable (e.g. LAN / system VPN) even with nil embedded dialer.
+	sshAddr, _, stopSSH := startTestSSHServer(t, "sftp", "sftppwd", mockSSHOpts{allowSFTP: true})
+	defer stopSSH()
+	sh, spStr, _ := net.SplitHostPort(sshAddr)
+	sp, _ := strconv.Atoi(spStr)
+
+	mgr := NewManager(nil, nil)
+	defer mgr.Stop()
+
+	cfg := HostConfig{
+		ID:            "ts-fallback-host",
+		Name:          "TS Fallback",
+		RouteMode:     "tailscale",
+		TailscaleHost: sh,
+		Port:          sp,
+		Username:      "sftp",
+		AuthType:      "password",
+		Password:      "sftppwd",
+	}
+	var resolved string
+	err := mgr.withSFTP(context.Background(), cfg, func(sc *sftpClient) error {
+		var lErr error
+		resolved, _, lErr = sc.ListDir(".")
+		return lErr
+	})
+	if err != nil || resolved != "/home/dev" {
+		t.Fatalf("expected SFTP direct fallback to succeed, got resolved=%q err=%v", resolved, err)
+	}
+}

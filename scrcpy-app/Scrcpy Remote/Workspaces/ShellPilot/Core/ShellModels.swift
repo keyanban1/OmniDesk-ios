@@ -64,6 +64,8 @@ struct ShellHostProfile: Codable, Identifiable, Equatable {
     var themeId: String = "dark"
     var fontSize: Double = 14.0
     var startupCommand: String = ""
+    var osVendorId: String = ""
+    var osDisplayName: String = ""
     var updatedAt: Date = Date()
 
     var displayName: String {
@@ -116,6 +118,8 @@ struct ShellHostProfile: Codable, Identifiable, Equatable {
         themeId: String = "dark",
         fontSize: Double = 14.0,
         startupCommand: String = "",
+        osVendorId: String = "",
+        osDisplayName: String = "",
         updatedAt: Date = Date()
     ) {
         self.id = id
@@ -134,6 +138,8 @@ struct ShellHostProfile: Codable, Identifiable, Equatable {
         self.themeId = themeId
         self.fontSize = fontSize
         self.startupCommand = startupCommand
+        self.osVendorId = osVendorId
+        self.osDisplayName = osDisplayName
         self.updatedAt = updatedAt
     }
 
@@ -155,6 +161,8 @@ struct ShellHostProfile: Codable, Identifiable, Equatable {
         self.themeId = try c.decodeIfPresent(String.self, forKey: .themeId) ?? "dark"
         self.fontSize = try c.decodeIfPresent(Double.self, forKey: .fontSize) ?? 14.0
         self.startupCommand = try c.decodeIfPresent(String.self, forKey: .startupCommand) ?? ""
+        self.osVendorId = try c.decodeIfPresent(String.self, forKey: .osVendorId) ?? ""
+        self.osDisplayName = try c.decodeIfPresent(String.self, forKey: .osDisplayName) ?? ""
         self.updatedAt = try c.decodeIfPresent(Date.self, forKey: .updatedAt) ?? Date()
     }
 }
@@ -344,10 +352,32 @@ struct ShellTerminalServerEvent: Decodable {
     let actualFingerprint: String?
     let hostAddress: String?
     let message: String?
+    let vendorId: String?
+    let displayName: String?
 
     var resolvedAddress: String? { target ?? address }
     var resolvedExpectedFingerprint: String? { expected ?? expectedFingerprint }
     var resolvedActualFingerprint: String? { actual ?? actualFingerprint }
+}
+
+struct ShellOSInfoResponse: Decodable, Equatable {
+    let vendorId: String
+    let displayName: String
+
+    init(vendorId: String = "", displayName: String = "") {
+        self.vendorId = vendorId
+        self.displayName = displayName
+    }
+
+    init(from decoder: Decoder) throws {
+        let c = try decoder.container(keyedBy: CodingKeys.self)
+        self.vendorId = try c.decodeIfPresent(String.self, forKey: .vendorId) ?? ""
+        self.displayName = try c.decodeIfPresent(String.self, forKey: .displayName) ?? ""
+    }
+
+    enum CodingKeys: String, CodingKey {
+        case vendorId, displayName
+    }
 }
 
 struct ShellProbeResult: Decodable, Equatable {

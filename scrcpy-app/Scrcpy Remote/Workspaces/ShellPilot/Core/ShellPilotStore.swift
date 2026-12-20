@@ -510,6 +510,15 @@ final class ShellTerminalTab: ObservableObject, Identifiable {
             state = .hostKeyMismatch(info)
             AppLogger.shared.warn("shell", "TOFU host key mismatch for \(info.hostAddress)")
 
+        case "os_info":
+            if let vendorId = event.vendorId, !vendorId.isEmpty {
+                ShellPilotStore.shared.updateHostOS(
+                    hostId: host.id,
+                    vendorId: vendorId,
+                    displayName: event.displayName ?? ""
+                )
+            }
+
         case "error":
             let msg = event.message ?? "SSH 连接失败"
             state = .disconnected(reason: msg)
@@ -637,7 +646,6 @@ final class ShellPilotStore: ObservableObject {
         static let keys = "omnidesk.shellpilot.keys_v1"
         static let snippets = "omnidesk.shellpilot.snippets_v1"
         static let forwards = "omnidesk.shellpilot.forwards_v1"
-        static let migratedLinkDesk = "omnidesk.shellpilot.migrated_linkdesk_v1"
     }
 
     static let defaultSnippets: [ShellSnippet] = [
@@ -655,8 +663,18 @@ final class ShellPilotStore: ObservableObject {
     private init() {
         let ud = UserDefaults.standard
         if let data = ud.data(forKey: Keys.hosts),
-           let decoded = try? JSONDecoder().decode([ShellHostProfile].self, from: data) {
+           var decoded = try? JSONDecoder().decode([ShellHostProfile].self, from: data) {
+            var cleanedLegacyGroup = false
+            for idx in decoded.indices {
+                if decoded[idx].groupName == "从 LinkDesk 迁移" {
+                    decoded[idx].groupName = "默认分组"
+                    cleanedLegacyGroup = true
+                }
+            }
             self.hosts = decoded
+            if cleanedLegacyGroup, let updatedData = try? JSONEncoder().encode(decoded) {
+                ud.set(updatedData, forKey: Keys.hosts)
+            }
         }
         if let data = ud.data(forKey: Keys.keys),
            let decoded = try? JSONDecoder().decode([ShellKeyItem].self, from: data) {
@@ -701,7 +719,6 @@ final class ShellPilotStore: ObservableObject {
     }
 
     func bootstrapIfNeeded() async {
-        migrateLegacyLinkDeskSSHSessionsIfNeeded()
         guard !hasBootstrapped else { return }
         hasBootstrapped = true
         try? BridgeClient.shared.ensureRunning()
@@ -730,89 +747,39 @@ final class ShellPilotStore: ObservableObject {
         }
     }
 
-    // MARK: - One-Time Migration from Legacy LinkDesk SSH Sessions
+    // MARK: - Server OS / Vendor Detection
 
-    func migrateLegacyLinkDeskSSHSessionsIfNeeded() {
-        let ud = UserDefaults.standard
-        guard !ud.bool(forKey: Keys.migratedLinkDesk) else { return }
-
-        let allSessions = SessionManager.shared.loadSessions()
-        let sshSessions = allSessions.filter { $0.deviceType == .ssh }
-        var migratedCount = 0
-
-        for legacy in sshSessions {
-            let cleanHost = legacy.hostReal.trimmingCharacters(in: .whitespacesAndNewlines)
-            guard !cleanHost.isEmpty else { continue }
-
-            let creds = SSHKeyStore.shared.loadCredentials(for: legacy.id)
-            let parsedPort = Int(legacy.port.trimmingCharacters(in: .whitespacesAndNewlines)) ?? 22
-            let effectivePort = parsedPort > 0 ? parsedPort : 22
-            let username = legacy.sshOptions.username.trimmingCharacters(in: .whitespacesAndNewlines)
-
-            var profile = ShellHostProfile()
-            profile.id = "migrated-\(legacy.id.uuidString)"
-            profile.name = legacy.sessionName.trimmingCharacters(in: .whitespacesAndNewlines).isEmpty
-                ? "\(username.isEmpty ? "root" : username)@\(cleanHost)"
-                : legacy.sessionName
-            profile.groupName = "从 LinkDesk 迁移"
-            if legacy.useTailscale {
-                profile.routeMode = .tailscale
-                profile.tailscaleHost = cleanHost
-            } else {
-                profile.routeMode = .auto
-                profile.lanHost = cleanHost
-            }
-            profile.port = effectivePort
-            profile.username = username.isEmpty ? "root" : username
-            profile.authMode = (legacy.sshOptions.authMethod == .privateKey || !creds.privateKey.isEmpty)
-                ? .inlineKey
-                : .password
-            profile.themeId = legacy.sshOptions.themeId
-            profile.fontSize = legacy.sshOptions.fontSize
-            profile.startupCommand = legacy.sshOptions.startupCommand
-
-            if !hosts.contains(where: { $0.id == profile.id }) {
-                hosts.append(profile)
-                saveHostSecrets(
-                    ShellHostSecrets(
-                        password: creds.password,
-                        inlinePrivateKey: creds.privateKey,
-                        inlinePassphrase: creds.passphrase
-                    ),
-                    for: profile.id
-                )
-                migratedCount += 1
-            }
-
-            // Safely remove from LinkDesk after credentials have been copied into ShellPilot Keychain.
-            SessionManager.shared.deleteSession(id: legacy.id)
+    func updateHostOS(hostId: String, vendorId: String, displayName: String) {
+        let cleanVendor = vendorId.trimmingCharacters(in: .whitespacesAndNewlines).lowercased()
+        guard !cleanVendor.isEmpty,
+              let idx = hosts.firstIndex(where: { $0.id == hostId }) else { return }
+        let cleanDisplay = displayName.trimmingCharacters(in: .whitespacesAndNewlines)
+        if hosts[idx].osVendorId == cleanVendor && hosts[idx].osDisplayName == cleanDisplay {
+            return
         }
-
-        // Also import any user-customized SSHQuickCommands that are not already in snippets
-        let legacyQuick = SSHQuickCommandStore.shared.commands
-        for item in legacyQuick {
-            let trimmedCmd = item.command.trimmingCharacters(in: .whitespacesAndNewlines)
-            guard !trimmedCmd.isEmpty else { continue }
-            if !snippets.contains(where: { $0.command == trimmedCmd }) {
-                snippets.append(ShellSnippet(
-                    group: "历史快捷命令",
-                    title: item.title,
-                    command: trimmedCmd,
-                    sendEnter: item.sendEnter
-                ))
-            }
+        hosts[idx].osVendorId = cleanVendor
+        if !cleanDisplay.isEmpty {
+            hosts[idx].osDisplayName = cleanDisplay
         }
+        persistHosts()
+    }
 
-        if migratedCount > 0 {
-            persistHosts()
-            if selectedSFTPHostId.isEmpty {
-                selectedSFTPHostId = hosts.first?.id ?? ""
+    func detectHostOS(_ host: ShellHostProfile) async {
+        do {
+            try BridgeClient.shared.ensureRunning()
+            let payload = try buildPayload(for: host, trustChangedHostKey: true)
+            let info: ShellOSInfoResponse = try await BridgeClient.shared.requestEncodableJSON(
+                method: "POST",
+                path: "/_bridge/shell/detect-os",
+                body: payload,
+                timeoutSeconds: 15
+            )
+            if !info.vendorId.isEmpty {
+                updateHostOS(hostId: host.id, vendorId: info.vendorId, displayName: info.displayName)
             }
-            showNotice("已自动迁移 \(migratedCount) 个原 LinkDesk SSH 主机")
-            AppLogger.shared.info("shell", "Auto-migrated \(migratedCount) legacy LinkDesk SSH sessions into ShellPilot")
+        } catch {
+            AppLogger.shared.warn("shell", "OS detection skipped for \(host.displayName): \(error.localizedDescription)")
         }
-        persistSnippets()
-        ud.set(true, forKey: Keys.migratedLinkDesk)
     }
 
     // MARK: - Keychain Secrets

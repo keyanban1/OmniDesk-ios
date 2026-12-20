@@ -151,13 +151,16 @@ struct ShellHostsView: View {
                         Button {
                             Task {
                                 for host in store.hosts {
-                                    _ = await store.probeHost(host)
+                                    let res = await store.probeHost(host)
+                                    if res.reachable && host.osVendorId.isEmpty {
+                                        await store.detectHostOS(host)
+                                    }
                                 }
                             }
                         } label: {
                             Image(systemName: "antenna.radiowaves.left.and.right")
                         }
-                        .accessibilityLabel("探测全部主机延迟")
+                        .accessibilityLabel("探测全部主机延迟与系统图标")
                     }
 
                     Button {
@@ -260,14 +263,11 @@ struct ShellHostsView: View {
 
         return VStack(alignment: .leading, spacing: 10) {
             HStack(alignment: .center, spacing: 12) {
-                ZStack {
-                    RoundedRectangle(cornerRadius: 10, style: .continuous)
-                        .fill(Color.mint.opacity(0.16))
-                        .frame(width: 40, height: 40)
-                    Image(systemName: activeTabCount > 0 ? "terminal.fill" : "server.rack")
-                        .font(.system(size: 17, weight: .semibold))
-                        .foregroundStyle(activeTabCount > 0 ? Color.green : Color.mint)
-                }
+                ShellOSBadgeView(
+                    vendorId: host.osVendorId,
+                    isConnected: activeTabCount > 0,
+                    size: 42
+                )
 
                 VStack(alignment: .leading, spacing: 3) {
                     HStack(spacing: 6) {
@@ -325,6 +325,9 @@ struct ShellHostsView: View {
             // Metadata pills row
             ScrollView(.horizontal, showsIndicators: false) {
                 HStack(spacing: 6) {
+                    if !host.osDisplayName.isEmpty {
+                        pillTag(host.osDisplayName, color: ShellOSVendorCatalog.brandColor(for: host.osVendorId))
+                    }
                     pillTag(host.routeMode.displayName, color: host.routeMode == .tailscale ? .blue : .mint)
                     pillTag(host.authMode.displayName, color: .secondary)
 
@@ -362,9 +365,14 @@ struct ShellHostsView: View {
             }
 
             Button {
-                Task { _ = await store.probeHost(host) }
+                Task {
+                    let res = await store.probeHost(host)
+                    if res.reachable {
+                        await store.detectHostOS(host)
+                    }
+                }
             } label: {
-                Label("测试连通性与延迟", systemImage: "antenna.radiowaves.left.and.right")
+                Label("测速并识别系统图标", systemImage: "antenna.radiowaves.left.and.right")
             }
 
             Divider()
@@ -436,6 +444,8 @@ struct ShellHostEditView: View {
     @State private var themeId: String = "dark"
     @State private var fontSize: Double = 14.0
     @State private var startupCommand: String = ""
+    @State private var osVendorId: String = ""
+    @State private var osDisplayName: String = ""
 
     @State private var isProbing: Bool = false
     @State private var probeResult: ShellProbeResult? = nil
@@ -555,7 +565,12 @@ struct ShellHostEditView: View {
                     Text("支持多级跳板机转发（最多 3 跳），终端、SFTP 和端口转发均可自动穿透。")
                 }
 
-                Section("终端偏好") {
+                Section("终端偏好与图标") {
+                    Picker("系统 / 厂家图标", selection: $osVendorId) {
+                        ForEach(ShellOSVendorCatalog.presets) { preset in
+                            Text(preset.label).tag(preset.id)
+                        }
+                    }
                     Picker("配色主题", selection: $themeId) {
                         ForEach(SSHTerminalTheme.all) { theme in
                             Text(theme.name).tag(theme.id)
@@ -643,6 +658,8 @@ struct ShellHostEditView: View {
             themeId = existing.themeId
             fontSize = existing.fontSize
             startupCommand = existing.startupCommand
+            osVendorId = existing.osVendorId
+            osDisplayName = existing.osDisplayName
 
             let secrets = store.loadHostSecrets(for: existing.id)
             password = secrets.password
@@ -676,7 +693,11 @@ struct ShellHostEditView: View {
             jumpHostId: jumpHostId.isEmpty ? nil : jumpHostId,
             themeId: themeId,
             fontSize: fontSize,
-            startupCommand: startupCommand
+            startupCommand: startupCommand,
+            osVendorId: osVendorId,
+            osDisplayName: osVendorId == (existing?.osVendorId ?? "")
+                ? osDisplayName
+                : (ShellOSVendorCatalog.presets.first(where: { $0.id == osVendorId && !$0.id.isEmpty })?.label ?? "")
         )
     }
 

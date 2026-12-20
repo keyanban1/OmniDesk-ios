@@ -92,7 +92,6 @@ struct OmniDeskApp: App {
             .onAppear {
                 syncUnifiedAppearance()
                 unifiedLogStore.syncOnLaunch()
-                shellPilotStore.migrateLegacyLinkDeskSSHSessionsIfNeeded()
             }
             .onChange(of: appearanceRaw) { newRaw in
                 if let parsed = AppAppearance(rawValue: newRaw) {

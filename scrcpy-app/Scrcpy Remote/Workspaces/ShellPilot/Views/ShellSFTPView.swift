@@ -11,7 +11,9 @@ import UniformTypeIdentifiers
 
 struct ShellSFTPView: View {
     @EnvironmentObject var store: ShellPilotStore
+    @ObservedObject private var tailscale = UnifiedTailscaleStore.shared
 
+    @State private var loadedHostId: String = ""
     @State private var currentPath: String = "."
     @State private var entries: [ShellSFTPFileEntry] = []
     @State private var isLoading: Bool = false
@@ -92,15 +94,26 @@ struct ShellSFTPView: View {
                 if store.selectedSFTPHostId.isEmpty, let first = store.hosts.first {
                     store.selectedSFTPHostId = first.id
                 }
-                if entries.isEmpty, selectedHost != nil {
+                if let host = selectedHost, (loadedHostId != host.id || (entries.isEmpty && errorText != nil)) {
+                    loadedHostId = host.id
+                    currentPath = "."
+                    entries = []
+                    errorText = nil
                     Task { await loadDirectory(path: ".") }
                 }
             }
-            .onChange(of: store.selectedSFTPHostId) { _ in
+            .onChange(of: store.selectedSFTPHostId) { newId in
+                guard !newId.isEmpty, loadedHostId != newId else { return }
+                loadedHostId = newId
                 currentPath = "."
                 entries = []
                 errorText = nil
                 Task { await loadDirectory(path: ".") }
+            }
+            .onChange(of: tailscale.status.isRunning) { nowRunning in
+                if nowRunning, errorText != nil, selectedHost != nil {
+                    Task { await loadDirectory(path: currentPath) }
+                }
             }
             .fileImporter(
                 isPresented: $showUploadImporter,
@@ -425,6 +438,7 @@ struct ShellSFTPView: View {
 
     private func loadDirectory(path: String) async {
         guard let host = selectedHost else { return }
+        loadedHostId = host.id
         isLoading = true
         errorText = nil
         defer { isLoading = false }
@@ -432,6 +446,9 @@ struct ShellSFTPView: View {
             let res = try await store.sftpList(host: host, path: path)
             currentPath = res.path
             entries = res.entries
+            if host.osVendorId.isEmpty {
+                Task { await store.detectHostOS(host) }
+            }
         } catch {
             errorText = error.localizedDescription
         }

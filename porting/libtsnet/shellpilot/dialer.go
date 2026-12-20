@@ -27,6 +27,13 @@ func (e *HostKeyMismatchError) Error() string {
 	return fmt.Sprintf("SSH 主机指纹不匹配（期望 %s，实际 %s）", e.Expected, e.Actual)
 }
 
+// tsStartupWaiter is optionally implemented by tsadapter.Controller so dialing can
+// wait briefly while the shared tsnet node is actively booting or waking up.
+type tsStartupWaiter interface {
+	IsStarting() bool
+	WaitUntilRunning(ctx context.Context) bool
+}
+
 type routeCandidate struct {
 	route  string // "lan" or "tailscale"
 	host   string
@@ -202,14 +209,20 @@ func resolveCandidates(cfg HostConfig, dialer tsadapter.Dialer) ([]routeCandidat
 				useTS:  true,
 				target: net.JoinHostPort(ts, strconv.Itoa(tsPort)),
 			})
-		} else if lan != "" && dialer != nil && dialer.IsRunning() {
-			list = append(list, routeCandidate{
-				route:  "tailscale",
-				host:   lan,
-				port:   lanPort,
-				useTS:  true,
-				target: net.JoinHostPort(lan, strconv.Itoa(lanPort)),
-			})
+		} else if lan != "" && dialer != nil {
+			canWait := false
+			if w, ok := dialer.(tsStartupWaiter); ok && w.IsStarting() {
+				canWait = true
+			}
+			if dialer.IsRunning() || canWait {
+				list = append(list, routeCandidate{
+					route:  "tailscale",
+					host:   lan,
+					port:   lanPort,
+					useTS:  true,
+					target: net.JoinHostPort(lan, strconv.Itoa(lanPort)),
+				})
+			}
 		}
 	}
 
@@ -236,10 +249,29 @@ func dialDirectOrTS(ctx context.Context, cfg HostConfig, dialer tsadapter.Dialer
 		var conn net.Conn
 		var dialErr error
 		if cand.useTS {
-			if dialer == nil || !dialer.IsRunning() {
-				dialErr = errors.New("Tailscale 共享节点未连接")
-			} else {
+			tsReady := dialer != nil && dialer.IsRunning()
+			if !tsReady && dialer != nil {
+				if waiter, ok := dialer.(tsStartupWaiter); ok && waiter.IsStarting() {
+					waitCtx, waitCancel := context.WithTimeout(ctx, 8*time.Second)
+					tsReady = waiter.WaitUntilRunning(waitCtx)
+					waitCancel()
+				}
+			}
+			if tsReady {
 				conn, dialErr = dialer.DialContext(attemptCtx, "tcp", cand.target)
+			} else {
+				// Fallback: if the user is on LAN or using system Tailscale VPN while
+				// OmniDesk's embedded tsnet node is offline, try a quick direct TCP dial first.
+				fbCtx, fbCancel := context.WithTimeout(ctx, 2500*time.Millisecond)
+				d := &net.Dialer{Timeout: 2500 * time.Millisecond, KeepAlive: 20 * time.Second}
+				conn, dialErr = d.DialContext(fbCtx, "tcp", cand.target)
+				fbCancel()
+				if dialErr == nil {
+					cand.route = "lan"
+					cand.useTS = false
+				} else {
+					dialErr = errors.New("Tailscale 共享节点未连接")
+				}
 			}
 		} else {
 			d := &net.Dialer{Timeout: timeout, KeepAlive: 20 * time.Second}
