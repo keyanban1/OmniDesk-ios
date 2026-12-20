@@ -59,6 +59,7 @@ jobs:
           if [ "${{ inputs.clear_cache }}" = "true" ]; then
             SUFFIX="${{ github.run_id }}"
           fi
+          # Keep existing 6 third-party library keys unchanged so warm caches stay valid.
           echo "adb=ios-arm64-adb-$(shasum -a 256 porting/Makefile .gitmodules | shasum -a 256 | awk '{print $1}')-${SUFFIX}" >> "$GITHUB_OUTPUT"
           echo "openssl=ios-arm64-openssl-$(shasum -a 256 porting/Makefile .gitmodules | shasum -a 256 | awk '{print $1}')-${SUFFIX}" >> "$GITHUB_OUTPUT"
           echo "libsdl=ios-arm64-libsdl-$(shasum -a 256 porting/scripts/make-libsdl.sh | awk '{print $1}')-${SUFFIX}" >> "$GITHUB_OUTPUT"
@@ -66,7 +67,29 @@ jobs:
           echo "vnc=ios-arm64-vnc-$(cat porting/scripts/make-vncclient.sh porting/cmake/CMakeLists.vncserver.txt | shasum -a 256 | awk '{print $1}')-${SUFFIX}" >> "$GITHUB_OUTPUT"
           echo "freerdp=ios-arm64-freerdp-$(cat porting/scripts/make-freerdp.sh porting/scripts/make-ffmpeg.sh | shasum -a 256 | awk '{print $1}')-${SUFFIX}" >> "$GITHUB_OUTPUT"
 
-      # --- Restore all 5 cached third-party libraries up front ---
+          # New granular caches for repo-local libraries, offline web assets, Go build cache, and SPM packages.
+          SCRCPY_HASH=$(find porting/Makefile porting/scripts/make-scrcpy.sh porting/cmake/CMakeLists.txt porting/src porting/include -type f | sort | xargs shasum -a 256 | shasum -a 256 | awk '{print $1}')
+          echo "scrcpy=ios-arm64-scrcpy-${SCRCPY_HASH}-${SUFFIX}" >> "$GITHUB_OUTPUT"
+
+          WEBASSETS_HASH=$(shasum -a 256 scripts/fetch_web_assets.sh | awk '{print $1}')
+          echo "webassets=ios-webassets-${WEBASSETS_HASH}-${SUFFIX}" >> "$GITHUB_OUTPUT"
+
+          TSNET_HASH=$( (find porting/libtsnet -type f \( -name '*.go' -o -name 'go.mod' -o -name 'go.sum' -o -name 'Makefile' -o -name '*.h' -o -path '*/webassets/static/*' \) ! -path '*/build/*' ! -path '*/vendor/*'; echo "scripts/fetch_web_assets.sh") | sort | xargs shasum -a 256 | shasum -a 256 | awk '{print $1}')
+          echo "tsnet=ios-arm64-tsnet-${TSNET_HASH}-${SUFFIX}" >> "$GITHUB_OUTPUT"
+
+          GOSUM_HASH=$(shasum -a 256 porting/libtsnet/go.sum | awk '{print $1}')
+          echo "gobuild=ios-arm64-gobuild-${GOSUM_HASH}-${TSNET_HASH:0:12}-${SUFFIX}" >> "$GITHUB_OUTPUT"
+          echo "gobuild_restore=ios-arm64-gobuild-${GOSUM_HASH}-" >> "$GITHUB_OUTPUT"
+
+          SPM_RESOLVED="scrcpy-app/Scrcpy Remote.xcodeproj/project.xcworkspace/xcshareddata/swiftpm/Package.resolved"
+          if [ -f "$SPM_RESOLVED" ]; then
+            SPM_HASH=$(shasum -a 256 "$SPM_RESOLVED" | awk '{print $1}')
+          else
+            SPM_HASH="default"
+          fi
+          echo "spm=ios-spm-packages-${SPM_HASH}-${SUFFIX}" >> "$GITHUB_OUTPUT"
+
+      # --- Restore all cached libraries & assets up front ---
       - name: Restore cached adb-mobile
         id: cache-adb
         uses: actions/cache/restore@v5
@@ -138,7 +161,57 @@ jobs:
             porting/libs/include/winpr3
           key: ${{ steps.keys.outputs.freerdp }}
 
-      - name: Populate required submodules (skip cached heavy repos)
+      - name: Restore cached libscrcpy
+        id: cache-scrcpy
+        uses: actions/cache/restore@v5
+        with:
+          path: |
+            porting/libs/iphoneos/arm64/libscrcpy.a
+            porting/libs/include/porting.h
+            porting/libs/include/scrcpy-porting.h
+            scrcpy/x
+          key: ${{ steps.keys.outputs.scrcpy }}
+
+      - name: Restore cached libtsnet-forwarder
+        id: cache-tsnet
+        uses: actions/cache/restore@v5
+        with:
+          path: |
+            porting/libs/iphoneos/arm64/libtsnet-forwarder.a
+            porting/libs/include/libtsnet-forwarder.h
+          key: ${{ steps.keys.outputs.tsnet }}
+
+      - name: Restore cached SwiftPM SourcePackages
+        id: cache-spm
+        uses: actions/cache@v5
+        with:
+          path: build/SourcePackages
+          key: ${{ steps.keys.outputs.spm }}
+          restore-keys: ios-spm-packages-
+
+      - name: Evaluate required build stages
+        id: plan
+        run: |
+          NEED_NATIVE="false"
+          if [ "${{ steps.cache-adb.outputs.cache-hit }}" != "true" ] || \
+             [ "${{ steps.cache-openssl.outputs.cache-hit }}" != "true" ] || \
+             [ "${{ steps.cache-libsdl.outputs.cache-hit }}" != "true" ] || \
+             [ "${{ steps.cache-ffmpeg.outputs.cache-hit }}" != "true" ] || \
+             [ "${{ steps.cache-vnc.outputs.cache-hit }}" != "true" ] || \
+             [ "${{ steps.cache-freerdp.outputs.cache-hit }}" != "true" ] || \
+             [ "${{ steps.cache-scrcpy.outputs.cache-hit }}" != "true" ]; then
+            NEED_NATIVE="true"
+          fi
+          NEED_TSNET="false"
+          if [ "${{ steps.cache-tsnet.outputs.cache-hit }}" != "true" ]; then
+            NEED_TSNET="true"
+          fi
+          echo "need_native=${NEED_NATIVE}" >> "$GITHUB_OUTPUT"
+          echo "need_tsnet=${NEED_TSNET}" >> "$GITHUB_OUTPUT"
+          echo "==> Build plan: need_native=${NEED_NATIVE}, need_tsnet=${NEED_TSNET}"
+
+      - name: Populate required submodules (only on native cache miss)
+        if: steps.plan.outputs.need_native == 'true'
         run: |
           set -euo pipefail
 
@@ -159,11 +232,17 @@ jobs:
             fi
           }
 
-          # Always needed for repo-local libscrcpy build (tiny, ~3s total)
-          clone_if_empty "scrcpy" "https://github.com/Genymobile/scrcpy.git" "v4.0"
-          clone_if_empty "ios-cmake" "https://github.com/leetal/ios-cmake.git"
+          if [ "${{ steps.cache-scrcpy.outputs.cache-hit }}" != "true" ]; then
+            clone_if_empty "scrcpy" "https://github.com/Genymobile/scrcpy.git" "v4.0"
+          fi
 
-          # Only clone heavy third-party repos when their corresponding cache missed
+          if [ "${{ steps.cache-scrcpy.outputs.cache-hit }}" != "true" ] || \
+             [ "${{ steps.cache-libsdl.outputs.cache-hit }}" != "true" ] || \
+             [ "${{ steps.cache-vnc.outputs.cache-hit }}" != "true" ] || \
+             [ "${{ steps.cache-freerdp.outputs.cache-hit }}" != "true" ]; then
+            clone_if_empty "ios-cmake" "https://github.com/leetal/ios-cmake.git"
+          fi
+
           if [ "${{ steps.cache-adb.outputs.cache-hit }}" != "true" ]; then
             clone_if_empty "external/adb-mobile" "https://github.com/wsvn53/adb-mobile.git"
             if [ -f "external/adb-mobile/.gitmodules" ]; then
@@ -199,18 +278,19 @@ jobs:
             echo "==> Skipping external/FreeRDP clone (cache hit)."
           fi
 
-      - name: Set up Go
-        uses: actions/setup-go@v6
-        with:
-          go-version: "1.27.4"
-          cache-dependency-path: porting/libtsnet/go.sum
-
-      - name: Install native build tools
+      - name: Install native build tools (only on native cache miss)
+        if: steps.plan.outputs.need_native == 'true'
         env:
           HOMEBREW_NO_AUTO_UPDATE: "1"
+          HOMEBREW_NO_INSTALL_CLEANUP: "1"
         run: |
           set -euo pipefail
-          BREW_PKGS=(cmake meson ninja pkg-config)
+          BREW_PKGS=()
+          if [ "${{ steps.cache-scrcpy.outputs.cache-hit }}" != "true" ]; then
+            BREW_PKGS+=(cmake meson ninja pkg-config)
+          else
+            BREW_PKGS+=(cmake pkg-config)
+          fi
           if [ "${{ steps.cache-ffmpeg.outputs.cache-hit }}" != "true" ]; then
             BREW_PKGS+=(nasm autoconf automake libtool)
           fi
@@ -253,17 +333,46 @@ jobs:
             protoc --version
           fi
 
-      - name: Fetch offline noVNC & xterm.js assets for NodePilot
+      # --- Go core (skipped completely when only Swift/Xcode files changed!) ---
+      - name: Set up Go (on Go source change)
+        if: steps.plan.outputs.need_tsnet == 'true'
+        uses: actions/setup-go@v6
+        with:
+          go-version: "1.27.4"
+          cache-dependency-path: porting/libtsnet/go.sum
+
+      - name: Restore Go cross-compile build cache
+        if: steps.plan.outputs.need_tsnet == 'true'
+        uses: actions/cache@v5
+        with:
+          path: ~/Library/Caches/go-build
+          key: ${{ steps.keys.outputs.gobuild }}
+          restore-keys: |
+            ${{ steps.keys.outputs.gobuild_restore }}
+            ios-arm64-gobuild-
+
+      - name: Cache offline noVNC & xterm.js assets
+        id: cache-webassets
+        if: steps.plan.outputs.need_tsnet == 'true'
+        uses: actions/cache@v5
+        with:
+          path: |
+            porting/libtsnet/pve/webassets/static/novnc/vendor
+            porting/libtsnet/pve/webassets/static/xterm/vendor
+          key: ${{ steps.keys.outputs.webassets }}
+
+      - name: Fetch offline noVNC & xterm.js assets (on cache miss)
+        if: steps.plan.outputs.need_tsnet == 'true' && steps.cache-webassets.outputs.cache-hit != 'true'
         run: |
           bash scripts/fetch_web_assets.sh
 
       - name: Run unified Go core unit tests (with race detector)
+        if: steps.plan.outputs.need_tsnet == 'true'
         working-directory: porting/libtsnet
         run: |
           go version
-          go mod tidy
-          go vet ./lib/... ./pve/... ./proxyweb/...
-          go test -v -race ./lib/... ./pve/... ./proxyweb/...
+          go vet ./lib/... ./pve/... ./proxyweb/... ./dockerpilot/...
+          go test -race -count=1 ./lib/... ./pve/... ./proxyweb/... ./dockerpilot/...
 
       # --- Build & save any third-party libraries that missed cache ---
       - name: Build adb-mobile (on cache miss)
@@ -367,13 +476,43 @@ jobs:
             porting/libs/include/winpr3
           key: ${{ steps.keys.outputs.freerdp }}
 
-      - name: Build repo-local iOS arm64 libraries (libscrcpy & libtsnet-forwarder)
+      - name: Build libscrcpy (on cache miss)
+        if: steps.cache-scrcpy.outputs.cache-hit != 'true'
+        working-directory: porting
+        run: make DEVICE_ONLY=1 scrcpy
+
+      - name: Save libscrcpy cache
+        if: steps.cache-scrcpy.outputs.cache-hit != 'true'
+        uses: actions/cache/save@v5
+        with:
+          path: |
+            porting/libs/iphoneos/arm64/libscrcpy.a
+            porting/libs/include/porting.h
+            porting/libs/include/scrcpy-porting.h
+            scrcpy/x
+          key: ${{ steps.keys.outputs.scrcpy }}
+
+      - name: Build libtsnet-forwarder (on Go source change)
+        if: steps.plan.outputs.need_tsnet == 'true'
+        working-directory: porting
+        run: make DEVICE_ONLY=1 tsnet-forwarder
+
+      - name: Save libtsnet-forwarder cache
+        if: steps.plan.outputs.need_tsnet == 'true'
+        uses: actions/cache/save@v5
+        with:
+          path: |
+            porting/libs/iphoneos/arm64/libtsnet-forwarder.a
+            porting/libs/include/libtsnet-forwarder.h
+          key: ${{ steps.keys.outputs.tsnet }}
+
+      - name: Verify iOS arm64 static libraries
         working-directory: porting
         run: |
-          set -euo pipefail
-          make DEVICE_ONLY=1 scrcpy
-          make DEVICE_ONLY=1 tsnet-forwarder
           ls -lh libs/iphoneos/arm64/*.a
+          test -s libs/iphoneos/arm64/libscrcpy.a
+          test -s libs/iphoneos/arm64/libtsnet-forwarder.a
+          test -s ../scrcpy/x/app/config.h
 
       - name: Archive iOS App (Unsigned default / Optional P12 signed)
         env:
@@ -387,12 +526,17 @@ jobs:
           PROJECT="scrcpy-app/Scrcpy Remote.xcodeproj"
           SCHEME="Scrcpy Remote"
           ARCHIVE_PATH="$PWD/build/OmniDesk.xcarchive"
+          SPM_PACKAGES_PATH="$PWD/build/SourcePackages"
           OUT_DIR="$PWD/build/output"
-          mkdir -p "$OUT_DIR"
+          mkdir -p "$OUT_DIR" "$SPM_PACKAGES_PATH"
 
           EXTRA_ARGS=()
           if [ -n "$BUNDLE_ID_OVERRIDE" ]; then
             EXTRA_ARGS+=("PRODUCT_BUNDLE_IDENTIFIER=${BUNDLE_ID_OVERRIDE}")
+          fi
+          # Skip slow dsymutil on huge static-linked Release builds (dSYMs are only packaged for Debug).
+          if [ "$CONFIGURATION" = "Release" ]; then
+            EXTRA_ARGS+=("DEBUG_INFORMATION_FORMAT=dwarf")
           fi
 
           if [ -n "${IOS_P12_BASE64:-}" ] && [ -n "${IOS_PROVISION_PROFILE_BASE64:-}" ]; then
@@ -422,6 +566,7 @@ jobs:
               -sdk iphoneos \
               -destination "generic/platform=iOS" \
               -archivePath "$ARCHIVE_PATH" \
+              -clonedSourcePackagesDirPath "$SPM_PACKAGES_PATH" \
               -skipPackagePluginValidation \
               -skipMacroValidation \
               DEVELOPMENT_TEAM="${IOS_TEAM_ID}" \
@@ -462,6 +607,7 @@ jobs:
               -sdk iphoneos \
               -destination "generic/platform=iOS" \
               -archivePath "$ARCHIVE_PATH" \
+              -clonedSourcePackagesDirPath "$SPM_PACKAGES_PATH" \
               -skipPackagePluginValidation \
               -skipMacroValidation \
               CODE_SIGNING_ALLOWED=NO \
