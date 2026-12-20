@@ -3,6 +3,7 @@
 //  OmniDesk
 //
 //  Real-time WebSocket streaming container logs (`docker logs -f`) with
+//  batched updates, reliable bottom auto-scroll, hidden tab bar,
 //  pause/follow, stdout/stderr badges, tail selector, search, copy, and share.
 //
 
@@ -12,17 +13,22 @@ import UIKit
 @MainActor
 final class DockerLogStreamModel: ObservableObject {
     @Published var lines: [DockerLogLine] = []
+    @Published var revision: UInt64 = 0
     @Published var isStreaming: Bool = false
     @Published var isPaused: Bool = false
     @Published var streamError: String? = nil
 
     private var wsTask: URLSessionWebSocketTask?
     private var receiveTask: Task<Void, Never>?
+    private var flushTask: Task<Void, Never>?
+    private var pendingBuffer: [DockerLogLine] = []
     private let maxLines = 1500
 
     func start(containerId: String, tail: Int, timestamps: Bool) {
         stop()
         lines = []
+        pendingBuffer = []
+        revision &+= 1
         streamError = nil
 
         guard let url = BridgeClient.shared.buildDockerLogsWSURL(
@@ -39,6 +45,16 @@ final class DockerLogStreamModel: ObservableObject {
         isStreaming = true
         task.resume()
 
+        // Periodic batch flush (every 60ms) prevents 200+ back-to-back SwiftUI re-layouts
+        // during the initial tail burst so ScrollViewReader reliably scrolls to the newest line.
+        flushTask = Task { [weak self] in
+            while !Task.isCancelled {
+                try? await Task.sleep(nanoseconds: 60_000_000)
+                if Task.isCancelled { break }
+                self?.flushPending()
+            }
+        }
+
         receiveTask = Task { [weak self] in
             while !Task.isCancelled {
                 do {
@@ -53,11 +69,12 @@ final class DockerLogStreamModel: ObservableObject {
                     if let data = rawData,
                        let decoded = try? JSONDecoder().decode(DockerLogLine.self, from: data) {
                         if !self.isPaused {
-                            self.appendLine(decoded)
+                            self.pendingBuffer.append(decoded)
                         }
                     }
                 } catch {
                     guard let self else { return }
+                    self.flushPending()
                     if !Task.isCancelled {
                         self.isStreaming = false
                         if self.lines.isEmpty {
@@ -73,20 +90,30 @@ final class DockerLogStreamModel: ObservableObject {
     func stop() {
         receiveTask?.cancel()
         receiveTask = nil
+        flushTask?.cancel()
+        flushTask = nil
         wsTask?.cancel(with: .normalClosure, reason: nil)
         wsTask = nil
+        pendingBuffer.removeAll()
         isStreaming = false
     }
 
     func clear() {
+        pendingBuffer.removeAll()
         lines.removeAll()
+        revision &+= 1
     }
 
-    private func appendLine(_ line: DockerLogLine) {
-        if lines.count >= maxLines {
-            lines.removeFirst(maxLines / 10)
+    private func flushPending() {
+        guard !pendingBuffer.isEmpty else { return }
+        let batch = pendingBuffer
+        pendingBuffer.removeAll(keepingCapacity: true)
+
+        lines.append(contentsOf: batch)
+        if lines.count > maxLines {
+            lines.removeFirst(lines.count - maxLines)
         }
-        lines.append(line)
+        revision &+= 1
     }
 }
 
@@ -102,8 +129,16 @@ struct DockerContainerLogsView: View {
     @State private var searchText: String = ""
     @State private var streamFilter: String = "ALL"
     @State private var autoScroll: Bool = true
-    @State private var exportURL: URL? = nil
+    @State private var hasCompletedInitialScroll: Bool = false
     @State private var copiedToast: Bool = false
+    @State private var shareFileItem: ShareableLogURL? = nil
+
+    private let bottomAnchorID = "DOCKER_LOG_BOTTOM_ANCHOR"
+
+    private struct ShareableLogURL: Identifiable {
+        let id = UUID()
+        let url: URL
+    }
 
     private var filteredLines: [DockerLogLine] {
         let q = searchText.trimmingCharacters(in: .whitespacesAndNewlines).lowercased()
@@ -138,39 +173,91 @@ struct DockerContainerLogsView: View {
             }
 
             ScrollViewReader { proxy in
-                ScrollView {
-                    LazyVStack(alignment: .leading, spacing: 4) {
-                        if filteredLines.isEmpty {
-                            Text(stream.isStreaming ? "等待容器输出日志…" : "暂无匹配的日志行")
-                                .font(.caption.monospaced())
-                                .foregroundStyle(Color.secondary)
-                                .frame(maxWidth: .infinity, alignment: .center)
-                                .padding(.vertical, 48)
-                        } else {
-                            ForEach(filteredLines) { line in
-                                HStack(alignment: .top, spacing: 6) {
-                                    Text(line.stream == "stderr" ? "ERR" : "OUT")
-                                        .font(.system(size: 8.5, weight: .bold, design: .monospaced))
-                                        .foregroundStyle(line.stream == "stderr" ? Color.red : Color.cyan)
-                                        .padding(.horizontal, 4)
-                                        .padding(.vertical, 1)
-                                        .background((line.stream == "stderr" ? Color.red : Color.cyan).opacity(0.16), in: RoundedRectangle(cornerRadius: 4))
-                                    Text(line.text)
-                                        .font(.system(size: 11, design: .monospaced))
-                                        .foregroundStyle(line.stream == "stderr" ? Color(red: 1.0, green: 0.72, blue: 0.72) : Color(red: 0.90, green: 0.93, blue: 0.96))
-                                        .textSelection(.enabled)
-                                        .frame(maxWidth: .infinity, alignment: .leading)
+                ZStack(alignment: .bottomTrailing) {
+                    ScrollView {
+                        LazyVStack(alignment: .leading, spacing: 4) {
+                            if filteredLines.isEmpty {
+                                Text(stream.isStreaming ? "等待容器输出日志…" : "暂无匹配的日志行")
+                                    .font(.caption.monospaced())
+                                    .foregroundStyle(Color.secondary)
+                                    .frame(maxWidth: .infinity, alignment: .center)
+                                    .padding(.vertical, 48)
+                            } else {
+                                ForEach(filteredLines) { line in
+                                    HStack(alignment: .top, spacing: 6) {
+                                        Text(line.stream == "stderr" ? "ERR" : "OUT")
+                                            .font(.system(size: 8.5, weight: .bold, design: .monospaced))
+                                            .foregroundStyle(line.stream == "stderr" ? Color.red : Color.cyan)
+                                            .padding(.horizontal, 4)
+                                            .padding(.vertical, 1)
+                                            .background(
+                                                (line.stream == "stderr" ? Color.red : Color.cyan).opacity(0.16),
+                                                in: RoundedRectangle(cornerRadius: 4)
+                                            )
+                                        Text(line.text)
+                                            .font(.system(size: 11, design: .monospaced))
+                                            .foregroundStyle(
+                                                line.stream == "stderr"
+                                                ? Color(red: 1.0, green: 0.72, blue: 0.72)
+                                                : Color(red: 0.90, green: 0.93, blue: 0.96)
+                                            )
+                                            .textSelection(.enabled)
+                                            .frame(maxWidth: .infinity, alignment: .leading)
+                                    }
+                                    .id(line.id)
                                 }
-                                .id(line.id)
+                            }
+
+                            Color.clear
+                                .frame(height: 1)
+                                .id(bottomAnchorID)
+                        }
+                        .padding(12)
+                    }
+                    .background(Color(red: 0.055, green: 0.067, blue: 0.090))
+                    .onChange(of: stream.revision) { _ in
+                        guard autoScroll, !filteredLines.isEmpty else { return }
+                        scrollToBottom(proxy: proxy, animated: hasCompletedInitialScroll)
+                        if !hasCompletedInitialScroll {
+                            hasCompletedInitialScroll = true
+                            // Second settle pass after LazyVStack finishes measuring newly inserted lines.
+                            DispatchQueue.main.asyncAfter(deadline: .now() + 0.16) {
+                                if autoScroll {
+                                    scrollToBottom(proxy: proxy, animated: false)
+                                }
                             }
                         }
                     }
-                    .padding(12)
-                }
-                .background(Color(red: 0.055, green: 0.067, blue: 0.090))
-                .onChange(of: stream.lines.count) { _ in
-                    if autoScroll, let lastId = filteredLines.last?.id {
-                        proxy.scrollTo(lastId, anchor: .bottom)
+                    .onChange(of: autoScroll) { enabled in
+                        if enabled && !filteredLines.isEmpty {
+                            scrollToBottom(proxy: proxy, animated: true)
+                        }
+                    }
+                    .onChange(of: streamFilter) { _ in
+                        if autoScroll && !filteredLines.isEmpty {
+                            scrollToBottom(proxy: proxy, animated: false)
+                        }
+                    }
+
+                    if !filteredLines.isEmpty {
+                        Button {
+                            autoScroll = true
+                            scrollToBottom(proxy: proxy, animated: true)
+                        } label: {
+                            HStack(spacing: 4) {
+                                Image(systemName: "arrow.down.to.line")
+                                Text("最新")
+                            }
+                            .font(.caption2.bold())
+                            .foregroundStyle(Color.white)
+                            .padding(.horizontal, 10)
+                            .padding(.vertical, 6)
+                            .background(Color.cyan.opacity(0.88), in: Capsule())
+                            .shadow(color: Color.black.opacity(0.35), radius: 6, y: 2)
+                        }
+                        .buttonStyle(.plain)
+                        .padding(.trailing, 14)
+                        .padding(.bottom, 14)
                     }
                 }
             }
@@ -178,6 +265,7 @@ struct DockerContainerLogsView: View {
         .background(AppTheme.canvas.ignoresSafeArea())
         .navigationTitle("\(container.name) · 日志")
         .navigationBarTitleDisplayMode(.inline)
+        .toolbar(.hidden, for: .tabBar)
         .searchable(text: $searchText, prompt: "过滤日志关键词")
         .toolbar {
             if isModal {
@@ -195,24 +283,36 @@ struct DockerContainerLogsView: View {
                     Image(systemName: copiedToast ? "checkmark" : "doc.on.doc")
                 }
 
-                if let url = exportURL {
-                    ShareLink(item: url) {
-                        Image(systemName: "square.and.arrow.up")
+                Button {
+                    if let url = buildExportURL() {
+                        shareFileItem = ShareableLogURL(url: url)
                     }
-                } else {
-                    Button {
-                        prepareExport()
-                    } label: {
-                        Image(systemName: "square.and.arrow.up")
-                    }
+                } label: {
+                    Image(systemName: "square.and.arrow.up")
                 }
             }
+        }
+        .sheet(item: $shareFileItem) { item in
+            ShareSheet(activityItems: [item.url])
         }
         .onAppear {
             restartStream()
         }
         .onDisappear {
             stream.stop()
+        }
+    }
+
+    private func scrollToBottom(proxy: ScrollViewProxy, animated: Bool) {
+        let targetId = bottomAnchorID
+        DispatchQueue.main.async {
+            if animated {
+                withAnimation(.easeOut(duration: 0.18)) {
+                    proxy.scrollTo(targetId, anchor: .bottom)
+                }
+            } else {
+                proxy.scrollTo(targetId, anchor: .bottom)
+            }
         }
     }
 
@@ -232,6 +332,7 @@ struct DockerContainerLogsView: View {
 
                 Picker("行数", selection: $tailCount) {
                     Text("100行").tag(100)
+                    Text("200行").tag(200)
                     Text("500行").tag(500)
                     Text("1000行").tag(1000)
                 }
@@ -308,15 +409,19 @@ struct DockerContainerLogsView: View {
     }
 
     private func restartStream() {
+        hasCompletedInitialScroll = false
         stream.start(containerId: container.id, tail: tailCount, timestamps: showTimestamps)
-        prepareExport()
     }
 
-    private func prepareExport() {
+    private func buildExportURL() -> URL? {
         let text = filteredLines.map { "[\($0.stream)] \($0.text)" }.joined(separator: "\n")
         let safeName = container.name.replacingOccurrences(of: "/", with: "_")
         let url = FileManager.default.temporaryDirectory.appendingPathComponent("docker-\(safeName)-logs.log")
-        try? text.write(to: url, atomically: true, encoding: .utf8)
-        exportURL = url
+        do {
+            try text.write(to: url, atomically: true, encoding: .utf8)
+            return url
+        } catch {
+            return nil
+        }
     }
 }
