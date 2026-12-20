@@ -466,7 +466,7 @@ struct ShellSFTPView: View {
     private func deleteItem(_ entry: ShellSFTPFileEntry) async {
         guard let host = selectedHost else { return }
         do {
-            try await store.sftpRemove(host: host, path: entry.path)
+            try await store.sftpRemove(host: host, path: entry.path, isDir: entry.isDir)
             await loadDirectory(path: currentPath)
         } catch {
             errorText = error.localizedDescription

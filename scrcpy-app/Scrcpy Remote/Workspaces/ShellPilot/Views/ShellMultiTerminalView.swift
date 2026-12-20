@@ -8,6 +8,7 @@
 
 import SwiftUI
 import UIKit
+import UIKit.UIGestureRecognizerSubclass
 
 struct ShellMultiTerminalView: View {
     @EnvironmentObject var store: ShellPilotStore
@@ -146,8 +147,12 @@ private struct ShellActiveTerminalWorkspace: View {
             ZStack {
                 theme.backgroundColor
 
-                ShellTerminalRepresentable(tab: tab)
-                    .id(tab.id)
+                ShellTerminalRepresentable(tab: tab) {
+                    tab.sendBytes([0x09])
+                    UIImpactFeedbackGenerator(style: .light).impactOccurred()
+                    showLocalToast("Tab 补全")
+                }
+                .id(tab.id)
 
                 if case .connecting = tab.state {
                     statusOverlayCard(
@@ -624,47 +629,339 @@ private struct ShellTerminalTabPill: View {
     }
 }
 
+// MARK: - Selection Magnifying Loupe & Touch Observer
+
+fileprivate final class ShellLoupeTouchObserverGestureRecognizer: UIGestureRecognizer {
+    var onTouchEvent: (@MainActor (UITouch, UIGestureRecognizer.State, Int) -> Void)?
+    private weak var trackedTouch: UITouch?
+
+    override func touchesBegan(_ touches: Set<UITouch>, with event: UIEvent) {
+        super.touchesBegan(touches, with: event)
+        let totalTouches = event.allTouches?.filter { $0.phase != .ended && $0.phase != .cancelled }.count ?? touches.count
+        if totalTouches > 1 {
+            if let existing = trackedTouch {
+                onTouchEvent?(existing, .cancelled, totalTouches)
+            }
+            trackedTouch = nil
+            state = .failed
+            return
+        }
+        guard trackedTouch == nil, let touch = touches.first else { return }
+        trackedTouch = touch
+        state = .began
+        onTouchEvent?(touch, .began, totalTouches)
+    }
+
+    override func touchesMoved(_ touches: Set<UITouch>, with event: UIEvent) {
+        super.touchesMoved(touches, with: event)
+        let totalTouches = event.allTouches?.filter { $0.phase != .ended && $0.phase != .cancelled }.count ?? touches.count
+        guard let tracked = trackedTouch else { return }
+        if totalTouches > 1 {
+            onTouchEvent?(tracked, .cancelled, totalTouches)
+            trackedTouch = nil
+            state = .cancelled
+            return
+        }
+        guard touches.contains(tracked) else { return }
+        state = .changed
+        onTouchEvent?(tracked, .changed, totalTouches)
+    }
+
+    override func touchesEnded(_ touches: Set<UITouch>, with event: UIEvent) {
+        super.touchesEnded(touches, with: event)
+        guard let tracked = trackedTouch, touches.contains(tracked) else { return }
+        onTouchEvent?(tracked, .ended, 0)
+        trackedTouch = nil
+        state = .ended
+    }
+
+    override func touchesCancelled(_ touches: Set<UITouch>, with event: UIEvent) {
+        super.touchesCancelled(touches, with: event)
+        guard let tracked = trackedTouch, touches.contains(tracked) else { return }
+        onTouchEvent?(tracked, .cancelled, 0)
+        trackedTouch = nil
+        state = .cancelled
+    }
+
+    override func reset() {
+        super.reset()
+        trackedTouch = nil
+    }
+}
+
+fileprivate final class ShellSelectionLoupeView: UIView {
+    private let loupeSize = CGSize(width: 152, height: 64)
+    private let zoomScale: CGFloat = 1.85
+    private let imageView = UIImageView()
+    private let borderLayer = CAShapeLayer()
+    private let topTick = UIView()
+    private let bottomTick = UIView()
+    private var isLoupeVisible = false
+    private var lastRenderTime: CFAbsoluteTime = 0
+    private var pendingRenderWorkItem: DispatchWorkItem?
+
+    override init(frame: CGRect) {
+        super.init(frame: CGRect(origin: .zero, size: CGSize(width: 152, height: 64)))
+        isUserInteractionEnabled = false
+        isHidden = true
+        alpha = 0
+
+        layer.shadowColor = UIColor.black.cgColor
+        layer.shadowOpacity = 0.32
+        layer.shadowRadius = 11
+        layer.shadowOffset = CGSize(width: 0, height: 5)
+
+        let cornerRadius = loupeSize.height * 0.5
+        imageView.frame = bounds
+        imageView.contentMode = .scaleToFill
+        imageView.layer.cornerRadius = cornerRadius
+        imageView.layer.masksToBounds = true
+        addSubview(imageView)
+
+        borderLayer.frame = bounds
+        borderLayer.path = UIBezierPath(roundedRect: bounds.insetBy(dx: 0.6, dy: 0.6), cornerRadius: cornerRadius - 0.6).cgPath
+        borderLayer.fillColor = UIColor.clear.cgColor
+        borderLayer.lineWidth = 1.25
+        layer.addSublayer(borderLayer)
+
+        let tickColor = UIColor.systemMint.withAlphaComponent(0.92)
+        topTick.frame = CGRect(x: loupeSize.width * 0.5 - 1.0, y: 2, width: 2.0, height: 6.5)
+        topTick.layer.cornerRadius = 1.0
+        topTick.backgroundColor = tickColor
+        addSubview(topTick)
+
+        bottomTick.frame = CGRect(x: loupeSize.width * 0.5 - 1.0, y: loupeSize.height - 8.5, width: 2.0, height: 6.5)
+        bottomTick.layer.cornerRadius = 1.0
+        bottomTick.backgroundColor = tickColor
+        addSubview(bottomTick)
+
+        applyTheme(isDark: true)
+    }
+
+    required init?(coder: NSCoder) {
+        fatalError("init(coder:) has not been implemented")
+    }
+
+    func applyTheme(isDark: Bool) {
+        borderLayer.strokeColor = isDark
+            ? UIColor.white.withAlphaComponent(0.32).cgColor
+            : UIColor.black.withAlphaComponent(0.18).cgColor
+        layer.shadowOpacity = isDark ? 0.42 : 0.24
+    }
+
+    func update(atHostPoint hostPoint: CGPoint, terminalView: UIView, hostView: UIView, backgroundColor: UIColor) {
+        guard hostView.bounds.width > 0, hostView.bounds.height > 0 else { return }
+        hostView.bringSubviewToFront(self)
+
+        let halfW = loupeSize.width * 0.5
+        let halfH = loupeSize.height * 0.5
+        let marginX: CGFloat = 10
+        let clampedX = min(max(hostPoint.x, halfW + marginX), max(halfW + marginX, hostView.bounds.width - halfW - marginX))
+        let preferredY = hostPoint.y - 70
+        let finalY: CGFloat = (preferredY - halfH < -16) ? min(hostView.bounds.height - halfH - 8, hostPoint.y + 66) : preferredY
+        center = CGPoint(x: clampedX, y: finalY)
+
+        if !isLoupeVisible {
+            isLoupeVisible = true
+            isHidden = false
+            transform = CGAffineTransform(scaleX: 0.72, y: 0.72)
+            UIView.animate(withDuration: 0.14, delay: 0, usingSpringWithDamping: 0.82, initialSpringVelocity: 0.6, options: [.beginFromCurrentState, .allowUserInteraction]) {
+                self.alpha = 1.0
+                self.transform = .identity
+            }
+        }
+
+        let targetInVisibleTerminal = CGPoint(
+            x: hostPoint.x - terminalView.frame.origin.x,
+            y: hostPoint.y - terminalView.frame.origin.y
+        )
+
+        let now = CFAbsoluteTimeGetCurrent()
+        let minInterval: CFAbsoluteTime = 0.025
+        pendingRenderWorkItem?.cancel()
+
+        let renderBlock = { [weak self, weak terminalView] in
+            guard let self = self, let terminalView = terminalView, self.isLoupeVisible else { return }
+            self.lastRenderTime = CFAbsoluteTimeGetCurrent()
+            self.renderSnapshot(from: terminalView, visiblePoint: targetInVisibleTerminal, fillColor: backgroundColor)
+        }
+
+        if now - lastRenderTime >= minInterval {
+            let work = DispatchWorkItem(block: renderBlock)
+            pendingRenderWorkItem = work
+            DispatchQueue.main.async(execute: work)
+        } else {
+            let delay = minInterval - (now - lastRenderTime)
+            let work = DispatchWorkItem(block: renderBlock)
+            pendingRenderWorkItem = work
+            DispatchQueue.main.asyncAfter(deadline: .now() + delay, execute: work)
+        }
+    }
+
+    func hide() {
+        pendingRenderWorkItem?.cancel()
+        pendingRenderWorkItem = nil
+        guard isLoupeVisible else { return }
+        isLoupeVisible = false
+        UIView.animate(withDuration: 0.12, delay: 0, options: [.beginFromCurrentState, .allowUserInteraction]) {
+            self.alpha = 0
+            self.transform = CGAffineTransform(scaleX: 0.78, y: 0.78)
+        } completion: { _ in
+            if !self.isLoupeVisible {
+                self.isHidden = true
+                self.imageView.image = nil
+            }
+        }
+    }
+
+    private func renderSnapshot(from terminalView: UIView, visiblePoint: CGPoint, fillColor: UIColor) {
+        let format = UIGraphicsImageRendererFormat()
+        format.scale = UIScreen.main.scale
+        format.opaque = true
+        let renderer = UIGraphicsImageRenderer(size: loupeSize, format: format)
+        let snapshot = renderer.image { ctx in
+            fillColor.setFill()
+            ctx.fill(CGRect(origin: .zero, size: loupeSize))
+
+            let cg = ctx.cgContext
+            cg.interpolationQuality = .high
+            cg.translateBy(x: loupeSize.width * 0.5, y: loupeSize.height * 0.5)
+            cg.scaleBy(x: zoomScale, y: zoomScale)
+            cg.translateBy(x: -visiblePoint.x, y: -visiblePoint.y)
+
+            let srcW = loupeSize.width / zoomScale + 4
+            let srcH = loupeSize.height / zoomScale + 4
+            let clipRect = CGRect(
+                x: visiblePoint.x - srcW * 0.5,
+                y: visiblePoint.y - srcH * 0.5,
+                width: srcW,
+                height: srcH
+            )
+            cg.clip(to: clipRect)
+            terminalView.layer.render(in: cg)
+        }
+        imageView.image = snapshot
+    }
+}
+
+fileprivate final class ShellTerminalContainerView: UIView {
+    let loupeView = ShellSelectionLoupeView()
+    weak var attachedTerminalView: ShellPilotTerminalView?
+
+    override init(frame: CGRect) {
+        super.init(frame: frame)
+        clipsToBounds = false
+        addSubview(loupeView)
+    }
+
+    required init?(coder: NSCoder) {
+        fatalError("init(coder:) has not been implemented")
+    }
+
+    func attach(_ tv: ShellPilotTerminalView) {
+        attachedTerminalView = tv
+        if tv.superview !== self {
+            tv.removeFromSuperview()
+            tv.frame = bounds
+            tv.autoresizingMask = [.flexibleWidth, .flexibleHeight]
+            insertSubview(tv, belowSubview: loupeView)
+        }
+        bringSubviewToFront(loupeView)
+    }
+}
+
 // MARK: - SwiftTerm Container Representable (Preserves Tab TerminalView)
 
 private struct ShellTerminalRepresentable: UIViewRepresentable {
     @ObservedObject var tab: ShellTerminalTab
+    let onDoubleTap: () -> Void
 
     func makeCoordinator() -> Coordinator {
-        Coordinator(tab: tab)
+        Coordinator(tab: tab, onDoubleTap: onDoubleTap)
     }
 
-    func makeUIView(context: Context) -> UIView {
-        let container = UIView(frame: .zero)
+    func makeUIView(context: Context) -> ShellTerminalContainerView {
+        let container = ShellTerminalContainerView(frame: .zero)
         container.backgroundColor = tab.activeTheme.backgroundUIColor
+        container.loupeView.applyTheme(isDark: tab.activeTheme.isDark)
+
+        // Pinch-to-zoom font size gesture
         let pinch = UIPinchGestureRecognizer(target: context.coordinator, action: #selector(Coordinator.handlePinch(_:)))
+        pinch.cancelsTouchesInView = false
         container.addGestureRecognizer(pinch)
-        attachTerminal(into: container)
+
+        // Passive touch observer driving the magnifying loupe while dragging selection handles
+        let loupeObserver = ShellLoupeTouchObserverGestureRecognizer()
+        loupeObserver.cancelsTouchesInView = false
+        loupeObserver.delaysTouchesBegan = false
+        loupeObserver.delaysTouchesEnded = false
+        loupeObserver.delegate = context.coordinator
+        loupeObserver.onTouchEvent = { [weak coordinator = context.coordinator, weak container] touch, state, touchCount in
+            guard let coordinator, let container else { return }
+            coordinator.handleSelectionLoupeTouch(touch, state: state, touchCount: touchCount, in: container)
+        }
+        container.addGestureRecognizer(loupeObserver)
+        context.coordinator.loupeObserverGesture = loupeObserver
+
+        attachTerminal(into: container, coordinator: context.coordinator)
         return container
     }
 
-    func updateUIView(_ uiView: UIView, context: Context) {
+    func updateUIView(_ uiView: ShellTerminalContainerView, context: Context) {
         context.coordinator.tab = tab
+        context.coordinator.onDoubleTap = onDoubleTap
         uiView.backgroundColor = tab.activeTheme.backgroundUIColor
-        attachTerminal(into: uiView)
+        uiView.loupeView.applyTheme(isDark: tab.activeTheme.isDark)
+        attachTerminal(into: uiView, coordinator: context.coordinator)
         tab.applyThemeAndFont()
     }
 
-    private func attachTerminal(into container: UIView) {
+    private func attachTerminal(into container: ShellTerminalContainerView, coordinator: Coordinator) {
         let tv = tab.ensureTerminalView()
-        if tv.superview !== container {
-            tv.removeFromSuperview()
-            tv.frame = container.bounds
-            tv.autoresizingMask = [.flexibleWidth, .flexibleHeight]
-            container.addSubview(tv)
-        }
+        tv.inputAccessoryView = nil
+        container.attach(tv)
+        coordinator.installDoubleTapIfNeeded(on: tv)
     }
 
-    final class Coordinator: NSObject {
+    final class Coordinator: NSObject, UIGestureRecognizerDelegate {
         weak var tab: ShellTerminalTab?
+        var onDoubleTap: () -> Void
+        weak var doubleTapGesture: UITapGestureRecognizer?
+        weak var loupeObserverGesture: UIGestureRecognizer?
         private var startFontSize: Double = 14.0
+        private var loupeTouchStartOffset: CGPoint = .zero
+        private var loupeTouchStartPoint: CGPoint = .zero
+        private var loupeWasSelectionActiveAtStart: Bool = false
+        private var loupeActiveForCurrentTouch: Bool = false
+        private var loupeArmTask: Task<Void, Never>?
 
-        init(tab: ShellTerminalTab) {
+        init(tab: ShellTerminalTab, onDoubleTap: @escaping () -> Void) {
             self.tab = tab
+            self.onDoubleTap = onDoubleTap
+        }
+
+        @MainActor
+        func installDoubleTapIfNeeded(on tv: ShellPilotTerminalView) {
+            if let existing = doubleTapGesture, existing.view === tv {
+                return
+            }
+            if let old = doubleTapGesture {
+                old.view?.removeGestureRecognizer(old)
+            }
+            let doubleTap = UITapGestureRecognizer(target: self, action: #selector(handleDoubleTap(_:)))
+            doubleTap.numberOfTapsRequired = 2
+            doubleTap.numberOfTouchesRequired = 1
+            doubleTap.cancelsTouchesInView = false
+            doubleTap.delegate = self
+            for existing in tv.gestureRecognizers ?? [] {
+                if let existingTap = existing as? UITapGestureRecognizer,
+                   existingTap.numberOfTapsRequired == 2,
+                   existingTap.numberOfTouchesRequired == 1 {
+                    existingTap.require(toFail: doubleTap)
+                }
+            }
+            tv.addGestureRecognizer(doubleTap)
+            doubleTapGesture = doubleTap
         }
 
         @MainActor
@@ -682,6 +979,123 @@ private struct ShellTerminalRepresentable: UIViewRepresentable {
             default:
                 break
             }
+        }
+
+        @MainActor
+        @objc func handleDoubleTap(_ gr: UITapGestureRecognizer) {
+            guard gr.state == .ended else { return }
+            if let tv = gr.view as? ShellPilotTerminalView, tv.isTerminalSelectionActive {
+                return
+            }
+            onDoubleTap()
+        }
+
+        @MainActor
+        fileprivate func handleSelectionLoupeTouch(
+            _ touch: UITouch,
+            state: UIGestureRecognizer.State,
+            touchCount: Int,
+            in container: ShellTerminalContainerView
+        ) {
+            guard let tv = container.attachedTerminalView else { return }
+            let loupe = container.loupeView
+            let pointInHost = touch.location(in: container)
+            let bgColor = tab?.activeTheme.backgroundUIColor ?? UIColor.black
+
+            switch state {
+            case .began:
+                loupeArmTask?.cancel()
+                loupeTouchStartOffset = tv.contentOffset
+                loupeTouchStartPoint = pointInHost
+                loupeWasSelectionActiveAtStart = tv.isTerminalSelectionActive
+                loupeActiveForCurrentTouch = false
+
+                if loupeWasSelectionActiveAtStart {
+                    loupeArmTask = Task { @MainActor [weak self, weak container, weak touch] in
+                        try? await Task.sleep(nanoseconds: 140_000_000)
+                        guard !Task.isCancelled,
+                              let self,
+                              let container,
+                              let touch,
+                              let tv = container.attachedTerminalView else { return }
+                        guard touch.phase != .ended, touch.phase != .cancelled else { return }
+                        let scrolled = abs(tv.contentOffset.y - self.loupeTouchStartOffset.y) > 2.0
+                            || abs(tv.contentOffset.x - self.loupeTouchStartOffset.x) > 2.0
+                        guard !scrolled, tv.isTerminalSelectionActive else { return }
+                        self.loupeActiveForCurrentTouch = true
+                        let bg = self.tab?.activeTheme.backgroundUIColor ?? UIColor.black
+                        container.loupeView.update(
+                            atHostPoint: touch.location(in: container),
+                            terminalView: tv,
+                            hostView: container,
+                            backgroundColor: bg
+                        )
+                    }
+                }
+
+            case .changed:
+                if touchCount > 1 {
+                    loupeArmTask?.cancel()
+                    loupeActiveForCurrentTouch = false
+                    loupe.hide()
+                    return
+                }
+
+                let scrolled = abs(tv.contentOffset.y - loupeTouchStartOffset.y) > 2.0
+                    || abs(tv.contentOffset.x - loupeTouchStartOffset.x) > 2.0
+                if scrolled {
+                    loupeArmTask?.cancel()
+                    if loupeActiveForCurrentTouch {
+                        loupeActiveForCurrentTouch = false
+                        loupe.hide()
+                    }
+                    return
+                }
+
+                let selectionActive = tv.isTerminalSelectionActive
+                let dx = pointInHost.x - loupeTouchStartPoint.x
+                let dy = pointInHost.y - loupeTouchStartPoint.y
+                let movedDistance = hypot(dx, dy)
+
+                if selectionActive && (loupeActiveForCurrentTouch || movedDistance >= 2.0) {
+                    loupeArmTask?.cancel()
+                    loupeActiveForCurrentTouch = true
+                    loupe.update(
+                        atHostPoint: pointInHost,
+                        terminalView: tv,
+                        hostView: container,
+                        backgroundColor: bgColor
+                    )
+                } else if !selectionActive && loupeActiveForCurrentTouch {
+                    loupeActiveForCurrentTouch = false
+                    loupe.hide()
+                }
+
+            case .ended, .cancelled, .failed:
+                loupeArmTask?.cancel()
+                loupeArmTask = nil
+                loupeActiveForCurrentTouch = false
+                loupeWasSelectionActiveAtStart = false
+                loupe.hide()
+
+            default:
+                break
+            }
+        }
+
+        func gestureRecognizer(
+            _ gestureRecognizer: UIGestureRecognizer,
+            shouldRecognizeSimultaneouslyWith otherGestureRecognizer: UIGestureRecognizer
+        ) -> Bool {
+            if gestureRecognizer === loupeObserverGesture || otherGestureRecognizer === loupeObserverGesture {
+                return true
+            }
+            if gestureRecognizer === doubleTapGesture,
+               let otherTap = otherGestureRecognizer as? UITapGestureRecognizer,
+               otherTap.numberOfTapsRequired == 1 {
+                return true
+            }
+            return false
         }
     }
 }

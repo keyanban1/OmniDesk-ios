@@ -72,6 +72,94 @@ final class ShellPilotTerminalView: TerminalView {
         }
         super.deleteBackward()
     }
+
+    private static func unwrapOptional(_ value: Any) -> Any? {
+        let mirror = Mirror(reflecting: value)
+        guard mirror.displayStyle == .optional else { return value }
+        return mirror.children.first?.value
+    }
+
+    private static func inspectSelectionObjectForActive(_ raw: Any) -> Bool {
+        guard let service = unwrapOptional(raw) else { return false }
+        var sm: Mirror? = Mirror(reflecting: service)
+        while let current = sm {
+            for child in current.children {
+                guard let label = child.label else { continue }
+                let lower = label.lowercased()
+                if lower == "active" || lower == "_active" ||
+                   lower == "isactive" || lower == "_isactive" ||
+                   lower == "hasselectionrange" || lower == "_hasselectionrange" {
+                    if let flag = unwrapOptional(child.value) as? Bool {
+                        return flag
+                    }
+                }
+            }
+            sm = current.superclassMirror
+        }
+        return false
+    }
+
+    /// Detects whether SwiftTerm currently has an active text selection (handles visible),
+    /// matching `SSHTerminalViewControl` in the original SSH terminal.
+    var isTerminalSelectionActive: Bool {
+        if let selRange = selectedTextRange, !selRange.isEmpty {
+            return true
+        }
+
+        var mirror: Mirror? = Mirror(reflecting: self)
+        while let current = mirror {
+            for child in current.children {
+                guard let label = child.label else { continue }
+                let lower = label.lowercased()
+                if lower == "selection" || lower == "_selection" {
+                    if Self.inspectSelectionObjectForActive(child.value) {
+                        return true
+                    }
+                } else if (lower.contains("selection") || lower.contains("handle")) &&
+                          (lower.contains("drag") || lower.contains("active")) {
+                    if let flag = Self.unwrapOptional(child.value) as? Bool, flag {
+                        return true
+                    }
+                    if lower.contains("drag"), Self.unwrapOptional(child.value) != nil {
+                        return true
+                    }
+                }
+            }
+            mirror = current.superclassMirror
+        }
+
+        for subview in subviews where !subview.isHidden && subview.alpha > 0.01 {
+            let typeName = String(describing: type(of: subview)).lowercased()
+            if typeName.contains("selection") || typeName.contains("handle") {
+                return true
+            }
+        }
+        if let sublayers = layer.sublayers {
+            for sublayer in sublayers where !sublayer.isHidden && sublayer.opacity > 0.01 {
+                let name = (sublayer.name ?? "").lowercased()
+                let typeName = String(describing: type(of: sublayer)).lowercased()
+                if name.contains("selection") || name.contains("handle") ||
+                   typeName.contains("selection") || typeName.contains("handle") {
+                    return true
+                }
+            }
+        }
+
+        for subview in subviews {
+            for gr in subview.gestureRecognizers ?? [] {
+                if (gr is UIPanGestureRecognizer || gr is UILongPressGestureRecognizer) &&
+                   (gr.state == .began || gr.state == .changed) {
+                    return true
+                }
+            }
+        }
+        for gr in gestureRecognizers ?? [] {
+            if gr is UILongPressGestureRecognizer && (gr.state == .began || gr.state == .changed) {
+                return true
+            }
+        }
+        return false
+    }
 }
 
 // MARK: - Multi-Tab Terminal Session
@@ -158,8 +246,10 @@ final class ShellTerminalTab: ObservableObject, Identifiable {
         }
         ShellPilotTerminalView.installWorkarounds()
         let tv = ShellPilotTerminalView(frame: CGRect(x: 0, y: 0, width: 390, height: 500))
+        // Disable SwiftTerm's built-in TerminalAccessory so it never stacks a duplicate row above our SwiftUI extraKeysBar.
+        tv.inputAccessoryView = nil
         tv.autoresizingMask = [.flexibleWidth, .flexibleHeight]
-        tv.allowMouseReporting = false
+        tv.allowMouseReporting = true
         tv.optionAsMetaKey = true
         tv.autocorrectionType = .no
         tv.autocapitalizationType = .none
@@ -397,7 +487,7 @@ final class ShellTerminalTab: ObservableObject, Identifiable {
         switch event.type {
         case "connected":
             let route = event.route ?? "lan"
-            let address = event.address ?? host.endpointSubtitle
+            let address = event.resolvedAddress ?? host.endpointSubtitle
             state = .connected(route: route, address: address)
             if let fp = event.fingerprint, !fp.isEmpty {
                 let targetHost = Self.extractHostOnly(from: address, fallback: host.primaryAddress)
@@ -413,8 +503,8 @@ final class ShellTerminalTab: ObservableObject, Identifiable {
         case "host_key_mismatch":
             let info = ShellHostKeyMismatchInfo(
                 hostAddress: event.hostAddress ?? host.endpointSubtitle,
-                expectedFingerprint: event.expectedFingerprint ?? "",
-                actualFingerprint: event.actualFingerprint ?? "",
+                expectedFingerprint: event.resolvedExpectedFingerprint ?? "",
+                actualFingerprint: event.resolvedActualFingerprint ?? "",
                 keyType: event.keyType ?? "ssh"
             )
             state = .hostKeyMismatch(info)
@@ -472,8 +562,15 @@ final class ShellTerminalTab: ObservableObject, Identifiable {
         func hostCurrentDirectoryUpdate(source: TerminalView, directory: String?) {}
 
         func send(source: TerminalView, data: ArraySlice<UInt8>) {
-            if let custom = source as? ShellPilotTerminalView, custom.isSuppressingSentinelSend {
-                return
+            if let custom = source as? ShellPilotTerminalView {
+                if custom.isSuppressingSentinelSend {
+                    return
+                }
+                if data.count == 1, let first = data.first, first == 0x7F || first == 0x08 {
+                    DispatchQueue.main.async {
+                        custom.ensureBackspaceSentinel(minOffset: 1)
+                    }
+                }
             }
             let bytes = Array(data)
             Task { @MainActor [weak self] in
@@ -984,24 +1081,24 @@ final class ShellPilotStore: ObservableObject {
         }
 
         let hostSecrets = loadHostSecrets(for: host.id)
-        var authMethod = "password"
+        var authType = "password"
         var password = ""
         var privateKey = ""
         var passphrase = ""
 
         switch host.authMode {
         case .password:
-            authMethod = "password"
+            authType = "password"
             password = hostSecrets.password
         case .keychainKey:
-            authMethod = "privateKey"
+            authType = "private_key"
             if let keyId = host.keyId {
                 let keySecrets = loadKeySecrets(for: keyId)
                 privateKey = keySecrets.privateKeyPEM
                 passphrase = keySecrets.passphrase
             }
         case .inlineKey:
-            authMethod = "privateKey"
+            authType = "private_key"
             privateKey = hostSecrets.inlinePrivateKey
             passphrase = hostSecrets.inlinePassphrase
         }
@@ -1031,7 +1128,7 @@ final class ShellPilotStore: ObservableObject {
             tailscaleHost: host.tailscaleHost.trimmingCharacters(in: .whitespacesAndNewlines),
             port: host.port > 0 ? host.port : 22,
             username: host.username.trimmingCharacters(in: .whitespacesAndNewlines).isEmpty ? "root" : host.username.trimmingCharacters(in: .whitespacesAndNewlines),
-            authMethod: authMethod,
+            authType: authType,
             password: password,
             privateKey: privateKey,
             passphrase: passphrase,
@@ -1085,23 +1182,23 @@ final class ShellPilotStore: ObservableObject {
             try BridgeClient.shared.ensureRunning()
             let payload: ShellHostConfigPayload
             if let secretsOverride {
-                let authMethod: String
+                let authType: String
                 var pwd = ""
                 var priv = ""
                 var pass = ""
                 switch host.authMode {
                 case .password:
-                    authMethod = "password"
+                    authType = "password"
                     pwd = secretsOverride.password
                 case .keychainKey:
-                    authMethod = "privateKey"
+                    authType = "private_key"
                     if let keyId = host.keyId {
                         let ks = loadKeySecrets(for: keyId)
                         priv = ks.privateKeyPEM
                         pass = ks.passphrase
                     }
                 case .inlineKey:
-                    authMethod = "privateKey"
+                    authType = "private_key"
                     priv = secretsOverride.inlinePrivateKey
                     pass = secretsOverride.inlinePassphrase
                 }
@@ -1113,7 +1210,7 @@ final class ShellPilotStore: ObservableObject {
                     tailscaleHost: host.tailscaleHost.trimmingCharacters(in: .whitespacesAndNewlines),
                     port: host.port > 0 ? host.port : 22,
                     username: host.username,
-                    authMethod: authMethod,
+                    authType: authType,
                     password: pwd,
                     privateKey: priv,
                     passphrase: pass,
@@ -1128,7 +1225,7 @@ final class ShellPilotStore: ObservableObject {
             let res: ShellProbeResult = try await BridgeClient.shared.requestEncodableJSON(
                 method: "POST",
                 path: "/_bridge/shell/probe",
-                body: ShellProbeRequest(host: payload),
+                body: payload,
                 timeoutSeconds: 12
             )
             probeResults[host.id] = res
@@ -1175,13 +1272,13 @@ final class ShellPilotStore: ObservableObject {
         )
     }
 
-    func sftpRemove(host: ShellHostProfile, path: String) async throws {
+    func sftpRemove(host: ShellHostProfile, path: String, isDir: Bool = false) async throws {
         try BridgeClient.shared.ensureRunning()
         let payload = try buildPayload(for: host, trustChangedHostKey: true)
         let _: [String: Bool] = try await BridgeClient.shared.requestEncodableJSON(
             method: "POST",
-            path: "/_bridge/shell/sftp/remove",
-            body: ShellSFTPPathRequest(host: payload, path: path),
+            path: "/_bridge/shell/sftp/delete",
+            body: ShellSFTPPathRequest(host: payload, path: path, isDir: isDir),
             timeoutSeconds: 20
         )
     }

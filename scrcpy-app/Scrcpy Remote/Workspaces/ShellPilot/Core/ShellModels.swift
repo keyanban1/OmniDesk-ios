@@ -275,7 +275,7 @@ final class ShellHostConfigPayload: Encodable {
     let tailscaleHost: String
     let port: Int
     let username: String
-    let authMethod: String
+    let authType: String
     let password: String
     let privateKey: String
     let passphrase: String
@@ -291,7 +291,7 @@ final class ShellHostConfigPayload: Encodable {
         tailscaleHost: String,
         port: Int,
         username: String,
-        authMethod: String,
+        authType: String,
         password: String,
         privateKey: String,
         passphrase: String,
@@ -306,7 +306,7 @@ final class ShellHostConfigPayload: Encodable {
         self.tailscaleHost = tailscaleHost
         self.port = port
         self.username = username
-        self.authMethod = authMethod
+        self.authType = authType
         self.password = password
         self.privateKey = privateKey
         self.passphrase = passphrase
@@ -334,17 +334,20 @@ struct ShellTerminalResizePayload: Encodable {
 struct ShellTerminalServerEvent: Decodable {
     let type: String
     let route: String?
+    let target: String?
     let address: String?
     let fingerprint: String?
     let keyType: String?
+    let expected: String?
+    let actual: String?
     let expectedFingerprint: String?
     let actualFingerprint: String?
     let hostAddress: String?
     let message: String?
-}
 
-struct ShellProbeRequest: Encodable {
-    let host: ShellHostConfigPayload
+    var resolvedAddress: String? { target ?? address }
+    var resolvedExpectedFingerprint: String? { expected ?? expectedFingerprint }
+    var resolvedActualFingerprint: String? { actual ?? actualFingerprint }
 }
 
 struct ShellProbeResult: Decodable, Equatable {
@@ -371,14 +374,20 @@ struct ShellProbeResult: Decodable, Equatable {
     init(from decoder: Decoder) throws {
         let c = try decoder.container(keyedBy: CodingKeys.self)
         self.reachable = try c.decodeIfPresent(Bool.self, forKey: .reachable) ?? false
-        self.route = try c.decodeIfPresent(String.self, forKey: .route) ?? ""
-        self.address = try c.decodeIfPresent(String.self, forKey: .address) ?? ""
+        self.route = try c.decodeIfPresent(String.self, forKey: .usedRoute)
+            ?? (try c.decodeIfPresent(String.self, forKey: .route))
+            ?? ""
+        self.address = try c.decodeIfPresent(String.self, forKey: .target)
+            ?? (try c.decodeIfPresent(String.self, forKey: .address))
+            ?? ""
         self.latencyMs = try c.decodeIfPresent(Int.self, forKey: .latencyMs) ?? 0
-        self.error = try c.decodeIfPresent(String.self, forKey: .error)
+        let msg = try c.decodeIfPresent(String.self, forKey: .message)
+            ?? (try c.decodeIfPresent(String.self, forKey: .error))
+        self.error = reachable ? nil : msg
     }
 
     enum CodingKeys: String, CodingKey {
-        case reachable, route, address, latencyMs, error
+        case reachable, usedRoute, route, target, address, latencyMs, message, error
     }
 }
 
@@ -397,6 +406,13 @@ struct ShellKeygenResult: Decodable {
 struct ShellSFTPPathRequest: Encodable {
     let host: ShellHostConfigPayload
     let path: String
+    let isDir: Bool
+
+    init(host: ShellHostConfigPayload, path: String, isDir: Bool = false) {
+        self.host = host
+        self.path = path
+        self.isDir = isDir
+    }
 }
 
 struct ShellSFTPRenameRequest: Encodable {
@@ -415,11 +431,36 @@ struct ShellSFTPFileEntry: Decodable, Identifiable, Equatable {
     let name: String
     let path: String
     let isDir: Bool
+    let isSymlink: Bool
     let size: Int64
-    let mode: String
+    let modeString: String
     let modTime: Int64
 
     var id: String { path }
+    var mode: String { modeString }
+
+    init(from decoder: Decoder) throws {
+        let c = try decoder.container(keyedBy: CodingKeys.self)
+        self.name = try c.decodeIfPresent(String.self, forKey: .name) ?? ""
+        self.path = try c.decodeIfPresent(String.self, forKey: .path) ?? ""
+        self.isDir = try c.decodeIfPresent(Bool.self, forKey: .isDir) ?? false
+        self.isSymlink = try c.decodeIfPresent(Bool.self, forKey: .isSymlink) ?? false
+        if let signed = try? c.decodeIfPresent(Int64.self, forKey: .size) {
+            self.size = signed
+        } else if let unsigned = try? c.decodeIfPresent(UInt64.self, forKey: .size) {
+            self.size = Int64(min(unsigned, UInt64(Int64.max)))
+        } else {
+            self.size = 0
+        }
+        self.modeString = try c.decodeIfPresent(String.self, forKey: .modeString)
+            ?? (try c.decodeIfPresent(String.self, forKey: .mode))
+            ?? ""
+        self.modTime = try c.decodeIfPresent(Int64.self, forKey: .modTime) ?? 0
+    }
+
+    enum CodingKeys: String, CodingKey {
+        case name, path, isDir, isSymlink, size, modeString, mode, modTime
+    }
 
     var formattedSize: String {
         if isDir { return "目录" }
@@ -473,12 +514,36 @@ struct ShellSFTPTextResponse: Decodable {
     let path: String
     let content: String
     let size: Int64
+
+    init(from decoder: Decoder) throws {
+        let c = try decoder.container(keyedBy: CodingKeys.self)
+        self.path = try c.decodeIfPresent(String.self, forKey: .path) ?? ""
+        self.content = try c.decodeIfPresent(String.self, forKey: .content) ?? ""
+        self.size = try c.decodeIfPresent(Int64.self, forKey: .size) ?? 0
+    }
+
+    enum CodingKeys: String, CodingKey {
+        case path, content, size
+    }
 }
 
 struct ShellSFTPUploadResponse: Decodable {
     let ok: Bool
-    let path: String
-    let written: Int64
+    let bytes: Int64
+
+    var written: Int64 { bytes }
+
+    init(from decoder: Decoder) throws {
+        let c = try decoder.container(keyedBy: CodingKeys.self)
+        self.ok = try c.decodeIfPresent(Bool.self, forKey: .ok) ?? true
+        self.bytes = try c.decodeIfPresent(Int64.self, forKey: .bytes)
+            ?? (try c.decodeIfPresent(Int64.self, forKey: .written))
+            ?? 0
+    }
+
+    enum CodingKeys: String, CodingKey {
+        case ok, bytes, written
+    }
 }
 
 struct ShellForwardStartRequest: Encodable {
@@ -501,8 +566,8 @@ struct ShellForwardStatus: Decodable, Identifiable, Equatable {
     let hostName: String
     let listenAddr: String
     let localPort: Int
-    let remoteHost: String
-    let remotePort: Int
+    let remoteAddr: String
+    let usedRoute: String
     let activeConns: Int64
     let totalConns: Int64
     let bytesUp: Int64
@@ -518,19 +583,24 @@ struct ShellForwardStatus: Decodable, Identifiable, Equatable {
         self.hostName = try c.decodeIfPresent(String.self, forKey: .hostName) ?? ""
         self.listenAddr = try c.decodeIfPresent(String.self, forKey: .listenAddr) ?? ""
         self.localPort = try c.decodeIfPresent(Int.self, forKey: .localPort) ?? 0
-        self.remoteHost = try c.decodeIfPresent(String.self, forKey: .remoteHost) ?? ""
-        self.remotePort = try c.decodeIfPresent(Int.self, forKey: .remotePort) ?? 0
+        self.remoteAddr = try c.decodeIfPresent(String.self, forKey: .remoteAddr) ?? ""
+        self.usedRoute = try c.decodeIfPresent(String.self, forKey: .usedRoute) ?? ""
         self.activeConns = try c.decodeIfPresent(Int64.self, forKey: .activeConns) ?? 0
         self.totalConns = try c.decodeIfPresent(Int64.self, forKey: .totalConns) ?? 0
-        self.bytesUp = try c.decodeIfPresent(Int64.self, forKey: .bytesUp) ?? 0
-        self.bytesDown = try c.decodeIfPresent(Int64.self, forKey: .bytesDown) ?? 0
-        self.running = try c.decodeIfPresent(Bool.self, forKey: .running) ?? false
+        self.bytesUp = try c.decodeIfPresent(Int64.self, forKey: .bytesSent)
+            ?? (try c.decodeIfPresent(Int64.self, forKey: .bytesUp))
+            ?? 0
+        self.bytesDown = try c.decodeIfPresent(Int64.self, forKey: .bytesRecv)
+            ?? (try c.decodeIfPresent(Int64.self, forKey: .bytesDown))
+            ?? 0
+        // Go forward/list and forward/start only return active rules, so default running = true when absent.
+        self.running = try c.decodeIfPresent(Bool.self, forKey: .running) ?? !self.listenAddr.isEmpty
         self.lastError = try c.decodeIfPresent(String.self, forKey: .lastError)
     }
 
     enum CodingKeys: String, CodingKey {
-        case id, name, hostId, hostName, listenAddr, localPort, remoteHost, remotePort
-        case activeConns, totalConns, bytesUp, bytesDown, running, lastError
+        case id, name, hostId, hostName, listenAddr, localPort, remoteAddr, usedRoute
+        case activeConns, totalConns, bytesSent, bytesRecv, bytesUp, bytesDown, running, lastError
     }
 }
 
