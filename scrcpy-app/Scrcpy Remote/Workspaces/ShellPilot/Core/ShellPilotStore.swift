@@ -351,6 +351,12 @@ final class ShellTerminalTab: ObservableObject, Identifiable {
         connect(trustChangedHostKey: trustChangedHostKey)
     }
 
+    func resignKeyboard() {
+        if let tv = ownedTerminalView, tv.isFirstResponder {
+            _ = tv.resignFirstResponder()
+        }
+    }
+
     func disconnect(silent: Bool = false) {
         isManualDisconnect = true
         receiveTask?.cancel()
@@ -633,6 +639,7 @@ final class ShellPilotStore: ObservableObject {
 
     @Published var terminalTabs: [ShellTerminalTab] = []
     @Published var activeTerminalTabId: UUID? = nil
+    @Published var isTerminalPresented: Bool = false
 
     @Published var actionNotice: String? = nil
     @Published var errorMessage: String? = nil
@@ -898,6 +905,9 @@ final class ShellPilotStore: ObservableObject {
         if let active = activeTerminalTabId, !terminalTabs.contains(where: { $0.id == active }) {
             activeTerminalTabId = terminalTabs.first?.id
         }
+        if terminalTabs.isEmpty {
+            isTerminalPresented = false
+        }
         hosts.removeAll { $0.id == hostId }
         // Clear any jumpHostId references pointing to deleted host
         for idx in hosts.indices where hosts[idx].jumpHostId == hostId {
@@ -1006,7 +1016,15 @@ final class ShellPilotStore: ObservableObject {
         }
         let payload = snippet.sendEnter ? (snippet.command + "\n") : snippet.command
         tab.sendText(payload)
+        let needsTabSwitch = selectedTab != .terminals
         selectedTab = .terminals
+        if needsTabSwitch && !isTerminalPresented {
+            DispatchQueue.main.async { [weak self] in
+                self?.isTerminalPresented = true
+            }
+        } else {
+            isTerminalPresented = true
+        }
         showNotice("已发送：\(snippet.title)")
     }
 
@@ -1108,34 +1126,79 @@ final class ShellPilotStore: ObservableObject {
     // MARK: - Multi-Tab Terminal Controls
 
     func openTerminal(for host: ShellHostProfile, forceNewTab: Bool = false) {
+        let needsTabSwitch = selectedTab != .terminals
+        let present = { [weak self] in
+            guard let self else { return }
+            if needsTabSwitch && !self.isTerminalPresented {
+                DispatchQueue.main.async { [weak self] in
+                    self?.isTerminalPresented = true
+                }
+            } else {
+                self.isTerminalPresented = true
+            }
+        }
+
         if !forceNewTab,
            let existing = terminalTabs.first(where: { $0.hostId == host.id && ($0.state.isConnected || $0.state.isConnecting) }) {
             activeTerminalTabId = existing.id
             selectedTab = .terminals
+            present()
             return
         }
         let tab = ShellTerminalTab(host: host)
         terminalTabs.append(tab)
         activeTerminalTabId = tab.id
         selectedTab = .terminals
+        present()
         tab.connect()
+    }
+
+    func presentTerminalTab(_ tabId: UUID) {
+        guard terminalTabs.contains(where: { $0.id == tabId }) else { return }
+        activeTerminalTabId = tabId
+        selectedTab = .terminals
+        isTerminalPresented = true
+    }
+
+    func dismissTerminalToList() {
+        if let active = activeTerminalTab {
+            active.resignKeyboard()
+        }
+        isTerminalPresented = false
     }
 
     func closeTerminalTab(_ tabId: UUID) {
         guard let idx = terminalTabs.firstIndex(where: { $0.id == tabId }) else { return }
+        terminalTabs[idx].resignKeyboard()
         terminalTabs[idx].disconnect(silent: true)
         terminalTabs.remove(at: idx)
         if activeTerminalTabId == tabId {
             if terminalTabs.isEmpty {
                 activeTerminalTabId = nil
+                isTerminalPresented = false
             } else {
                 let nextIdx = min(idx, terminalTabs.count - 1)
                 activeTerminalTabId = terminalTabs[nextIdx].id
             }
+        } else if terminalTabs.isEmpty {
+            isTerminalPresented = false
         }
     }
 
+    func closeAllTerminalTabs() {
+        for tab in terminalTabs {
+            tab.resignKeyboard()
+            tab.disconnect(silent: true)
+        }
+        terminalTabs.removeAll()
+        activeTerminalTabId = nil
+        isTerminalPresented = false
+    }
+
     func openSFTP(for host: ShellHostProfile) {
+        if isTerminalPresented {
+            dismissTerminalToList()
+        }
         selectedSFTPHostId = host.id
         selectedTab = .sftp
     }

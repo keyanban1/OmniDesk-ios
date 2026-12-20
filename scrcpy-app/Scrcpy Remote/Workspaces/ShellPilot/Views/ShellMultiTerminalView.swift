@@ -16,63 +16,133 @@ struct ShellMultiTerminalView: View {
 
     @State private var showSnippetsSheet: Bool = false
     @State private var toastText: String? = nil
+    @State private var showCloseAllAlert: Bool = false
 
     var body: some View {
         NavigationStack {
-            Group {
-                if store.terminalTabs.isEmpty {
-                    emptyTerminalsView
-                } else if let activeTab = store.activeTerminalTab {
-                    ShellActiveTerminalWorkspace(
-                        tab: activeTab,
-                        extraKeyStore: extraKeyStore,
-                        showSnippetsSheet: $showSnippetsSheet,
-                        toastText: $toastText
-                    )
-                }
-            }
-            .background(AppTheme.canvas.ignoresSafeArea())
-            .toolbar(store.terminalTabs.isEmpty ? .visible : .hidden, for: .navigationBar)
-            .navigationTitle("SSH 终端")
-            .navigationBarTitleDisplayMode(.inline)
-            .toolbar {
-                if store.terminalTabs.isEmpty {
+            sessionsOverviewList
+                .background(AppTheme.canvas.ignoresSafeArea())
+                .navigationTitle("SSH 终端")
+                .navigationBarTitleDisplayMode(.large)
+                .toolbar {
                     ToolbarItem(placement: .topBarLeading) {
                         WorkspaceSwitcherButton()
                     }
-                }
-            }
-            .sheet(isPresented: $showSnippetsSheet) {
-                ShellTerminalSnippetsDrawer { snippet in
-                    if let tab = store.activeTerminalTab {
-                        let payload = snippet.sendEnter ? (snippet.command + "\n") : snippet.command
-                        tab.sendText(payload)
-                        showToast("已发送：\(snippet.title)")
+                    ToolbarItemGroup(placement: .topBarTrailing) {
+                        if !store.hosts.isEmpty {
+                            Menu {
+                                Section("新建终端会话") {
+                                    ForEach(store.hosts) { host in
+                                        Button {
+                                            store.openTerminal(for: host, forceNewTab: true)
+                                        } label: {
+                                            Label(host.displayName, systemImage: "terminal")
+                                        }
+                                    }
+                                }
+                            } label: {
+                                Image(systemName: "plus")
+                                    .fontWeight(.semibold)
+                            }
+                        }
                     }
                 }
-                .environmentObject(store)
-            }
+                .navigationDestination(isPresented: $store.isTerminalPresented) {
+                    if let activeTab = store.activeTerminalTab {
+                        ShellActiveTerminalWorkspace(
+                            tab: activeTab,
+                            extraKeyStore: extraKeyStore,
+                            showSnippetsSheet: $showSnippetsSheet,
+                            toastText: $toastText
+                        )
+                        .toolbar(.hidden, for: .tabBar)
+                        .toolbar(.hidden, for: .navigationBar)
+                    } else {
+                        Color.clear.onAppear {
+                            store.isTerminalPresented = false
+                        }
+                    }
+                }
+                .sheet(isPresented: $showSnippetsSheet) {
+                    ShellTerminalSnippetsDrawer { snippet in
+                        if let tab = store.activeTerminalTab {
+                            let payload = snippet.sendEnter ? (snippet.command + "\n") : snippet.command
+                            tab.sendText(payload)
+                            showToast("已发送：\(snippet.title)")
+                        }
+                    }
+                    .environmentObject(store)
+                }
+                .alert("关闭全部终端会话", isPresented: $showCloseAllAlert) {
+                    Button("取消", role: .cancel) {}
+                    Button("全部关闭", role: .destructive) {
+                        store.closeAllTerminalTabs()
+                    }
+                } message: {
+                    Text("确定断开并关闭当前全部 \(store.terminalTabs.count) 个终端会话吗？")
+                }
         }
     }
 
-    private var emptyTerminalsView: some View {
+    private var sessionsOverviewList: some View {
         ScrollView {
             VStack(spacing: 16) {
                 TailscaleStatusBanner()
 
-                VStack(spacing: 12) {
-                    Image(systemName: "terminal.fill")
-                        .font(.system(size: 40))
-                        .foregroundStyle(Color.mint)
-                    Text("暂无活跃终端会话")
-                        .font(.headline)
-                    Text("可同时打开多个 SSH 标签页并随时切换，后台标签页保持连接不中断。")
-                        .font(.footnote)
-                        .foregroundStyle(Color.secondary)
-                        .multilineTextAlignment(.center)
+                if store.terminalTabs.isEmpty {
+                    VStack(spacing: 12) {
+                        Image(systemName: "terminal.fill")
+                            .font(.system(size: 38))
+                            .foregroundStyle(Color.mint)
+                        Text("暂无运行中的终端会话")
+                            .font(.headline)
+                        Text("可同时保持多个 SSH 后台会话不断连；进入终端后点左上角「‹ 列表」可随时返回此处。")
+                            .font(.footnote)
+                            .foregroundStyle(Color.secondary)
+                            .multilineTextAlignment(.center)
+                    }
+                    .frame(maxWidth: .infinity)
+                    .pveCard(padding: 22, cornerRadius: 20)
+                } else {
+                    VStack(alignment: .leading, spacing: 10) {
+                        HStack {
+                            Text("活跃终端会话 (\(store.terminalTabs.count))")
+                                .font(.caption.weight(.semibold))
+                                .foregroundStyle(Color.secondary)
+                            Spacer()
+                            Button {
+                                if store.terminalTabs.count > 1 {
+                                    showCloseAllAlert = true
+                                } else if let only = store.terminalTabs.first {
+                                    store.closeTerminalTab(only.id)
+                                }
+                            } label: {
+                                Text("关闭全部")
+                                    .font(.caption.weight(.medium))
+                                    .foregroundStyle(Color.red)
+                            }
+                        }
+                        .padding(.horizontal, 4)
+
+                        ForEach(store.terminalTabs) { tab in
+                            ShellTerminalSessionCard(
+                                tab: tab,
+                                host: store.hosts.first(where: { $0.id == tab.hostId }),
+                                isCurrent: tab.id == store.activeTerminalTabId,
+                                onOpen: {
+                                    store.presentTerminalTab(tab.id)
+                                },
+                                onReconnect: {
+                                    tab.reconnect()
+                                    store.presentTerminalTab(tab.id)
+                                },
+                                onClose: {
+                                    store.closeTerminalTab(tab.id)
+                                }
+                            )
+                        }
+                    }
                 }
-                .frame(maxWidth: .infinity)
-                .pveCard(padding: 22, cornerRadius: 20)
 
                 if !store.hosts.isEmpty {
                     VStack(alignment: .leading, spacing: 10) {
@@ -81,35 +151,59 @@ struct ShellMultiTerminalView: View {
                             .foregroundStyle(Color.secondary)
                             .padding(.horizontal, 4)
 
-                        ForEach(store.hosts.prefix(8)) { host in
+                        ForEach(store.hosts) { host in
                             Button {
-                                store.openTerminal(for: host, forceNewTab: true)
+                                store.openTerminal(for: host, forceNewTab: false)
                             } label: {
                                 HStack(spacing: 12) {
-                                    Image(systemName: "play.circle.fill")
-                                        .font(.title3)
-                                        .foregroundStyle(Color.mint)
+                                    ShellOSBadgeView(
+                                        vendorId: host.osVendorId,
+                                        isConnected: store.terminalTabs.contains(where: { $0.hostId == host.id && $0.state.isConnected }),
+                                        size: 38
+                                    )
                                     VStack(alignment: .leading, spacing: 2) {
                                         Text(host.displayName)
                                             .font(.subheadline.weight(.semibold))
                                             .foregroundStyle(Color.primary)
+                                            .lineLimit(1)
                                         Text(host.endpointSubtitle)
                                             .font(.caption.monospaced())
                                             .foregroundStyle(Color.secondary)
+                                            .lineLimit(1)
                                     }
                                     Spacer()
-                                    Image(systemName: "chevron.right")
+                                    Image(systemName: "play.fill")
                                         .font(.caption)
-                                        .foregroundStyle(Color.secondary)
+                                        .foregroundStyle(Color.mint)
+                                        .frame(width: 28, height: 28)
+                                        .background(Circle().fill(Color.mint.opacity(0.14)))
                                 }
                                 .pveCard(padding: 12, cornerRadius: 16)
                             }
                             .buttonStyle(.plain)
+                            .contextMenu {
+                                Button {
+                                    store.openTerminal(for: host, forceNewTab: false)
+                                } label: {
+                                    Label("连接终端", systemImage: "terminal.fill")
+                                }
+                                Button {
+                                    store.openTerminal(for: host, forceNewTab: true)
+                                } label: {
+                                    Label("在新会话中打开", systemImage: "plus.rectangle.on.rectangle")
+                                }
+                                Button {
+                                    store.openSFTP(for: host)
+                                } label: {
+                                    Label("打开 SFTP 文件", systemImage: "folder.fill")
+                                }
+                            }
                         }
                     }
                 }
             }
-            .padding(16)
+            .padding(.horizontal, 16)
+            .padding(.vertical, 12)
         }
     }
 
@@ -124,6 +218,88 @@ struct ShellMultiTerminalView: View {
                 }
             }
         }
+    }
+}
+
+// MARK: - Active Session Overview Card
+
+private struct ShellTerminalSessionCard: View {
+    @ObservedObject var tab: ShellTerminalTab
+    let host: ShellHostProfile?
+    let isCurrent: Bool
+    let onOpen: () -> Void
+    let onReconnect: () -> Void
+    let onClose: () -> Void
+
+    private var subtitleText: String {
+        let title = tab.terminalTitle.trimmingCharacters(in: .whitespacesAndNewlines)
+        if !title.isEmpty { return title }
+        if case .connected(_, let addr) = tab.state, !addr.isEmpty {
+            return addr
+        }
+        return host?.endpointSubtitle ?? ""
+    }
+
+    var body: some View {
+        HStack(spacing: 12) {
+            ShellOSBadgeView(
+                vendorId: host?.osVendorId ?? "",
+                isConnected: tab.state.isConnected,
+                size: 40
+            )
+
+            VStack(alignment: .leading, spacing: 4) {
+                HStack(spacing: 6) {
+                    Text(tab.title)
+                        .font(.subheadline.weight(.semibold))
+                        .foregroundStyle(Color.primary)
+                        .lineLimit(1)
+
+                    Text(tab.state.shortLabel)
+                        .font(.caption2.weight(.semibold))
+                        .padding(.horizontal, 7)
+                        .padding(.vertical, 2)
+                        .background(Capsule().fill(tab.state.statusColor.opacity(0.18)))
+                        .foregroundStyle(tab.state.statusColor)
+                }
+
+                if !subtitleText.isEmpty {
+                    Text(subtitleText)
+                        .font(.caption.monospaced())
+                        .foregroundStyle(Color.secondary)
+                        .lineLimit(1)
+                }
+            }
+
+            Spacer(minLength: 4)
+
+            if case .disconnected = tab.state {
+                Button(action: onReconnect) {
+                    Image(systemName: "arrow.clockwise")
+                        .font(.system(size: 13, weight: .semibold))
+                        .foregroundStyle(Color.mint)
+                        .frame(width: 30, height: 30)
+                        .background(Circle().fill(Color.mint.opacity(0.15)))
+                }
+                .buttonStyle(.plain)
+            }
+
+            Button(action: onClose) {
+                Image(systemName: "xmark")
+                    .font(.system(size: 11, weight: .bold))
+                    .foregroundStyle(Color.secondary)
+                    .frame(width: 30, height: 30)
+                    .background(Circle().fill(Color.secondary.opacity(0.14)))
+            }
+            .buttonStyle(.plain)
+        }
+        .pveCard(padding: 13, cornerRadius: 16)
+        .overlay(
+            RoundedRectangle(cornerRadius: 16, style: .continuous)
+                .stroke(isCurrent ? Color.mint.opacity(0.45) : Color.clear, lineWidth: 1)
+        )
+        .contentShape(Rectangle())
+        .onTapGesture(perform: onOpen)
     }
 }
 
@@ -201,35 +377,88 @@ private struct ShellActiveTerminalWorkspace: View {
     }
 
     private func topTabBar(theme: SSHTerminalTheme) -> some View {
-        HStack(spacing: 8) {
-            WorkspaceSwitcherButton()
-                .scaleEffect(0.88)
-
-            ScrollView(.horizontal, showsIndicators: false) {
-                HStack(spacing: 6) {
-                    ForEach(store.terminalTabs) { item in
-                        ShellTerminalTabPill(
-                            tab: item,
-                            isSelected: item.id == store.activeTerminalTabId,
-                            theme: theme,
-                            onSelect: {
-                                store.activeTerminalTabId = item.id
-                            },
-                            onClose: {
-                                store.closeTerminalTab(item.id)
-                            }
-                        )
+        HStack(spacing: 10) {
+            // Back to Terminal Sessions Overview List (keeps sessions alive in background)
+            Button {
+                store.dismissTerminalToList()
+            } label: {
+                HStack(spacing: 4) {
+                    Image(systemName: "chevron.left")
+                        .font(.system(size: 13, weight: .bold))
+                    Text("列表")
+                        .font(.subheadline.weight(.semibold))
+                    if store.terminalTabs.count > 1 {
+                        Text("\(store.terminalTabs.count)")
+                            .font(.caption2.weight(.bold).monospacedDigit())
+                            .padding(.horizontal, 5.5)
+                            .padding(.vertical, 1.5)
+                            .background(Capsule().fill(Color.mint.opacity(0.24)))
+                            .foregroundStyle(Color.mint)
                     }
                 }
-                .padding(.vertical, 4)
+                .foregroundStyle(theme.foregroundColor)
+                .padding(.horizontal, 10)
+                .padding(.vertical, 6)
+                .background(
+                    Capsule().fill(theme.foregroundColor.opacity(0.10))
+                )
+            }
+            .buttonStyle(.plain)
+
+            Spacer(minLength: 4)
+
+            // Center Session Switcher Menu
+            Menu {
+                Section("切换活跃终端 (\(store.terminalTabs.count))") {
+                    ForEach(store.terminalTabs) { item in
+                        Button {
+                            store.activeTerminalTabId = item.id
+                        } label: {
+                            HStack {
+                                Text("\(item.title) · \(item.state.shortLabel)")
+                                if item.id == tab.id {
+                                    Image(systemName: "checkmark")
+                                }
+                            }
+                        }
+                    }
+                }
+
+                Divider()
+
+                Button {
+                    store.dismissTerminalToList()
+                } label: {
+                    Label("查看全部终端列表", systemImage: "rectangle.stack")
+                }
+            } label: {
+                HStack(spacing: 6) {
+                    Circle()
+                        .fill(tab.state.statusColor)
+                        .frame(width: 8, height: 8)
+                    Text(tab.title)
+                        .font(.subheadline.weight(.semibold))
+                        .foregroundStyle(theme.foregroundColor)
+                        .lineLimit(1)
+                    Image(systemName: "chevron.down")
+                        .font(.system(size: 10, weight: .bold))
+                        .foregroundStyle(theme.foregroundColor.opacity(0.65))
+                }
+                .padding(.horizontal, 12)
+                .padding(.vertical, 6)
+                .background(
+                    Capsule().fill(theme.foregroundColor.opacity(0.10))
+                )
             }
 
-            // New tab menu
+            Spacer(minLength: 4)
+
+            // New session menu
             Menu {
                 if store.hosts.isEmpty {
                     Text("请先在「主机」页添加主机")
                 } else {
-                    Section("在新标签页打开") {
+                    Section("新建终端会话") {
                         ForEach(store.hosts) { host in
                             Button {
                                 store.openTerminal(for: host, forceNewTab: true)
@@ -241,10 +470,10 @@ private struct ShellActiveTerminalWorkspace: View {
                 }
             } label: {
                 Image(systemName: "plus")
-                    .font(.system(size: 13, weight: .bold))
+                    .font(.system(size: 14, weight: .bold))
                     .foregroundStyle(theme.foregroundColor)
-                    .frame(width: 28, height: 28)
-                    .background(Circle().fill(theme.foregroundColor.opacity(0.14)))
+                    .frame(width: 30, height: 30)
+                    .background(Circle().fill(theme.foregroundColor.opacity(0.12)))
             }
 
             // Active tab actions menu
@@ -304,17 +533,17 @@ private struct ShellActiveTerminalWorkspace: View {
                 Button(role: .destructive) {
                     store.closeTerminalTab(tab.id)
                 } label: {
-                    Label("关闭当前标签页", systemImage: "xmark.circle")
+                    Label("关闭当前会话", systemImage: "xmark.circle")
                 }
             } label: {
                 Image(systemName: "ellipsis.circle")
-                    .font(.system(size: 17))
+                    .font(.system(size: 18))
                     .foregroundStyle(theme.foregroundColor)
-                    .frame(width: 28, height: 28)
+                    .frame(width: 30, height: 30)
             }
         }
-        .padding(.horizontal, 8)
-        .padding(.vertical, 6)
+        .padding(.horizontal, 10)
+        .padding(.vertical, 7)
         .background(theme.backgroundColor.opacity(0.96))
         .overlay(
             Rectangle()
@@ -578,54 +807,6 @@ private struct ShellActiveTerminalWorkspace: View {
                 }
             }
         }
-    }
-}
-
-// MARK: - Tab Pill
-
-private struct ShellTerminalTabPill: View {
-    @ObservedObject var tab: ShellTerminalTab
-    let isSelected: Bool
-    let theme: SSHTerminalTheme
-    let onSelect: () -> Void
-    let onClose: () -> Void
-
-    var body: some View {
-        HStack(spacing: 6) {
-            Circle()
-                .fill(tab.state.statusColor)
-                .frame(width: 7, height: 7)
-
-            Text(tab.title)
-                .font(.caption.weight(isSelected ? .semibold : .regular))
-                .foregroundStyle(isSelected ? theme.foregroundColor : theme.foregroundColor.opacity(0.65))
-                .lineLimit(1)
-
-            Button(action: onClose) {
-                Image(systemName: "xmark")
-                    .font(.system(size: 9, weight: .bold))
-                    .foregroundStyle(theme.foregroundColor.opacity(0.6))
-                    .frame(width: 16, height: 16)
-            }
-            .buttonStyle(.plain)
-        }
-        .padding(.horizontal, 10)
-        .padding(.vertical, 5)
-        .background(
-            Capsule().fill(
-                isSelected
-                    ? Color.mint.opacity(0.24)
-                    : theme.foregroundColor.opacity(0.08)
-            )
-        )
-        .overlay(
-            Capsule().stroke(
-                isSelected ? Color.mint.opacity(0.65) : Color.clear,
-                lineWidth: 1
-            )
-        )
-        .contentShape(Capsule())
-        .onTapGesture(perform: onSelect)
     }
 }
 
