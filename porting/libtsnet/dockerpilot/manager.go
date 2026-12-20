@@ -1805,6 +1805,15 @@ func (m *Manager) ServeHTTP(w http.ResponseWriter, r *http.Request) {
 		writeJSON(w, http.StatusOK, ov)
 		return
 
+	case path == "host/metrics" && r.Method == http.MethodGet:
+		metrics, err := m.HostMetrics(r.Context())
+		if err != nil {
+			writeJSON(w, http.StatusBadGateway, map[string]any{"error": err.Error()})
+			return
+		}
+		writeJSON(w, http.StatusOK, metrics)
+		return
+
 	case path == "daemon/action" && r.Method == http.MethodPost:
 		var body DaemonActionRequest
 		if err := json.NewDecoder(io.LimitReader(r.Body, 16*1024)).Decode(&body); err != nil {

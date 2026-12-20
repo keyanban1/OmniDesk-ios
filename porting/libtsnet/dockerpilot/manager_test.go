@@ -764,7 +764,7 @@ services:
 		t.Fatalf("unexpected compose command: %q", gotCmd)
 	}
 
-	// Verify daemon reload & restart commands over SSH
+	// Verify daemon reload (systemctl daemon-reload), start, stop, restart commands over SSH
 	reloadRes, err := mgr.RunDaemonAction(context.Background(), "reload")
 	if err != nil || !reloadRes.OK {
 		t.Fatalf("RunDaemonAction reload failed: %+v err=%v", reloadRes, err)
@@ -772,13 +772,40 @@ services:
 	cmdMu.Lock()
 	gotReload := lastExecCmd
 	cmdMu.Unlock()
-	if !strings.Contains(gotReload, "systemctl reload docker") {
+	if !strings.Contains(gotReload, "systemctl daemon-reload") {
 		t.Fatalf("unexpected reload cmd: %q", gotReload)
 	}
 
-	restartRes, err := mgr.RunDaemonAction(context.Background(), "restart")
-	if err != nil || !restartRes.OK {
+	if startRes, err := mgr.RunDaemonAction(context.Background(), "start"); err != nil || !startRes.OK {
+		t.Fatalf("RunDaemonAction start failed: %+v err=%v", startRes, err)
+	}
+	if stopRes, err := mgr.RunDaemonAction(context.Background(), "stop"); err != nil || !stopRes.OK {
+		t.Fatalf("RunDaemonAction stop failed: %+v err=%v", stopRes, err)
+	}
+	if restartRes, err := mgr.RunDaemonAction(context.Background(), "restart"); err != nil || !restartRes.OK {
 		t.Fatalf("RunDaemonAction restart failed: %+v err=%v", restartRes, err)
+	}
+
+	// Verify host metrics parser
+	sampleMetrics := strings.Join([]string{
+		"HOSTNAME=lab-node",
+		"OSNAME=Debian GNU/Linux 12 (bookworm)",
+		"KERNEL=6.8.12",
+		"ARCH=x86_64",
+		"UPTIME=172800.5",
+		"CORES=8",
+		"LOAD=0.45 0.62 0.58 1/320 999",
+		"IPS=192.168.1.50 100.64.0.10",
+		"SVC=active",
+		"MEM=16000000 8000000",
+		"DISK_ROOT=100000000 40000000",
+		"DISK_DOCKER=100000000 40000000",
+		"CPU1=cpu  100 0 100 800 0 0 0 0 0 0",
+		"CPU2=cpu  200 0 200 1000 0 0 0 0 0 0",
+	}, "\n")
+	hm := parseHostMetricsOutput(sampleMetrics)
+	if hm.Hostname != "lab-node" || hm.ServiceStatus != "active" || hm.CPUCores != 8 || hm.MemPercent < 49.9 || hm.MemPercent > 50.1 || hm.DiskPercent < 39.9 || hm.DiskPercent > 40.1 || hm.CPUPercent < 49.9 || hm.CPUPercent > 50.1 {
+		t.Fatalf("unexpected parsed HostMetrics: %+v", hm)
 	}
 
 	bindMounts, err := mgr.ListBindMounts(context.Background())

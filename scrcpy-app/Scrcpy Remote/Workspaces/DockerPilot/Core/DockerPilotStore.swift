@@ -416,6 +416,15 @@ final class DockerPilotStore: ObservableObject {
         }
     }
 
+    func fetchHostMetrics() async throws -> DockerHostMetrics {
+        try BridgeClient.shared.ensureRunning()
+        return try await BridgeClient.shared.requestRawJSON(
+            method: "GET",
+            path: "/_bridge/docker/host/metrics",
+            timeoutSeconds: 15
+        )
+    }
+
     func runDaemonAction(_ action: String) async {
         isDaemonBusy = true
         defer { isDaemonBusy = false }
@@ -429,10 +438,14 @@ final class DockerPilotStore: ObservableObject {
                 timeoutSeconds: 95
             )
             flashNotice(res.message.isEmpty ? "Docker 服务 \(action) 完成" : res.message)
-            if action == "restart" {
+            switch action {
+            case "restart", "start":
                 try? await Task.sleep(nanoseconds: 1_500_000_000)
                 await connectActiveHost()
-            } else {
+            case "stop":
+                self.status.connected = false
+                self.containers = []
+            default:
                 await refreshOverview()
             }
         } catch {

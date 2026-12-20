@@ -12,8 +12,6 @@ struct DockerDashboardView: View {
     @Binding var selectedTab: Int
     @Binding var showAddHostSheet: Bool
 
-    @State private var pendingDaemonAction: String? = nil
-
     private var problematicContainers: [DockerContainerSummary] {
         store.containers.filter(\.isProblematic)
     }
@@ -50,7 +48,12 @@ struct DockerDashboardView: View {
                         }
 
                         if let info = store.hostInfo {
-                            heroHostCard(info)
+                            NavigationLink {
+                                DockerHostDetailView()
+                            } label: {
+                                heroHostCard(info)
+                            }
+                            .buttonStyle(.plain)
                             quickStatsGrid(info)
                         } else if store.isLoadingOverview || store.isApplyingHost {
                             VStack(spacing: 12) {
@@ -62,6 +65,30 @@ struct DockerDashboardView: View {
                             .frame(maxWidth: .infinity)
                             .padding(.vertical, 44)
                             .pveCard()
+                        } else if store.activeHost?.mode == .sshSocket {
+                            NavigationLink {
+                                DockerHostDetailView()
+                            } label: {
+                                HStack(spacing: 12) {
+                                    Image(systemName: "server.rack")
+                                        .font(.title3)
+                                        .foregroundStyle(Color.cyan)
+                                    VStack(alignment: .leading, spacing: 2) {
+                                        Text("进入宿主机管理与服务控制")
+                                            .font(.subheadline.bold())
+                                            .foregroundStyle(Color.primary)
+                                        Text("查看宿主机监控，或执行 Docker start / restart / daemon-reload")
+                                            .font(.caption2)
+                                            .foregroundStyle(Color.secondary)
+                                    }
+                                    Spacer()
+                                    Image(systemName: "chevron.right")
+                                        .font(.caption.weight(.semibold))
+                                        .foregroundStyle(Color.secondary)
+                                }
+                                .pveCard()
+                            }
+                            .buttonStyle(.plain)
                         }
 
                         if !problematicContainers.isEmpty {
@@ -98,33 +125,6 @@ struct DockerDashboardView: View {
             }
             .refreshable {
                 await store.refreshOverview()
-            }
-            .confirmationDialog(
-                pendingDaemonAction == "restart" ? "确认重启 Docker 服务？" : "确认重载 Docker 配置？",
-                isPresented: Binding(
-                    get: { pendingDaemonAction != nil },
-                    set: { if !$0 { pendingDaemonAction = nil } }
-                ),
-                titleVisibility: .visible
-            ) {
-                if let action = pendingDaemonAction {
-                    Button(
-                        action == "restart" ? "重启 Docker 服务 (restart)" : "重载配置 (reload)",
-                        role: action == "restart" ? .destructive : nil
-                    ) {
-                        Task {
-                            pendingDaemonAction = nil
-                            await store.runDaemonAction(action)
-                        }
-                    }
-                }
-                Button("取消", role: .cancel) { pendingDaemonAction = nil }
-            } message: {
-                if pendingDaemonAction == "restart" {
-                    Text("将执行 systemctl restart docker，宿主机上所有运行中的容器会短暂中断并按重启策略恢复。")
-                } else {
-                    Text("将执行 systemctl reload docker（热重载 daemon.json 配置，通常不会中断运行中的容器）。")
-                }
             }
         }
     }
@@ -203,51 +203,13 @@ struct DockerDashboardView: View {
                     .foregroundStyle(Color.white.opacity(0.72))
                     .lineLimit(1)
                 Spacer()
-                if !info.storageDriver.isEmpty {
-                    Text(info.storageDriver)
-                        .font(.caption2.monospaced())
-                        .foregroundStyle(Color.white.opacity(0.72))
-                }
-            }
-
-            if store.activeHost?.mode == .sshSocket {
-                HStack(spacing: 8) {
-                    Button {
-                        pendingDaemonAction = "reload"
-                    } label: {
-                        HStack(spacing: 5) {
-                            if store.isDaemonBusy {
-                                ProgressView().controlSize(.mini).tint(.white)
-                            } else {
-                                Image(systemName: "arrow.triangle.2.circlepath")
-                            }
-                            Text("Reload 服务")
-                        }
+                HStack(spacing: 4) {
+                    Text("宿主机管理")
                         .font(.caption2.weight(.semibold))
-                        .foregroundStyle(Color.white)
-                        .frame(maxWidth: .infinity)
-                        .padding(.vertical, 7)
-                        .background(Color.white.opacity(0.16), in: RoundedRectangle(cornerRadius: 10, style: .continuous))
-                    }
-                    .buttonStyle(.plain)
-                    .disabled(store.isDaemonBusy)
-
-                    Button {
-                        pendingDaemonAction = "restart"
-                    } label: {
-                        HStack(spacing: 5) {
-                            Image(systemName: "power.circle")
-                            Text("Restart 服务")
-                        }
-                        .font(.caption2.weight(.semibold))
-                        .foregroundStyle(Color.white)
-                        .frame(maxWidth: .infinity)
-                        .padding(.vertical, 7)
-                        .background(Color.orange.opacity(0.45), in: RoundedRectangle(cornerRadius: 10, style: .continuous))
-                    }
-                    .buttonStyle(.plain)
-                    .disabled(store.isDaemonBusy)
+                    Image(systemName: "chevron.right")
+                        .font(.system(size: 9, weight: .bold))
                 }
+                .foregroundStyle(Color.white.opacity(0.88))
             }
         }
         .padding(18)

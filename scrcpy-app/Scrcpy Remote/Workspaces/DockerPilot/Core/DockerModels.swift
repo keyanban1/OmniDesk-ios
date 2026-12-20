@@ -601,6 +601,69 @@ struct DockerDaemonActionResult: Codable {
     }
 }
 
+struct DockerHostMetrics: Codable, Equatable {
+    var supported: Bool = false
+    var hostname: String = ""
+    var osName: String = ""
+    var kernel: String = ""
+    var arch: String = ""
+    var uptimeSeconds: Int64 = 0
+    var ipAddresses: String = ""
+    var serviceStatus: String = "unknown"
+    var cpuCores: Int = 0
+    var cpuPercent: Double = 0
+    var load1: Double = 0
+    var load5: Double = 0
+    var load15: Double = 0
+    var memTotalBytes: UInt64 = 0
+    var memUsedBytes: UInt64 = 0
+    var memPercent: Double = 0
+    var diskTotalBytes: UInt64 = 0
+    var diskUsedBytes: UInt64 = 0
+    var diskPercent: Double = 0
+    var dockerDiskTotal: UInt64 = 0
+    var dockerDiskUsed: UInt64 = 0
+    var dockerDiskPct: Double = 0
+    var message: String = ""
+
+    enum CodingKeys: String, CodingKey {
+        case supported, hostname, osName, kernel, arch, uptimeSeconds, ipAddresses, serviceStatus
+        case cpuCores, cpuPercent, load1, load5, load15
+        case memTotalBytes, memUsedBytes, memPercent
+        case diskTotalBytes, diskUsedBytes, diskPercent
+        case dockerDiskTotal, dockerDiskUsed, dockerDiskPct, message
+    }
+
+    init() {}
+
+    init(from decoder: Decoder) throws {
+        let c = try decoder.container(keyedBy: CodingKeys.self)
+        supported = try c.decodeIfPresent(Bool.self, forKey: .supported) ?? false
+        hostname = try c.decodeIfPresent(String.self, forKey: .hostname) ?? ""
+        osName = try c.decodeIfPresent(String.self, forKey: .osName) ?? ""
+        kernel = try c.decodeIfPresent(String.self, forKey: .kernel) ?? ""
+        arch = try c.decodeIfPresent(String.self, forKey: .arch) ?? ""
+        uptimeSeconds = try c.decodeIfPresent(Int64.self, forKey: .uptimeSeconds) ?? 0
+        ipAddresses = try c.decodeIfPresent(String.self, forKey: .ipAddresses) ?? ""
+        serviceStatus = try c.decodeIfPresent(String.self, forKey: .serviceStatus) ?? "unknown"
+        cpuCores = try c.decodeIfPresent(Int.self, forKey: .cpuCores) ?? 0
+        cpuPercent = try c.decodeIfPresent(Double.self, forKey: .cpuPercent) ?? 0
+        load1 = try c.decodeIfPresent(Double.self, forKey: .load1) ?? 0
+        load5 = try c.decodeIfPresent(Double.self, forKey: .load5) ?? 0
+        load15 = try c.decodeIfPresent(Double.self, forKey: .load15) ?? 0
+        memTotalBytes = try c.decodeIfPresent(UInt64.self, forKey: .memTotalBytes) ?? 0
+        memUsedBytes = try c.decodeIfPresent(UInt64.self, forKey: .memUsedBytes) ?? 0
+        memPercent = try c.decodeIfPresent(Double.self, forKey: .memPercent) ?? 0
+        diskTotalBytes = try c.decodeIfPresent(UInt64.self, forKey: .diskTotalBytes) ?? 0
+        diskUsedBytes = try c.decodeIfPresent(UInt64.self, forKey: .diskUsedBytes) ?? 0
+        diskPercent = try c.decodeIfPresent(Double.self, forKey: .diskPercent) ?? 0
+        dockerDiskTotal = try c.decodeIfPresent(UInt64.self, forKey: .dockerDiskTotal) ?? 0
+        dockerDiskUsed = try c.decodeIfPresent(UInt64.self, forKey: .dockerDiskUsed) ?? 0
+        dockerDiskPct = try c.decodeIfPresent(Double.self, forKey: .dockerDiskPct) ?? 0
+        message = try c.decodeIfPresent(String.self, forKey: .message) ?? ""
+    }
+}
+
 enum DockerComposeFilterMode: Equatable, Hashable {
     case all
     case composeOnly

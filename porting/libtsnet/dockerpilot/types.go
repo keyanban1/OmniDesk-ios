@@ -337,17 +337,44 @@ type BindMountSummary struct {
 	Containers  []string `json:"containers"`
 }
 
-// DaemonActionRequest requests reloading or restarting the host Docker daemon over SSH.
+// DaemonActionRequest requests start/stop/restart/reload of the host Docker daemon over SSH.
 type DaemonActionRequest struct {
-	Action string `json:"action"` // "reload" or "restart"
+	Action string `json:"action"` // "start", "stop", "restart", "reload"
 }
 
-// DaemonActionResult summarizes the result of a Docker daemon reload/restart command.
+// DaemonActionResult summarizes the result of a Docker daemon action.
 type DaemonActionResult struct {
 	OK      bool   `json:"ok"`
 	Action  string `json:"action"`
 	Output  string `json:"output"`
 	Message string `json:"message"`
+}
+
+// HostMetrics summarizes live host OS telemetry and Docker daemon service state collected via SSH.
+type HostMetrics struct {
+	Supported       bool    `json:"supported"`
+	Hostname        string  `json:"hostname"`
+	OSName          string  `json:"osName"`
+	Kernel          string  `json:"kernel"`
+	Arch            string  `json:"arch"`
+	UptimeSeconds   int64   `json:"uptimeSeconds"`
+	IPAddresses     string  `json:"ipAddresses"`
+	ServiceStatus   string  `json:"serviceStatus"` // active, inactive, failed, unknown
+	CPUCores        int     `json:"cpuCores"`
+	CPUPercent      float64 `json:"cpuPercent"`
+	Load1           float64 `json:"load1"`
+	Load5           float64 `json:"load5"`
+	Load15          float64 `json:"load15"`
+	MemTotalBytes   uint64  `json:"memTotalBytes"`
+	MemUsedBytes    uint64  `json:"memUsedBytes"`
+	MemPercent      float64 `json:"memPercent"`
+	DiskTotalBytes  uint64  `json:"diskTotalBytes"`
+	DiskUsedBytes   uint64  `json:"diskUsedBytes"`
+	DiskPercent     float64 `json:"diskPercent"`
+	DockerDiskTotal uint64  `json:"dockerDiskTotal"`
+	DockerDiskUsed  uint64  `json:"dockerDiskUsed"`
+	DockerDiskPct   float64 `json:"dockerDiskPct"`
+	Message         string  `json:"message,omitempty"`
 }
 
 // NetworkSummary represents a Docker network.
