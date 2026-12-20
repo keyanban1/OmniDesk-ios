@@ -202,6 +202,7 @@ final class OmniDeskLogStore: ObservableObject {
         let ts = UnifiedTailscaleStore.shared.status
         let proxyStore = ProxyWebStore.shared
         let dockerStore = DockerPilotStore.shared
+        let shellStore = ShellPilotStore.shared
         let wsManager = WorkspaceManager.shared
 
         let appVersion = Bundle.main.infoDictionary?["CFBundleShortVersionString"] as? String ?? "1.0.0"
@@ -231,6 +232,7 @@ final class OmniDeskLogStore: ObservableObject {
             "Tailscale: started=\(ts.started) state=\(ts.backendState) ips=\(ts.selfIps.joined(separator: ",")) tailnet=\(ts.tailnetName) peers=\(ts.peers.count)",
             "ProxyWeb: profile=\(proxyStore.activeProfile.name) (\(proxyStore.activeProfile.protocolType.rawValue)/\(proxyStore.activeProfile.transportMode.rawValue)) relayListening=\(proxyStore.relayState.listening) localPort=\(proxyStore.relayState.localPort)",
             "DockerPilot: host=\(dockerStore.activeHost?.name ?? "None") connected=\(dockerStore.status.connected) route=\(dockerStore.status.activeRoute) containers=\(dockerStore.containers.count)",
+            "ShellPilot: hosts=\(shellStore.hosts.count) activeTabs=\(shellStore.terminalTabs.count) connectedTabs=\(shellStore.connectedTerminalCount) runningForwards=\(shellStore.runningForwardCount)",
             "LogFootprint: total=\(formattedTotalSize) (iOS=\(ByteCountFormatter.string(fromByteCount: swiftLogBytes, countStyle: .file)), Go=\(ByteCountFormatter.string(fromByteCount: goLogBytes, countStyle: .file)), ConsoleFiles=\(logFiles.count) / \(ByteCountFormatter.string(fromByteCount: consoleLogBytes, countStyle: .file)))",
             "===========================================================",
             "",

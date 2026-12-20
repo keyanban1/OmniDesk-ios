@@ -350,7 +350,138 @@ final class BridgeClient {
         return URL(string: "\(wsBase)/_bridge/docker/ws/exec?\(query)")
     }
 
+    func buildShellTerminalWSURL() -> URL? {
+        guard isStarted else { return nil }
+        let wsBase = baseURLString.replacingOccurrences(of: "http://", with: "ws://")
+        let query = Self.strictEncodeQuery([
+            ("token", currentToken)
+        ])
+        return URL(string: "\(wsBase)/_bridge/shell/ws/terminal?\(query)")
+    }
+
     // MARK: - Internal HTTP Helper
+
+    func requestRawData<B: Encodable>(
+        method: String,
+        path: String,
+        body: B,
+        timeoutSeconds: TimeInterval = 120,
+        allowRecoveryRetry: Bool = true
+    ) async throws -> Data {
+        guard isStarted, let url = URL(string: "\(baseURLString)\(path)") else {
+            throw BridgeError.notStarted
+        }
+        var req = URLRequest(url: url)
+        req.httpMethod = method
+        req.timeoutInterval = timeoutSeconds
+        req.setValue(currentToken, forHTTPHeaderField: "X-Bridge-Token")
+        req.setValue("application/json", forHTTPHeaderField: "Content-Type")
+        req.httpBody = try JSONEncoder().encode(body)
+
+        let data: Data
+        let response: URLResponse
+        do {
+            (data, response) = try await session.data(for: req)
+        } catch {
+            if allowRecoveryRetry && isLocalBridgeDisconnectError(error) {
+                AppLogger.shared.warn("bridge", "Loopback socket disconnected on \(method) \(path); recovering and retrying")
+                try ensureRunning()
+                return try await requestRawData(
+                    method: method,
+                    path: path,
+                    body: body,
+                    timeoutSeconds: timeoutSeconds,
+                    allowRecoveryRetry: false
+                )
+            }
+            throw error
+        }
+
+        let status = (response as? HTTPURLResponse)?.statusCode ?? 0
+        guard (200..<300).contains(status) else {
+            if let obj = try? JSONSerialization.jsonObject(with: data) as? [String: Any],
+               let errMsg = obj["error"] as? String,
+               !errMsg.isEmpty {
+                throw BridgeError.httpError(status, errMsg)
+            }
+            let msg = String(data: data, encoding: .utf8) ?? "Unknown error"
+            throw BridgeError.httpError(status, msg)
+        }
+        return data
+    }
+
+    func uploadMultipartJSON<T: Decodable, B: Encodable>(
+        path: String,
+        meta: B,
+        fileData: Data,
+        fileName: String,
+        timeoutSeconds: TimeInterval = 180,
+        allowRecoveryRetry: Bool = true
+    ) async throws -> T {
+        guard isStarted, let url = URL(string: "\(baseURLString)\(path)") else {
+            throw BridgeError.notStarted
+        }
+        let boundary = "OmniDeskBoundary-\(UUID().uuidString)"
+        let metaData = try JSONEncoder().encode(meta)
+        let safeFileName = fileName.replacingOccurrences(of: "\"", with: "_")
+
+        var body = Data()
+        func append(_ string: String) {
+            if let d = string.data(using: .utf8) {
+                body.append(d)
+            }
+        }
+        append("--\(boundary)\r\n")
+        append("Content-Disposition: form-data; name=\"meta\"\r\n")
+        append("Content-Type: application/json\r\n\r\n")
+        body.append(metaData)
+        append("\r\n")
+
+        append("--\(boundary)\r\n")
+        append("Content-Disposition: form-data; name=\"file\"; filename=\"\(safeFileName)\"\r\n")
+        append("Content-Type: application/octet-stream\r\n\r\n")
+        body.append(fileData)
+        append("\r\n--\(boundary)--\r\n")
+
+        var req = URLRequest(url: url)
+        req.httpMethod = "POST"
+        req.timeoutInterval = timeoutSeconds
+        req.setValue(currentToken, forHTTPHeaderField: "X-Bridge-Token")
+        req.setValue("multipart/form-data; boundary=\(boundary)", forHTTPHeaderField: "Content-Type")
+        req.httpBody = body
+
+        let data: Data
+        let response: URLResponse
+        do {
+            (data, response) = try await session.data(for: req)
+        } catch {
+            if allowRecoveryRetry && isLocalBridgeDisconnectError(error) {
+                AppLogger.shared.warn("bridge", "Loopback socket disconnected on multipart POST \(path); recovering and retrying")
+                try ensureRunning()
+                return try await uploadMultipartJSON(
+                    path: path,
+                    meta: meta,
+                    fileData: fileData,
+                    fileName: fileName,
+                    timeoutSeconds: timeoutSeconds,
+                    allowRecoveryRetry: false
+                )
+            }
+            throw error
+        }
+
+        let status = (response as? HTTPURLResponse)?.statusCode ?? 0
+        guard (200..<300).contains(status) else {
+            if let obj = try? JSONSerialization.jsonObject(with: data) as? [String: Any],
+               let errMsg = obj["error"] as? String,
+               !errMsg.isEmpty {
+                throw BridgeError.httpError(status, errMsg)
+            }
+            let msg = String(data: data, encoding: .utf8) ?? "Unknown error"
+            throw BridgeError.httpError(status, msg)
+        }
+        return try JSONDecoder().decode(T.self, from: data)
+    }
 
     func requestEncodableJSON<T: Decodable, B: Encodable>(
         method: String,

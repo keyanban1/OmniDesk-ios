@@ -150,4 +150,24 @@ final class SSHKeyStore {
         map.removeValue(forKey: key)
         saveKnownHostsLocked(map)
     }
+
+    func allKnownHosts() -> [SSHKnownHostEntry] {
+        lock.lock()
+        defer { lock.unlock() }
+        return loadKnownHostsLocked().values.sorted { $0.lastVerified > $1.lastVerified }
+    }
+
+    func removeKnownHost(hostKey: String) {
+        lock.lock()
+        defer { lock.unlock() }
+        var map = loadKnownHostsLocked()
+        map.removeValue(forKey: hostKey)
+        saveKnownHostsLocked(map)
+    }
+
+    func clearAllKnownHosts() {
+        lock.lock()
+        defer { lock.unlock() }
+        saveKnownHostsLocked([:])
+    }
 }

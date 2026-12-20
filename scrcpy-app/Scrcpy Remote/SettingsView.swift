@@ -329,7 +329,6 @@ struct SettingsView: View {
     @State private var showingPrivacySafari = false
     @State private var tailscaleConnected: Bool = TailscaleManager.shared.uiIsConnected
     @EnvironmentObject var appSettings: AppSettings
-    @ObservedObject private var sshExtraKeyStore = SSHExtraKeyStore.shared
     @Environment(\.presentationMode) var presentationMode
 
     // Check if there are any ADB type sessions
@@ -511,20 +510,6 @@ struct SettingsView: View {
                         titleKey: "Scroll Strip Opacity",
                         value: $appSettings.overlayScrollStripOpacity
                     )
-                }
-                .liquidGlassRow()
-
-                Section(header: Text(LocalizedStringKey("SSH Settings Section"))) {
-                    NavigationLink(destination: SSHExtraKeysSettingsView()) {
-                        HStack(spacing: 12) {
-                            iconBadge("terminal.fill", color: .teal)
-                            Text(LocalizedStringKey("SSH Extra Keys Setting"))
-                            Spacer()
-                            Text(String(format: NSLocalizedString("SSH Extra Keys Count Badge", comment: ""), sshExtraKeyStore.keys.count))
-                                .font(.caption.monospacedDigit())
-                                .foregroundColor(.secondary)
-                        }
-                    }
                 }
                 .liquidGlassRow()
 
@@ -1549,7 +1534,7 @@ struct AboutView: View {
                         Text("LinkDesk v\(appVersion)")
                             .font(.title3.weight(.bold))
 
-                        Text("ADB · VNC · RDP · SSH")
+                        Text("ADB · VNC · RDP · Web")
                             .font(.caption.weight(.medium))
                             .foregroundColor(.secondary)
                             .padding(.horizontal, 12)

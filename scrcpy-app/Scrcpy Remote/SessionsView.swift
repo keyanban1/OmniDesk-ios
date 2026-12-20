@@ -75,7 +75,6 @@ private enum DeviceProtocolFilter: String, CaseIterable, Identifiable, Hashable 
     case adb = "ADB"
     case vnc = "VNC"
     case rdp = "RDP"
-    case ssh = "SSH"
     case web = "Web"
 
     var id: String { rawValue }
@@ -85,7 +84,6 @@ private enum DeviceProtocolFilter: String, CaseIterable, Identifiable, Hashable 
         case .adb: return .adb
         case .vnc: return .vnc
         case .rdp: return .rdp
-        case .ssh: return .ssh
         case .web: return .web
         }
     }
@@ -95,7 +93,6 @@ private enum DeviceProtocolFilter: String, CaseIterable, Identifiable, Hashable 
         case .adb: return .green
         case .vnc: return .blue
         case .rdp: return .indigo
-        case .ssh: return .teal
         case .web: return .orange
         }
     }
@@ -137,6 +134,7 @@ struct SessionsView: View {
     private var filteredSessions: [ScrcpySession] {
         let query = searchText.trimmingCharacters(in: .whitespacesAndNewlines).lowercased()
         return savedSessions.filter { session in
+            if session.sessionModel.deviceType == .ssh { return false }
             if !selectedNetworks.isEmpty {
                 let net: DeviceNetworkFilter = session.sessionModel.useTailscale ? .tailscale : .lan
                 if !selectedNetworks.contains(net) { return false }

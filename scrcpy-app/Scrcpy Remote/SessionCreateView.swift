@@ -283,7 +283,6 @@ struct SessionCreateView: View {
                         Text("ADB").tag(SessionDeviceType.adb)
                         Text("VNC").tag(SessionDeviceType.vnc)
                         Text("RDP").tag(SessionDeviceType.rdp)
-                        Text("SSH").tag(SessionDeviceType.ssh)
                         Text("Web").tag(SessionDeviceType.web)
                     }
                     .pickerStyle(.segmented)

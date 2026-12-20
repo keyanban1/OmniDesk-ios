@@ -1,0 +1,1302 @@
+//
+//  ShellPilotStore.swift
+//  OmniDesk
+//
+//  Central @MainActor state store, legacy LinkDesk SSH auto-migration,
+//  multi-tab concurrent SSH terminal engine, SFTP & port-forwarding bridge client.
+//
+
+import Combine
+import Foundation
+import ObjectiveC
+import SwiftTerm
+import SwiftUI
+import UIKit
+
+enum ShellPilotTab: Int, Hashable {
+    case hosts = 0
+    case terminals = 1
+    case sftp = 2
+    case toolbox = 3
+}
+
+// MARK: - SwiftTerm Subclass (Continuous Backspace Fix)
+
+final class ShellPilotTerminalView: TerminalView {
+    private static let backspaceSentinel = "\u{200B}"
+    var isSuppressingSentinelSend: Bool = false
+
+    private static let installHasTextOverrideOnce: Void = {
+        let selector = NSSelectorFromString("hasText")
+        let block: @convention(block) (AnyObject) -> Bool = { _ in true }
+        let imp = imp_implementationWithBlock(block)
+        if let superMethod = class_getInstanceMethod(TerminalView.self, selector),
+           let typeEncoding = method_getTypeEncoding(superMethod) {
+            class_addMethod(ShellPilotTerminalView.self, selector, imp, typeEncoding)
+        } else {
+            class_addMethod(ShellPilotTerminalView.self, selector, imp, "B@:")
+        }
+    }()
+
+    static func installWorkarounds() {
+        _ = installHasTextOverrideOnce
+    }
+
+    private var currentCursorOffset: Int {
+        guard let start = selectedTextRange?.start else { return 0 }
+        return offset(from: beginningOfDocument, to: start)
+    }
+
+    func ensureBackspaceSentinel(minOffset: Int = 1) {
+        guard markedTextRange == nil,
+              !controlModifier,
+              !metaModifier,
+              selectedTextRange?.isEmpty != false else {
+            return
+        }
+        let cur = currentCursorOffset
+        guard cur < minOffset else { return }
+        let padding = String(repeating: Self.backspaceSentinel, count: minOffset - cur)
+        isSuppressingSentinelSend = true
+        defer { isSuppressingSentinelSend = false }
+        insertText(padding)
+    }
+
+    override func deleteBackward() {
+        if markedTextRange == nil,
+           !controlModifier,
+           !metaModifier,
+           selectedTextRange?.isEmpty != false,
+           currentCursorOffset <= 1 {
+            ensureBackspaceSentinel(minOffset: 2)
+        }
+        super.deleteBackward()
+    }
+}
+
+// MARK: - Multi-Tab Terminal Session
+
+enum ShellTerminalConnectionState: Equatable {
+    case idle
+    case connecting
+    case connected(route: String, address: String)
+    case hostKeyMismatch(ShellHostKeyMismatchInfo)
+    case disconnected(reason: String)
+
+    var isConnected: Bool {
+        if case .connected = self { return true }
+        return false
+    }
+
+    var isConnecting: Bool {
+        if case .connecting = self { return true }
+        return false
+    }
+
+    var statusColor: SwiftUI.Color {
+        switch self {
+        case .connected: return .green
+        case .connecting: return .orange
+        case .hostKeyMismatch: return .yellow
+        case .disconnected, .idle: return .gray
+        }
+    }
+
+    var shortLabel: String {
+        switch self {
+        case .idle: return "未连接"
+        case .connecting: return "连接中…"
+        case .connected(let route, _):
+            return route == "tailscale" ? "Tailscale" : "直连"
+        case .hostKeyMismatch: return "指纹校验"
+        case .disconnected: return "已断开"
+        }
+    }
+}
+
+@MainActor
+final class ShellTerminalTab: ObservableObject, Identifiable {
+    let id = UUID()
+    let hostId: String
+
+    @Published var title: String
+    @Published var state: ShellTerminalConnectionState = .idle
+    @Published var activeThemeId: String
+    @Published var fontSize: Double
+    @Published var ctrlActive: Bool = false
+    @Published var ctrlLocked: Bool = false
+    @Published var altActive: Bool = false
+    @Published var terminalTitle: String = ""
+
+    var lastCols: Int = 80
+    var lastRows: Int = 24
+    private var lastCtrlTap: Date = .distantPast
+    private var wsTask: URLSessionWebSocketTask?
+    private var receiveTask: Task<Void, Never>?
+    private var isManualDisconnect: Bool = false
+    private var pendingOutput: [[UInt8]] = []
+    private var pendingOutputBytes: Int = 0
+
+    /// Persistent SwiftTerm view owned by this tab so switching tabs preserves scrollback and screen state.
+    private var ownedTerminalView: ShellPilotTerminalView?
+    private var terminalDelegateProxy: TerminalBridgeProxy?
+
+    init(host: ShellHostProfile) {
+        self.hostId = host.id
+        self.title = host.displayName
+        self.activeThemeId = host.themeId
+        self.fontSize = max(10.0, min(26.0, host.fontSize))
+    }
+
+    var activeTheme: SSHTerminalTheme {
+        SSHTerminalTheme.theme(for: activeThemeId)
+    }
+
+    func ensureTerminalView() -> ShellPilotTerminalView {
+        if let existing = ownedTerminalView {
+            return existing
+        }
+        ShellPilotTerminalView.installWorkarounds()
+        let tv = ShellPilotTerminalView(frame: CGRect(x: 0, y: 0, width: 390, height: 500))
+        tv.autoresizingMask = [.flexibleWidth, .flexibleHeight]
+        tv.allowMouseReporting = false
+        tv.optionAsMetaKey = true
+        tv.autocorrectionType = .no
+        tv.autocapitalizationType = .none
+        tv.spellCheckingType = .no
+        tv.smartQuotesType = .no
+        tv.smartDashesType = .no
+        tv.smartInsertDeleteType = .no
+        tv.keyboardAppearance = activeTheme.isDark ? .dark : .light
+
+        let proxy = TerminalBridgeProxy(tab: self)
+        tv.terminalDelegate = proxy
+        self.terminalDelegateProxy = proxy
+        self.ownedTerminalView = tv
+
+        applyThemeAndFont(to: tv)
+
+        if !pendingOutput.isEmpty {
+            for chunk in pendingOutput {
+                tv.feed(byteArray: chunk[...])
+            }
+            pendingOutput.removeAll()
+            pendingOutputBytes = 0
+        }
+        return tv
+    }
+
+    func applyThemeAndFont(to explicitView: ShellPilotTerminalView? = nil) {
+        guard let tv = explicitView ?? ownedTerminalView else { return }
+        let theme = activeTheme
+        tv.font = UIFont.monospacedSystemFont(ofSize: CGFloat(fontSize), weight: .regular)
+        tv.nativeForegroundColor = theme.foregroundUIColor
+        tv.nativeBackgroundColor = theme.backgroundUIColor
+        tv.caretColor = theme.cursorUIColor
+        tv.backgroundColor = theme.backgroundUIColor
+        tv.keyboardAppearance = theme.isDark ? .dark : .light
+        tv.installColors(theme.swiftTermAnsiColors)
+    }
+
+    func connect(trustChangedHostKey: Bool = false) {
+        disconnect(silent: true)
+        isManualDisconnect = false
+        state = .connecting
+
+        if let tv = ownedTerminalView {
+            let term = tv.getTerminal()
+            if term.cols > 0 && term.rows > 0 {
+                lastCols = term.cols
+                lastRows = term.rows
+            }
+        }
+
+        Task { @MainActor [weak self] in
+            guard let self else { return }
+            do {
+                try BridgeClient.shared.ensureRunning()
+                guard let wsURL = BridgeClient.shared.buildShellTerminalWSURL() else {
+                    self.state = .disconnected(reason: "内置 Go 核心未就绪")
+                    return
+                }
+                guard let host = ShellPilotStore.shared.hosts.first(where: { $0.id == self.hostId }) else {
+                    self.state = .disconnected(reason: "主机配置不存在或已被删除")
+                    return
+                }
+                self.title = host.displayName
+                let payload = try ShellPilotStore.shared.buildPayload(
+                    for: host,
+                    trustChangedHostKey: trustChangedHostKey
+                )
+
+                let task = URLSession.shared.webSocketTask(with: wsURL)
+                self.wsTask = task
+                task.resume()
+
+                let startFrame = ShellTerminalStartPayload(
+                    host: payload,
+                    cols: max(20, self.lastCols),
+                    rows: max(10, self.lastRows),
+                    term: "xterm-256color",
+                    startupCommand: host.startupCommand
+                )
+                let startJSON = try JSONEncoder().encode(startFrame)
+                let startStr = String(data: startJSON, encoding: .utf8) ?? "{}"
+                try await task.send(.string(startStr))
+
+                AppLogger.shared.info("shell", "Opening terminal tab '\(host.displayName)' (\(self.lastCols)x\(self.lastRows))")
+                self.startReceiveLoop(task: task, host: host)
+            } catch {
+                AppLogger.shared.error("shell", "Terminal connect error: \(error.localizedDescription)")
+                self.state = .disconnected(reason: error.localizedDescription)
+            }
+        }
+    }
+
+    func reconnect(trustChangedHostKey: Bool = false) {
+        if let tv = ownedTerminalView {
+            let clearSeq = Array("\u{1B}[2J\u{1B}[3J\u{1B}[H".utf8)
+            tv.feed(byteArray: clearSeq[...])
+        }
+        connect(trustChangedHostKey: trustChangedHostKey)
+    }
+
+    func disconnect(silent: Bool = false) {
+        isManualDisconnect = true
+        receiveTask?.cancel()
+        receiveTask = nil
+        wsTask?.cancel(with: .normalClosure, reason: nil)
+        wsTask = nil
+        if !silent {
+            state = .disconnected(reason: "连接已关闭")
+        }
+    }
+
+    func sendText(_ text: String) {
+        guard !text.isEmpty else { return }
+        sendBytes(Array(text.utf8))
+    }
+
+    func sendBytes(_ bytes: [UInt8]) {
+        guard !bytes.isEmpty, let task = wsTask else { return }
+        let data = Data(bytes)
+        task.send(.data(data)) { error in
+            if let error {
+                Task { @MainActor in
+                    AppLogger.shared.warn("shell", "WS send bytes failed: \(error.localizedDescription)")
+                }
+            }
+        }
+    }
+
+    func sendResize(cols: Int, rows: Int) {
+        let clampedCols = max(20, cols)
+        let clampedRows = max(10, rows)
+        if clampedCols == lastCols && clampedRows == lastRows { return }
+        lastCols = clampedCols
+        lastRows = clampedRows
+        guard state.isConnected, let task = wsTask else { return }
+        let frame = ShellTerminalResizePayload(cols: clampedCols, rows: clampedRows)
+        guard let data = try? JSONEncoder().encode(frame),
+              let str = String(data: data, encoding: .utf8) else { return }
+        task.send(.string(str)) { _ in }
+    }
+
+    func toggleCtrlModifier() {
+        let now = Date()
+        let isDoubleTap = now.timeIntervalSince(lastCtrlTap) < 0.35
+        lastCtrlTap = now
+
+        if isDoubleTap {
+            ctrlLocked.toggle()
+            ctrlActive = ctrlLocked
+        } else if ctrlLocked {
+            ctrlLocked = false
+            ctrlActive = false
+        } else {
+            ctrlActive.toggle()
+        }
+        ownedTerminalView?.controlModifier = ctrlActive || ctrlLocked
+    }
+
+    func toggleAltModifier() {
+        altActive.toggle()
+        ownedTerminalView?.metaModifier = altActive
+    }
+
+    func clearOneShotModifiersIfNeeded() {
+        if ctrlActive && !ctrlLocked {
+            ctrlActive = false
+            ownedTerminalView?.controlModifier = false
+        }
+        if altActive {
+            altActive = false
+            ownedTerminalView?.metaModifier = false
+        }
+    }
+
+    func adjustFontSize(delta: Double) {
+        fontSize = max(10.0, min(26.0, fontSize + delta))
+        applyThemeAndFont()
+    }
+
+    func setTheme(_ themeId: String) {
+        activeThemeId = themeId
+        applyThemeAndFont()
+    }
+
+    private func feedOutput(_ bytes: [UInt8]) {
+        guard !bytes.isEmpty else { return }
+        if let tv = ownedTerminalView {
+            tv.feed(byteArray: bytes[...])
+        } else {
+            pendingOutput.append(bytes)
+            pendingOutputBytes += bytes.count
+            while pendingOutputBytes > 256 * 1024 && !pendingOutput.isEmpty {
+                pendingOutputBytes -= pendingOutput.removeFirst().count
+            }
+        }
+    }
+
+    private func startReceiveLoop(task: URLSessionWebSocketTask, host: ShellHostProfile) {
+        receiveTask?.cancel()
+        receiveTask = Task { @MainActor [weak self] in
+            guard let self else { return }
+            while !Task.isCancelled {
+                do {
+                    let message = try await task.receive()
+                    switch message {
+                    case .data(let data):
+                        self.feedOutput([UInt8](data))
+                    case .string(let text):
+                        self.handleServerJSON(text, host: host)
+                    @unknown default:
+                        break
+                    }
+                } catch {
+                    if !self.isManualDisconnect {
+                        if case .hostKeyMismatch = self.state {
+                            // Preserve mismatch alert state
+                        } else if case .disconnected = self.state {
+                            // Keep explicit server error
+                        } else {
+                            self.state = .disconnected(reason: error.localizedDescription)
+                        }
+                    }
+                    break
+                }
+            }
+        }
+    }
+
+    private func handleServerJSON(_ text: String, host: ShellHostProfile) {
+        guard let data = text.data(using: .utf8),
+              let event = try? JSONDecoder().decode(ShellTerminalServerEvent.self, from: data) else {
+            return
+        }
+        switch event.type {
+        case "connected":
+            let route = event.route ?? "lan"
+            let address = event.address ?? host.endpointSubtitle
+            state = .connected(route: route, address: address)
+            if let fp = event.fingerprint, !fp.isEmpty {
+                let targetHost = Self.extractHostOnly(from: address, fallback: host.primaryAddress)
+                SSHKeyStore.shared.recordKnownHost(
+                    host: targetHost,
+                    port: "\(host.port)",
+                    fingerprint: fp,
+                    keyType: event.keyType ?? "ssh"
+                )
+            }
+            AppLogger.shared.info("shell", "Terminal '\(host.displayName)' connected via \(route) (\(address))")
+
+        case "host_key_mismatch":
+            let info = ShellHostKeyMismatchInfo(
+                hostAddress: event.hostAddress ?? host.endpointSubtitle,
+                expectedFingerprint: event.expectedFingerprint ?? "",
+                actualFingerprint: event.actualFingerprint ?? "",
+                keyType: event.keyType ?? "ssh"
+            )
+            state = .hostKeyMismatch(info)
+            AppLogger.shared.warn("shell", "TOFU host key mismatch for \(info.hostAddress)")
+
+        case "error":
+            let msg = event.message ?? "SSH 连接失败"
+            state = .disconnected(reason: msg)
+            AppLogger.shared.error("shell", "Terminal error '\(host.displayName)': \(msg)")
+
+        case "closed":
+            let msg = event.message ?? "远程会话已结束"
+            state = .disconnected(reason: msg)
+
+        default:
+            break
+        }
+    }
+
+    private static func extractHostOnly(from address: String, fallback: String) -> String {
+        let trimmed = address.trimmingCharacters(in: .whitespacesAndNewlines)
+        guard !trimmed.isEmpty else { return fallback }
+        if trimmed.hasPrefix("[") {
+            if let end = trimmed.firstIndex(of: "]") {
+                return String(trimmed[trimmed.index(after: trimmed.startIndex)..<end])
+            }
+        }
+        if let colon = trimmed.lastIndex(of: ":"), trimmed.filter({ $0 == ":" }).count == 1 {
+            return String(trimmed[..<colon])
+        }
+        return trimmed
+    }
+
+    // MARK: - SwiftTerm Delegate Proxy
+
+    private final class TerminalBridgeProxy: NSObject, TerminalViewDelegate {
+        weak var tab: ShellTerminalTab?
+
+        init(tab: ShellTerminalTab) {
+            self.tab = tab
+        }
+
+        func sizeChanged(source: TerminalView, newCols: Int, newRows: Int) {
+            Task { @MainActor [weak self] in
+                self?.tab?.sendResize(cols: newCols, rows: newRows)
+            }
+        }
+
+        func setTerminalTitle(source: TerminalView, title: String) {
+            Task { @MainActor [weak self] in
+                self?.tab?.terminalTitle = title
+            }
+        }
+
+        func hostCurrentDirectoryUpdate(source: TerminalView, directory: String?) {}
+
+        func send(source: TerminalView, data: ArraySlice<UInt8>) {
+            if let custom = source as? ShellPilotTerminalView, custom.isSuppressingSentinelSend {
+                return
+            }
+            let bytes = Array(data)
+            Task { @MainActor [weak self] in
+                guard let tab = self?.tab else { return }
+                tab.sendBytes(bytes)
+                tab.clearOneShotModifiersIfNeeded()
+            }
+        }
+
+        func scrolled(source: TerminalView, position: Double) {}
+
+        func requestOpenLink(source: TerminalView, link: String, params: [String: String]) {
+            if let url = URL(string: link) {
+                UIApplication.shared.open(url)
+            }
+        }
+
+        func bell(source: TerminalView) {
+            Task { @MainActor in
+                UIImpactFeedbackGenerator(style: .light).impactOccurred()
+            }
+        }
+
+        func clipboardCopy(source: TerminalView, content: Data) {
+            if let text = String(data: content, encoding: .utf8) {
+                UIPasteboard.general.string = text
+            }
+        }
+
+        func rangeChanged(source: TerminalView, startY: Int, endY: Int) {}
+    }
+}
+
+// MARK: - Central ShellPilot Store
+
+@MainActor
+final class ShellPilotStore: ObservableObject {
+    static let shared = ShellPilotStore()
+
+    @Published var hosts: [ShellHostProfile] = []
+    @Published var keys: [ShellKeyItem] = []
+    @Published var snippets: [ShellSnippet] = []
+    @Published var forwardRules: [ShellPortForwardProfile] = []
+
+    @Published var probeResults: [String: ShellProbeResult] = [:]
+    @Published var probingHostIds: Set<String> = []
+    @Published var activeForwards: [String: ShellForwardStatus] = [:]
+
+    @Published var selectedTab: ShellPilotTab = .hosts
+    @Published var selectedSFTPHostId: String = ""
+
+    @Published var terminalTabs: [ShellTerminalTab] = []
+    @Published var activeTerminalTabId: UUID? = nil
+
+    @Published var actionNotice: String? = nil
+    @Published var errorMessage: String? = nil
+
+    private var hasBootstrapped: Bool = false
+    private var tsSyncCancellable: AnyCancellable?
+    private var lastTailscaleRunning: Bool = false
+
+    private enum Keys {
+        static let hosts = "omnidesk.shellpilot.hosts_v1"
+        static let keys = "omnidesk.shellpilot.keys_v1"
+        static let snippets = "omnidesk.shellpilot.snippets_v1"
+        static let forwards = "omnidesk.shellpilot.forwards_v1"
+        static let migratedLinkDesk = "omnidesk.shellpilot.migrated_linkdesk_v1"
+    }
+
+    static let defaultSnippets: [ShellSnippet] = [
+        ShellSnippet(group: "系统监控", title: "系统资源 (htop/top)", command: "htop || top", sendEnter: true),
+        ShellSnippet(group: "系统监控", title: "磁盘空间 (df -h)", command: "df -h", sendEnter: true),
+        ShellSnippet(group: "系统监控", title: "内存使用 (free -h)", command: "free -h", sendEnter: true),
+        ShellSnippet(group: "系统监控", title: "监听端口 (ss -tulpn)", command: "ss -tulpn", sendEnter: true),
+        ShellSnippet(group: "文件与终端", title: "列出目录 (ls -la)", command: "ls -la", sendEnter: true),
+        ShellSnippet(group: "文件与终端", title: "恢复 Tmux 会话", command: "tmux attach || tmux", sendEnter: true),
+        ShellSnippet(group: "文件与终端", title: "清屏 (clear)", command: "clear", sendEnter: true),
+        ShellSnippet(group: "容器与服务", title: "Docker 容器列表", command: "docker ps -a", sendEnter: true),
+        ShellSnippet(group: "容器与服务", title: "Systemd 失败服务", command: "systemctl --failed", sendEnter: true)
+    ]
+
+    private init() {
+        let ud = UserDefaults.standard
+        if let data = ud.data(forKey: Keys.hosts),
+           let decoded = try? JSONDecoder().decode([ShellHostProfile].self, from: data) {
+            self.hosts = decoded
+        }
+        if let data = ud.data(forKey: Keys.keys),
+           let decoded = try? JSONDecoder().decode([ShellKeyItem].self, from: data) {
+            self.keys = decoded
+        }
+        if let data = ud.data(forKey: Keys.snippets),
+           let decoded = try? JSONDecoder().decode([ShellSnippet].self, from: data),
+           !decoded.isEmpty {
+            self.snippets = decoded
+        } else {
+            self.snippets = Self.defaultSnippets
+        }
+        if let data = ud.data(forKey: Keys.forwards),
+           let decoded = try? JSONDecoder().decode([ShellPortForwardProfile].self, from: data) {
+            self.forwardRules = decoded
+        }
+        self.selectedSFTPHostId = hosts.first?.id ?? ""
+        self.lastTailscaleRunning = UnifiedTailscaleStore.shared.isRunning
+
+        tsSyncCancellable = UnifiedTailscaleStore.shared.$status
+            .receive(on: DispatchQueue.main)
+            .sink { [weak self] newStatus in
+                Task { @MainActor [weak self] in
+                    await self?.handleTailscaleStatusUpdate(newStatus)
+                }
+            }
+    }
+
+    var activeTerminalTab: ShellTerminalTab? {
+        if let id = activeTerminalTabId, let match = terminalTabs.first(where: { $0.id == id }) {
+            return match
+        }
+        return terminalTabs.first
+    }
+
+    var connectedTerminalCount: Int {
+        terminalTabs.filter { $0.state.isConnected }.count
+    }
+
+    var runningForwardCount: Int {
+        activeForwards.values.filter { $0.running }.count
+    }
+
+    func bootstrapIfNeeded() async {
+        migrateLegacyLinkDeskSSHSessionsIfNeeded()
+        guard !hasBootstrapped else { return }
+        hasBootstrapped = true
+        try? BridgeClient.shared.ensureRunning()
+        await refreshForwards()
+    }
+
+    func handleForegroundResume() {
+        Task { @MainActor [weak self] in
+            guard let self else { return }
+            try? BridgeClient.shared.ensureRunning()
+            await self.refreshForwards()
+        }
+    }
+
+    private func handleTailscaleStatusUpdate(_ newStatus: TsStatus) async {
+        let nowRunning = newStatus.isRunning
+        let becameOnline = nowRunning && !lastTailscaleRunning
+        lastTailscaleRunning = nowRunning
+        if becameOnline {
+            AppLogger.shared.info("shell", "Tailscale became online; refreshing ShellPilot status")
+            let _: [String: Bool]? = try? await BridgeClient.shared.requestRawJSON(
+                method: "POST",
+                path: "/_bridge/shell/reset"
+            )
+            await refreshForwards()
+        }
+    }
+
+    // MARK: - One-Time Migration from Legacy LinkDesk SSH Sessions
+
+    func migrateLegacyLinkDeskSSHSessionsIfNeeded() {
+        let ud = UserDefaults.standard
+        guard !ud.bool(forKey: Keys.migratedLinkDesk) else { return }
+
+        let allSessions = SessionManager.shared.loadSessions()
+        let sshSessions = allSessions.filter { $0.deviceType == .ssh }
+        var migratedCount = 0
+
+        for legacy in sshSessions {
+            let cleanHost = legacy.hostReal.trimmingCharacters(in: .whitespacesAndNewlines)
+            guard !cleanHost.isEmpty else { continue }
+
+            let creds = SSHKeyStore.shared.loadCredentials(for: legacy.id)
+            let parsedPort = Int(legacy.port.trimmingCharacters(in: .whitespacesAndNewlines)) ?? 22
+            let effectivePort = parsedPort > 0 ? parsedPort : 22
+            let username = legacy.sshOptions.username.trimmingCharacters(in: .whitespacesAndNewlines)
+
+            var profile = ShellHostProfile()
+            profile.id = "migrated-\(legacy.id.uuidString)"
+            profile.name = legacy.sessionName.trimmingCharacters(in: .whitespacesAndNewlines).isEmpty
+                ? "\(username.isEmpty ? "root" : username)@\(cleanHost)"
+                : legacy.sessionName
+            profile.groupName = "从 LinkDesk 迁移"
+            if legacy.useTailscale {
+                profile.routeMode = .tailscale
+                profile.tailscaleHost = cleanHost
+            } else {
+                profile.routeMode = .auto
+                profile.lanHost = cleanHost
+            }
+            profile.port = effectivePort
+            profile.username = username.isEmpty ? "root" : username
+            profile.authMode = (legacy.sshOptions.authMethod == .privateKey || !creds.privateKey.isEmpty)
+                ? .inlineKey
+                : .password
+            profile.themeId = legacy.sshOptions.themeId
+            profile.fontSize = legacy.sshOptions.fontSize
+            profile.startupCommand = legacy.sshOptions.startupCommand
+
+            if !hosts.contains(where: { $0.id == profile.id }) {
+                hosts.append(profile)
+                saveHostSecrets(
+                    ShellHostSecrets(
+                        password: creds.password,
+                        inlinePrivateKey: creds.privateKey,
+                        inlinePassphrase: creds.passphrase
+                    ),
+                    for: profile.id
+                )
+                migratedCount += 1
+            }
+
+            // Safely remove from LinkDesk after credentials have been copied into ShellPilot Keychain.
+            SessionManager.shared.deleteSession(id: legacy.id)
+        }
+
+        // Also import any user-customized SSHQuickCommands that are not already in snippets
+        let legacyQuick = SSHQuickCommandStore.shared.commands
+        for item in legacyQuick {
+            let trimmedCmd = item.command.trimmingCharacters(in: .whitespacesAndNewlines)
+            guard !trimmedCmd.isEmpty else { continue }
+            if !snippets.contains(where: { $0.command == trimmedCmd }) {
+                snippets.append(ShellSnippet(
+                    group: "历史快捷命令",
+                    title: item.title,
+                    command: trimmedCmd,
+                    sendEnter: item.sendEnter
+                ))
+            }
+        }
+
+        if migratedCount > 0 {
+            persistHosts()
+            if selectedSFTPHostId.isEmpty {
+                selectedSFTPHostId = hosts.first?.id ?? ""
+            }
+            showNotice("已自动迁移 \(migratedCount) 个原 LinkDesk SSH 主机")
+            AppLogger.shared.info("shell", "Auto-migrated \(migratedCount) legacy LinkDesk SSH sessions into ShellPilot")
+        }
+        persistSnippets()
+        ud.set(true, forKey: Keys.migratedLinkDesk)
+    }
+
+    // MARK: - Keychain Secrets
+
+    private func hostSecretAccount(_ hostId: String, field: String) -> String {
+        "shellpilot_host_\(hostId)_\(field)"
+    }
+
+    private func keySecretAccount(_ keyId: String, field: String) -> String {
+        "shellpilot_key_\(keyId)_\(field)"
+    }
+
+    func loadHostSecrets(for hostId: String) -> ShellHostSecrets {
+        ShellHostSecrets(
+            password: KeychainStore.load(account: hostSecretAccount(hostId, field: "pwd")) ?? "",
+            inlinePrivateKey: KeychainStore.load(account: hostSecretAccount(hostId, field: "privkey")) ?? "",
+            inlinePassphrase: KeychainStore.load(account: hostSecretAccount(hostId, field: "passphrase")) ?? ""
+        )
+    }
+
+    func saveHostSecrets(_ secrets: ShellHostSecrets, for hostId: String) {
+        saveOrDeleteSecret(secrets.password, account: hostSecretAccount(hostId, field: "pwd"))
+        saveOrDeleteSecret(secrets.inlinePrivateKey, account: hostSecretAccount(hostId, field: "privkey"))
+        saveOrDeleteSecret(secrets.inlinePassphrase, account: hostSecretAccount(hostId, field: "passphrase"))
+    }
+
+    func deleteHostSecrets(for hostId: String) {
+        KeychainStore.delete(account: hostSecretAccount(hostId, field: "pwd"))
+        KeychainStore.delete(account: hostSecretAccount(hostId, field: "privkey"))
+        KeychainStore.delete(account: hostSecretAccount(hostId, field: "passphrase"))
+    }
+
+    func loadKeySecrets(for keyId: String) -> ShellKeySecrets {
+        ShellKeySecrets(
+            privateKeyPEM: KeychainStore.load(account: keySecretAccount(keyId, field: "pem")) ?? "",
+            passphrase: KeychainStore.load(account: keySecretAccount(keyId, field: "pass")) ?? ""
+        )
+    }
+
+    func saveKeySecrets(_ secrets: ShellKeySecrets, for keyId: String) {
+        saveOrDeleteSecret(secrets.privateKeyPEM, account: keySecretAccount(keyId, field: "pem"))
+        saveOrDeleteSecret(secrets.passphrase, account: keySecretAccount(keyId, field: "pass"))
+    }
+
+    func deleteKeySecrets(for keyId: String) {
+        KeychainStore.delete(account: keySecretAccount(keyId, field: "pem"))
+        KeychainStore.delete(account: keySecretAccount(keyId, field: "pass"))
+    }
+
+    private func saveOrDeleteSecret(_ value: String, account: String) {
+        if value.isEmpty {
+            KeychainStore.delete(account: account)
+        } else {
+            KeychainStore.save(value, account: account)
+        }
+    }
+
+    // MARK: - Persistence Helpers
+
+    private func persistHosts() {
+        if let data = try? JSONEncoder().encode(hosts) {
+            UserDefaults.standard.set(data, forKey: Keys.hosts)
+        }
+    }
+
+    private func persistKeys() {
+        if let data = try? JSONEncoder().encode(keys) {
+            UserDefaults.standard.set(data, forKey: Keys.keys)
+        }
+    }
+
+    private func persistSnippets() {
+        if let data = try? JSONEncoder().encode(snippets) {
+            UserDefaults.standard.set(data, forKey: Keys.snippets)
+        }
+    }
+
+    private func persistForwards() {
+        if let data = try? JSONEncoder().encode(forwardRules) {
+            UserDefaults.standard.set(data, forKey: Keys.forwards)
+        }
+    }
+
+    func showNotice(_ message: String) {
+        actionNotice = message
+        Task { @MainActor [weak self] in
+            try? await Task.sleep(nanoseconds: 2_600_000_000)
+            if self?.actionNotice == message {
+                self?.actionNotice = nil
+            }
+        }
+    }
+
+    // MARK: - Host CRUD
+
+    func saveHost(_ profile: ShellHostProfile, secrets: ShellHostSecrets) {
+        var updated = profile
+        updated.updatedAt = Date()
+        if let idx = hosts.firstIndex(where: { $0.id == updated.id }) {
+            hosts[idx] = updated
+        } else {
+            hosts.append(updated)
+        }
+        saveHostSecrets(secrets, for: updated.id)
+        persistHosts()
+        if selectedSFTPHostId.isEmpty {
+            selectedSFTPHostId = updated.id
+        }
+    }
+
+    func deleteHost(_ hostId: String) {
+        for tab in terminalTabs where tab.hostId == hostId {
+            tab.disconnect()
+        }
+        terminalTabs.removeAll { $0.hostId == hostId }
+        if let active = activeTerminalTabId, !terminalTabs.contains(where: { $0.id == active }) {
+            activeTerminalTabId = terminalTabs.first?.id
+        }
+        hosts.removeAll { $0.id == hostId }
+        // Clear any jumpHostId references pointing to deleted host
+        for idx in hosts.indices where hosts[idx].jumpHostId == hostId {
+            hosts[idx].jumpHostId = nil
+        }
+        deleteHostSecrets(for: hostId)
+        probeResults.removeValue(forKey: hostId)
+        persistHosts()
+        if selectedSFTPHostId == hostId {
+            selectedSFTPHostId = hosts.first?.id ?? ""
+        }
+    }
+
+    func togglePin(for hostId: String) {
+        guard let idx = hosts.firstIndex(where: { $0.id == hostId }) else { return }
+        hosts[idx].isPinned.toggle()
+        persistHosts()
+    }
+
+    func duplicateHost(_ host: ShellHostProfile) {
+        var copy = host
+        copy.id = UUID().uuidString
+        copy.name = "\(host.displayName) 副本"
+        copy.isPinned = false
+        copy.updatedAt = Date()
+        let secrets = loadHostSecrets(for: host.id)
+        saveHost(copy, secrets: secrets)
+        showNotice("已复制主机 \(copy.name)")
+    }
+
+    // MARK: - Keychain Key CRUD & ED25519 Keygen
+
+    func generateED25519Key(name: String, comment: String, passphrase: String) async throws -> ShellKeyItem {
+        try BridgeClient.shared.ensureRunning()
+        let req = ShellKeygenRequest(comment: comment, passphrase: passphrase)
+        let res: ShellKeygenResult = try await BridgeClient.shared.requestEncodableJSON(
+            method: "POST",
+            path: "/_bridge/shell/keygen",
+            body: req,
+            timeoutSeconds: 20
+        )
+        let item = ShellKeyItem(
+            name: name.trimmingCharacters(in: .whitespacesAndNewlines).isEmpty ? "ED25519 密钥" : name,
+            algorithm: res.algorithm,
+            publicKey: res.publicKey,
+            fingerprint: res.fingerprint,
+            hasPassphrase: !passphrase.isEmpty
+        )
+        keys.insert(item, at: 0)
+        saveKeySecrets(ShellKeySecrets(privateKeyPEM: res.privateKeyPem, passphrase: passphrase), for: item.id)
+        persistKeys()
+        showNotice("已生成密钥 \(item.name)")
+        return item
+    }
+
+    func importKey(name: String, privateKeyPEM: String, publicKey: String, passphrase: String) {
+        let item = ShellKeyItem(
+            name: name.trimmingCharacters(in: .whitespacesAndNewlines).isEmpty ? "导入私钥" : name,
+            algorithm: "IMPORTED",
+            publicKey: publicKey.trimmingCharacters(in: .whitespacesAndNewlines),
+            fingerprint: "",
+            hasPassphrase: !passphrase.isEmpty
+        )
+        keys.insert(item, at: 0)
+        saveKeySecrets(
+            ShellKeySecrets(
+                privateKeyPEM: privateKeyPEM.trimmingCharacters(in: .whitespacesAndNewlines),
+                passphrase: passphrase
+            ),
+            for: item.id
+        )
+        persistKeys()
+        showNotice("已导入密钥 \(item.name)")
+    }
+
+    func deleteKey(_ keyId: String) {
+        keys.removeAll { $0.id == keyId }
+        deleteKeySecrets(for: keyId)
+        for idx in hosts.indices where hosts[idx].keyId == keyId {
+            hosts[idx].keyId = nil
+        }
+        persistKeys()
+        persistHosts()
+    }
+
+    // MARK: - Snippets CRUD
+
+    func saveSnippet(_ snippet: ShellSnippet) {
+        if let idx = snippets.firstIndex(where: { $0.id == snippet.id }) {
+            snippets[idx] = snippet
+        } else {
+            snippets.append(snippet)
+        }
+        persistSnippets()
+    }
+
+    func deleteSnippet(_ id: String) {
+        snippets.removeAll { $0.id == id }
+        persistSnippets()
+    }
+
+    func runSnippetInActiveTerminal(_ snippet: ShellSnippet) {
+        guard let tab = activeTerminalTab else {
+            errorMessage = "当前没有已打开的终端标签页"
+            return
+        }
+        let payload = snippet.sendEnter ? (snippet.command + "\n") : snippet.command
+        tab.sendText(payload)
+        selectedTab = .terminals
+        showNotice("已发送：\(snippet.title)")
+    }
+
+    // MARK: - Port Forward Rules CRUD
+
+    func saveForwardRule(_ rule: ShellPortForwardProfile) {
+        if let idx = forwardRules.firstIndex(where: { $0.id == rule.id }) {
+            forwardRules[idx] = rule
+        } else {
+            forwardRules.append(rule)
+        }
+        persistForwards()
+    }
+
+    func deleteForwardRule(_ id: String) {
+        Task {
+            await stopForward(id: id)
+        }
+        forwardRules.removeAll { $0.id == id }
+        persistForwards()
+    }
+
+    // MARK: - Payload Builder (Recursive JumpHost + TOFU)
+
+    func buildPayload(
+        for host: ShellHostProfile,
+        trustChangedHostKey: Bool = false,
+        visitedIds: Set<String> = []
+    ) throws -> ShellHostConfigPayload {
+        if visitedIds.contains(host.id) {
+            throw NSError(domain: "ShellPilot", code: 400, userInfo: [
+                NSLocalizedDescriptionKey: "检测到循环跳板机配置，请检查跳板机链路"
+            ])
+        }
+        if visitedIds.count >= 3 {
+            throw NSError(domain: "ShellPilot", code: 400, userInfo: [
+                NSLocalizedDescriptionKey: "跳板机最多支持 3 级嵌套"
+            ])
+        }
+
+        let hostSecrets = loadHostSecrets(for: host.id)
+        var authMethod = "password"
+        var password = ""
+        var privateKey = ""
+        var passphrase = ""
+
+        switch host.authMode {
+        case .password:
+            authMethod = "password"
+            password = hostSecrets.password
+        case .keychainKey:
+            authMethod = "privateKey"
+            if let keyId = host.keyId {
+                let keySecrets = loadKeySecrets(for: keyId)
+                privateKey = keySecrets.privateKeyPEM
+                passphrase = keySecrets.passphrase
+            }
+        case .inlineKey:
+            authMethod = "privateKey"
+            privateKey = hostSecrets.inlinePrivateKey
+            passphrase = hostSecrets.inlinePassphrase
+        }
+
+        var jumpPayload: ShellHostConfigPayload? = nil
+        if let jumpId = host.jumpHostId,
+           !jumpId.isEmpty,
+           let jumpProfile = hosts.first(where: { $0.id == jumpId }) {
+            var nextVisited = visitedIds
+            nextVisited.insert(host.id)
+            jumpPayload = try buildPayload(
+                for: jumpProfile,
+                trustChangedHostKey: true,
+                visitedIds: nextVisited
+            )
+        }
+
+        // Look up TOFU fingerprint from shared SSHKeyStore using primary address
+        let knownEntry = SSHKeyStore.shared.knownHost(forHost: host.primaryAddress, port: "\(host.port)")
+        let expectedFP = knownEntry?.fingerprint ?? ""
+
+        return ShellHostConfigPayload(
+            id: host.id,
+            name: host.displayName,
+            routeMode: host.routeMode.rawValue,
+            lanHost: host.lanHost.trimmingCharacters(in: .whitespacesAndNewlines),
+            tailscaleHost: host.tailscaleHost.trimmingCharacters(in: .whitespacesAndNewlines),
+            port: host.port > 0 ? host.port : 22,
+            username: host.username.trimmingCharacters(in: .whitespacesAndNewlines).isEmpty ? "root" : host.username.trimmingCharacters(in: .whitespacesAndNewlines),
+            authMethod: authMethod,
+            password: password,
+            privateKey: privateKey,
+            passphrase: passphrase,
+            expectedFingerprint: expectedFP,
+            trustChangedHostKey: trustChangedHostKey,
+            jumpHost: jumpPayload
+        )
+    }
+
+    // MARK: - Multi-Tab Terminal Controls
+
+    func openTerminal(for host: ShellHostProfile, forceNewTab: Bool = false) {
+        if !forceNewTab,
+           let existing = terminalTabs.first(where: { $0.hostId == host.id && ($0.state.isConnected || $0.state.isConnecting) }) {
+            activeTerminalTabId = existing.id
+            selectedTab = .terminals
+            return
+        }
+        let tab = ShellTerminalTab(host: host)
+        terminalTabs.append(tab)
+        activeTerminalTabId = tab.id
+        selectedTab = .terminals
+        tab.connect()
+    }
+
+    func closeTerminalTab(_ tabId: UUID) {
+        guard let idx = terminalTabs.firstIndex(where: { $0.id == tabId }) else { return }
+        terminalTabs[idx].disconnect(silent: true)
+        terminalTabs.remove(at: idx)
+        if activeTerminalTabId == tabId {
+            if terminalTabs.isEmpty {
+                activeTerminalTabId = nil
+            } else {
+                let nextIdx = min(idx, terminalTabs.count - 1)
+                activeTerminalTabId = terminalTabs[nextIdx].id
+            }
+        }
+    }
+
+    func openSFTP(for host: ShellHostProfile) {
+        selectedSFTPHostId = host.id
+        selectedTab = .sftp
+    }
+
+    // MARK: - Probe Host Latency
+
+    func probeHost(_ host: ShellHostProfile, secretsOverride: ShellHostSecrets? = nil) async -> ShellProbeResult {
+        probingHostIds.insert(host.id)
+        defer { probingHostIds.remove(host.id) }
+        do {
+            try BridgeClient.shared.ensureRunning()
+            let payload: ShellHostConfigPayload
+            if let secretsOverride {
+                let authMethod: String
+                var pwd = ""
+                var priv = ""
+                var pass = ""
+                switch host.authMode {
+                case .password:
+                    authMethod = "password"
+                    pwd = secretsOverride.password
+                case .keychainKey:
+                    authMethod = "privateKey"
+                    if let keyId = host.keyId {
+                        let ks = loadKeySecrets(for: keyId)
+                        priv = ks.privateKeyPEM
+                        pass = ks.passphrase
+                    }
+                case .inlineKey:
+                    authMethod = "privateKey"
+                    priv = secretsOverride.inlinePrivateKey
+                    pass = secretsOverride.inlinePassphrase
+                }
+                payload = ShellHostConfigPayload(
+                    id: host.id,
+                    name: host.displayName,
+                    routeMode: host.routeMode.rawValue,
+                    lanHost: host.lanHost.trimmingCharacters(in: .whitespacesAndNewlines),
+                    tailscaleHost: host.tailscaleHost.trimmingCharacters(in: .whitespacesAndNewlines),
+                    port: host.port > 0 ? host.port : 22,
+                    username: host.username,
+                    authMethod: authMethod,
+                    password: pwd,
+                    privateKey: priv,
+                    passphrase: pass,
+                    expectedFingerprint: "",
+                    trustChangedHostKey: true,
+                    jumpHost: nil
+                )
+            } else {
+                payload = try buildPayload(for: host, trustChangedHostKey: true)
+            }
+
+            let res: ShellProbeResult = try await BridgeClient.shared.requestEncodableJSON(
+                method: "POST",
+                path: "/_bridge/shell/probe",
+                body: ShellProbeRequest(host: payload),
+                timeoutSeconds: 12
+            )
+            probeResults[host.id] = res
+            return res
+        } catch {
+            let failed = ShellProbeResult(reachable: false, route: "", address: host.primaryAddress, latencyMs: 0, error: error.localizedDescription)
+            probeResults[host.id] = failed
+            return failed
+        }
+    }
+
+    // MARK: - SFTP Bridge API
+
+    func sftpList(host: ShellHostProfile, path: String) async throws -> ShellSFTPListResponse {
+        try BridgeClient.shared.ensureRunning()
+        let payload = try buildPayload(for: host, trustChangedHostKey: true)
+        return try await BridgeClient.shared.requestEncodableJSON(
+            method: "POST",
+            path: "/_bridge/shell/sftp/list",
+            body: ShellSFTPPathRequest(host: payload, path: path),
+            timeoutSeconds: 30
+        )
+    }
+
+    func sftpMkdir(host: ShellHostProfile, path: String) async throws {
+        try BridgeClient.shared.ensureRunning()
+        let payload = try buildPayload(for: host, trustChangedHostKey: true)
+        let _: [String: Bool] = try await BridgeClient.shared.requestEncodableJSON(
+            method: "POST",
+            path: "/_bridge/shell/sftp/mkdir",
+            body: ShellSFTPPathRequest(host: payload, path: path),
+            timeoutSeconds: 20
+        )
+    }
+
+    func sftpRename(host: ShellHostProfile, oldPath: String, newPath: String) async throws {
+        try BridgeClient.shared.ensureRunning()
+        let payload = try buildPayload(for: host, trustChangedHostKey: true)
+        let _: [String: Bool] = try await BridgeClient.shared.requestEncodableJSON(
+            method: "POST",
+            path: "/_bridge/shell/sftp/rename",
+            body: ShellSFTPRenameRequest(host: payload, oldPath: oldPath, newPath: newPath),
+            timeoutSeconds: 20
+        )
+    }
+
+    func sftpRemove(host: ShellHostProfile, path: String) async throws {
+        try BridgeClient.shared.ensureRunning()
+        let payload = try buildPayload(for: host, trustChangedHostKey: true)
+        let _: [String: Bool] = try await BridgeClient.shared.requestEncodableJSON(
+            method: "POST",
+            path: "/_bridge/shell/sftp/remove",
+            body: ShellSFTPPathRequest(host: payload, path: path),
+            timeoutSeconds: 20
+        )
+    }
+
+    func sftpReadText(host: ShellHostProfile, path: String) async throws -> ShellSFTPTextResponse {
+        try BridgeClient.shared.ensureRunning()
+        let payload = try buildPayload(for: host, trustChangedHostKey: true)
+        return try await BridgeClient.shared.requestEncodableJSON(
+            method: "POST",
+            path: "/_bridge/shell/sftp/read-text",
+            body: ShellSFTPPathRequest(host: payload, path: path),
+            timeoutSeconds: 30
+        )
+    }
+
+    func sftpWriteText(host: ShellHostProfile, path: String, content: String) async throws {
+        try BridgeClient.shared.ensureRunning()
+        let payload = try buildPayload(for: host, trustChangedHostKey: true)
+        let _: [String: Bool] = try await BridgeClient.shared.requestEncodableJSON(
+            method: "POST",
+            path: "/_bridge/shell/sftp/write-text",
+            body: ShellSFTPWriteTextRequest(host: payload, path: path, content: content),
+            timeoutSeconds: 30
+        )
+    }
+
+    func sftpDownloadToTemp(host: ShellHostProfile, remotePath: String, fileName: String) async throws -> URL {
+        try BridgeClient.shared.ensureRunning()
+        let payload = try buildPayload(for: host, trustChangedHostKey: true)
+        let data = try await BridgeClient.shared.requestRawData(
+            method: "POST",
+            path: "/_bridge/shell/sftp/download",
+            body: ShellSFTPPathRequest(host: payload, path: remotePath),
+            timeoutSeconds: 180
+        )
+        let safeName = fileName.isEmpty ? "download.bin" : fileName
+        let tempDir = FileManager.default.temporaryDirectory.appendingPathComponent("ShellPilotDownloads", isDirectory: true)
+        try? FileManager.default.createDirectory(at: tempDir, withIntermediateDirectories: true)
+        let dstURL = tempDir.appendingPathComponent(safeName)
+        try? FileManager.default.removeItem(at: dstURL)
+        try data.write(to: dstURL)
+        return dstURL
+    }
+
+    func sftpUploadFile(host: ShellHostProfile, remotePath: String, fileData: Data, fileName: String) async throws -> ShellSFTPUploadResponse {
+        try BridgeClient.shared.ensureRunning()
+        let payload = try buildPayload(for: host, trustChangedHostKey: true)
+        return try await BridgeClient.shared.uploadMultipartJSON(
+            path: "/_bridge/shell/sftp/upload",
+            meta: ShellSFTPPathRequest(host: payload, path: remotePath),
+            fileData: fileData,
+            fileName: fileName,
+            timeoutSeconds: 180
+        )
+    }
+
+    // MARK: - Port Forwarding Bridge API
+
+    func refreshForwards() async {
+        do {
+            try BridgeClient.shared.ensureRunning()
+            let res: ShellForwardListResponse = try await BridgeClient.shared.requestRawJSON(
+                method: "GET",
+                path: "/_bridge/shell/forward/list",
+                timeoutSeconds: 10
+            )
+            var map: [String: ShellForwardStatus] = [:]
+            for item in res.forwards {
+                map[item.id] = item
+            }
+            activeForwards = map
+        } catch {
+            AppLogger.shared.warn("shell", "Refresh forwards failed: \(error.localizedDescription)")
+        }
+    }
+
+    func startForward(_ rule: ShellPortForwardProfile) async throws -> ShellForwardStatus {
+        try BridgeClient.shared.ensureRunning()
+        guard let host = hosts.first(where: { $0.id == rule.hostId }) else {
+            throw NSError(domain: "ShellPilot", code: 404, userInfo: [
+                NSLocalizedDescriptionKey: "该转发规则绑定的 SSH 主机不存在"
+            ])
+        }
+        let payload = try buildPayload(for: host, trustChangedHostKey: true)
+        let req = ShellForwardStartRequest(
+            id: rule.id,
+            name: rule.displayName,
+            host: payload,
+            localPort: rule.localPort,
+            remoteHost: rule.remoteHost.trimmingCharacters(in: .whitespacesAndNewlines),
+            remotePort: rule.remotePort
+        )
+        let status: ShellForwardStatus = try await BridgeClient.shared.requestEncodableJSON(
+            method: "POST",
+            path: "/_bridge/shell/forward/start",
+            body: req,
+            timeoutSeconds: 20
+        )
+        activeForwards[status.id] = status
+        showNotice("隧道已开启：\(status.listenAddr)")
+        return status
+    }
+
+    func stopForward(id: String) async {
+        do {
+            try BridgeClient.shared.ensureRunning()
+            let _: [String: Bool] = try await BridgeClient.shared.requestEncodableJSON(
+                method: "POST",
+                path: "/_bridge/shell/forward/stop",
+                body: ShellForwardStopRequest(id: id),
+                timeoutSeconds: 10
+            )
+        } catch {
+            AppLogger.shared.warn("shell", "Stop forward \(id) failed: \(error.localizedDescription)")
+        }
+        activeForwards.removeValue(forKey: id)
+    }
+}

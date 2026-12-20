@@ -15,6 +15,7 @@ enum WorkspaceID: String, CaseIterable, Identifiable, Codable {
     case nodePilot = "nodepilot"
     case proxyWeb = "proxyweb"
     case dockerPilot = "dockerpilot"
+    case shellPilot = "shellpilot"
 
     var id: String { rawValue }
 }
@@ -26,6 +27,7 @@ enum WorkspaceLaunchBehavior: String, CaseIterable, Identifiable, Codable {
     case nodePilot = "nodepilot"
     case proxyWeb = "proxyweb"
     case dockerPilot = "dockerpilot"
+    case shellPilot = "shellpilot"
 
     var id: String { rawValue }
 
@@ -41,6 +43,8 @@ enum WorkspaceLaunchBehavior: String, CaseIterable, Identifiable, Codable {
             return "始终启动到 ProxyWeb（代理网页）"
         case .dockerPilot:
             return "始终启动到 DockerPilot（容器监控）"
+        case .shellPilot:
+            return "始终启动到 ShellPilot（SSH 终端）"
         }
     }
 }
@@ -74,7 +78,7 @@ struct LinkDeskWorkspaceDescriptor: WorkspaceDescriptor {
     let id: WorkspaceID = .linkDesk
     let name: String = "LinkDesk"
     let shortName: String = "远程控制"
-    let subtitle: String = "ADB · VNC · RDP · SSH · 内网 Web"
+    let subtitle: String = "ADB · VNC · RDP · 内网 Web"
     let systemImage: String = "display.2"
     let accentColor: Color = .blue
 
@@ -126,6 +130,20 @@ struct DockerPilotWorkspaceDescriptor: WorkspaceDescriptor {
     }
 }
 
+struct ShellPilotWorkspaceDescriptor: WorkspaceDescriptor {
+    let id: WorkspaceID = .shellPilot
+    let name: String = "ShellPilot"
+    let shortName: String = "SSH 终端"
+    let subtitle: String = "多标签终端 · SFTP 文件 · 钥匙串 · 跳板机 · 端口转发"
+    let systemImage: String = "terminal.fill"
+    let accentColor: Color = .mint
+
+    @MainActor
+    func makeRootView() -> AnyView {
+        AnyView(ShellPilotRootView())
+    }
+}
+
 /// Concrete type-erased wrapper so SwiftUI `ForEach` works cleanly across all Swift versions.
 struct AnyWorkspaceDescriptor: Identifiable {
     let id: WorkspaceID
@@ -161,7 +179,8 @@ enum WorkspaceRegistry {
             AnyWorkspaceDescriptor(LinkDeskWorkspaceDescriptor()),
             AnyWorkspaceDescriptor(NodePilotWorkspaceDescriptor()),
             AnyWorkspaceDescriptor(ProxyWebWorkspaceDescriptor()),
-            AnyWorkspaceDescriptor(DockerPilotWorkspaceDescriptor())
+            AnyWorkspaceDescriptor(DockerPilotWorkspaceDescriptor()),
+            AnyWorkspaceDescriptor(ShellPilotWorkspaceDescriptor())
         ]
     }
 }
