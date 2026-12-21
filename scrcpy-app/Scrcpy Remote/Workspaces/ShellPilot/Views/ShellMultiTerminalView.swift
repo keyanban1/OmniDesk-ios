@@ -1051,6 +1051,37 @@ fileprivate final class ShellTerminalContainerView: UIView {
     }
 }
 
+/// Synthetic ended tap gesture used to invoke SwiftTerm's native `doubleTap(_:)`
+/// word/expression selection (`selectWordOrExpression`) directly from a long-press point.
+fileprivate final class ShellSyntheticTapGestureRecognizer: UITapGestureRecognizer {
+    private weak var syntheticView: UIView?
+    private let syntheticPoint: CGPoint
+
+    init(targetView: UIView, pointInTargetView: CGPoint) {
+        self.syntheticView = targetView
+        self.syntheticPoint = pointInTargetView
+        super.init(target: nil, action: nil)
+        self.numberOfTapsRequired = 2
+        self.numberOfTouchesRequired = 1
+    }
+
+    override var view: UIView? {
+        syntheticView
+    }
+
+    override var state: UIGestureRecognizer.State {
+        get { .ended }
+        set { /* synthetic ended state */ }
+    }
+
+    override func location(in view: UIView?) -> CGPoint {
+        guard let target = syntheticView else { return syntheticPoint }
+        guard let view else { return target.convert(syntheticPoint, to: nil) }
+        if view === target { return syntheticPoint }
+        return target.convert(syntheticPoint, to: view)
+    }
+}
+
 // MARK: - SwiftTerm Container Representable (Preserves Tab TerminalView)
 
 private struct ShellTerminalRepresentable: UIViewRepresentable {
@@ -1101,13 +1132,14 @@ private struct ShellTerminalRepresentable: UIViewRepresentable {
         let tv = tab.ensureTerminalView()
         tv.inputAccessoryView = nil
         container.attach(tv)
-        coordinator.installDoubleTapIfNeeded(on: tv)
+        coordinator.installGesturesIfNeeded(on: tv)
     }
 
     final class Coordinator: NSObject, UIGestureRecognizerDelegate {
         weak var tab: ShellTerminalTab?
         var onDoubleTap: () -> Void
         weak var doubleTapGesture: UITapGestureRecognizer?
+        weak var longPressWordGesture: UILongPressGestureRecognizer?
         weak var loupeObserverGesture: UIGestureRecognizer?
         private var startFontSize: Double = 14.0
         private var loupeTouchStartOffset: CGPoint = .zero
@@ -1122,27 +1154,86 @@ private struct ShellTerminalRepresentable: UIViewRepresentable {
         }
 
         @MainActor
-        func installDoubleTapIfNeeded(on tv: ShellPilotTerminalView) {
-            if let existing = doubleTapGesture, existing.view === tv {
+        func installGesturesIfNeeded(on tv: ShellPilotTerminalView) {
+            if let existing = doubleTapGesture, existing.view === tv,
+               let existingLP = longPressWordGesture, existingLP.view === tv {
                 return
             }
+
             if let old = doubleTapGesture {
                 old.view?.removeGestureRecognizer(old)
             }
+            if let oldLP = longPressWordGesture {
+                oldLP.view?.removeGestureRecognizer(oldLP)
+            }
+
+            // 1. Double-tap sends Tab (0x09) for shell auto-completion
             let doubleTap = UITapGestureRecognizer(target: self, action: #selector(handleDoubleTap(_:)))
             doubleTap.numberOfTapsRequired = 2
             doubleTap.numberOfTouchesRequired = 1
             doubleTap.cancelsTouchesInView = false
             doubleTap.delegate = self
+
+            // 2. Crisp long-press (0.42s) directly selects word/expression & reveals handles + Copy menu
+            let longPress = UILongPressGestureRecognizer(target: self, action: #selector(handleLongPress(_:)))
+            longPress.name = "ShellWordSelectLongPress"
+            longPress.minimumPressDuration = 0.42
+            longPress.allowableMovement = 12
+            longPress.cancelsTouchesInView = false
+            longPress.delegate = self
+
             for existing in tv.gestureRecognizers ?? [] {
                 if let existingTap = existing as? UITapGestureRecognizer,
                    existingTap.numberOfTapsRequired == 2,
                    existingTap.numberOfTouchesRequired == 1 {
                     existingTap.require(toFail: doubleTap)
+                } else if let existingLP = existing as? UILongPressGestureRecognizer,
+                          existingLP.name != "ShellWordSelectLongPress" {
+                    // Disable SwiftTerm's sluggish 0.7s menu-only longPress so our direct word-select takes over
+                    existingLP.isEnabled = false
                 }
             }
+
             tv.addGestureRecognizer(doubleTap)
+            tv.addGestureRecognizer(longPress)
             doubleTapGesture = doubleTap
+            longPressWordGesture = longPress
+        }
+
+        @MainActor
+        @objc func handleLongPress(_ gr: UILongPressGestureRecognizer) {
+            guard gr.state == .began,
+                  let tv = gr.view as? ShellPilotTerminalView else { return }
+
+            let point = gr.location(in: tv)
+            UIImpactFeedbackGenerator(style: .medium).impactOccurred()
+
+            if !tv.isFirstResponder {
+                _ = tv.becomeFirstResponder()
+            }
+
+            // Invoke SwiftTerm's built-in `doubleTap(_:)` word/expression selector at the exact
+            // long-press location, temporarily bypassing mouse reporting so selection works even in vim/tmux.
+            let doubleTapSel = NSSelectorFromString("doubleTap:")
+            if tv.responds(to: doubleTapSel) {
+                let prevMouse = tv.allowMouseReporting
+                tv.allowMouseReporting = false
+                let syntheticTap = ShellSyntheticTapGestureRecognizer(targetView: tv, pointInTargetView: point)
+                _ = tv.perform(doubleTapSel, with: syntheticTap)
+                tv.allowMouseReporting = prevMouse
+
+                // If a word/phrase was selected, handles & Copy menu are already displayed.
+                if tv.isTerminalSelectionActive {
+                    return
+                }
+            }
+
+            // Fallback (e.g. long-pressing on blank space): invoke SwiftTerm's native longPress menu
+            // so the user can still Paste or Select All.
+            let longPressSel = NSSelectorFromString("longPress:")
+            if tv.responds(to: longPressSel) {
+                _ = tv.perform(longPressSel, with: gr)
+            }
         }
 
         @MainActor

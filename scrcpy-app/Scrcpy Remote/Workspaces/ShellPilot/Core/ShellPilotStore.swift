@@ -154,7 +154,9 @@ final class ShellPilotTerminalView: TerminalView {
             }
         }
         for gr in gestureRecognizers ?? [] {
-            if gr is UILongPressGestureRecognizer && (gr.state == .began || gr.state == .changed) {
+            if gr is UILongPressGestureRecognizer,
+               gr.name != "ShellWordSelectLongPress",
+               (gr.state == .began || gr.state == .changed) {
                 return true
             }
         }
