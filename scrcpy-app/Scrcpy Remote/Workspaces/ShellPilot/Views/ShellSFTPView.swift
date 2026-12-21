@@ -9,9 +9,32 @@
 import SwiftUI
 import UniformTypeIdentifiers
 
+private enum SFTPSortField: String, CaseIterable, Identifiable {
+    case name
+    case modTime
+    case size
+    case kind
+
+    var id: String { rawValue }
+
+    var label: String {
+        switch self {
+        case .name: return "按名称"
+        case .modTime: return "按修改时间"
+        case .size: return "按文件大小"
+        case .kind: return "按类型"
+        }
+    }
+}
+
 struct ShellSFTPView: View {
     @EnvironmentObject var store: ShellPilotStore
     @ObservedObject private var tailscale = UnifiedTailscaleStore.shared
+
+    @AppStorage("omnidesk.shellpilot.sftp.sort_field") private var sortFieldRaw: String = SFTPSortField.name.rawValue
+    @AppStorage("omnidesk.shellpilot.sftp.sort_asc") private var sortAscending: Bool = true
+    @AppStorage("omnidesk.shellpilot.sftp.folders_first") private var foldersFirst: Bool = true
+    @AppStorage("omnidesk.shellpilot.sftp.show_hidden") private var showHiddenFiles: Bool = true
 
     @State private var loadedHostId: String = ""
     @State private var currentPath: String = "."
@@ -40,6 +63,45 @@ struct ShellSFTPView: View {
         return store.hosts.first
     }
 
+    private var sortField: SFTPSortField {
+        SFTPSortField(rawValue: sortFieldRaw) ?? .name
+    }
+
+    private var displayedEntries: [ShellSFTPFileEntry] {
+        let filtered = showHiddenFiles ? entries : entries.filter { !$0.name.hasPrefix(".") }
+        return filtered.sorted { lhs, rhs in
+            if foldersFirst && lhs.isDir != rhs.isDir {
+                return lhs.isDir && !rhs.isDir
+            }
+            let cmp: ComparisonResult
+            switch sortField {
+            case .name:
+                cmp = lhs.name.localizedStandardCompare(rhs.name)
+            case .modTime:
+                if lhs.modTime == rhs.modTime {
+                    cmp = lhs.name.localizedStandardCompare(rhs.name)
+                } else {
+                    cmp = lhs.modTime < rhs.modTime ? .orderedAscending : .orderedDescending
+                }
+            case .size:
+                if lhs.size == rhs.size {
+                    cmp = lhs.name.localizedStandardCompare(rhs.name)
+                } else {
+                    cmp = lhs.size < rhs.size ? .orderedAscending : .orderedDescending
+                }
+            case .kind:
+                let extL = lhs.isDir ? "" : (lhs.name as NSString).pathExtension.lowercased()
+                let extR = rhs.isDir ? "" : (rhs.name as NSString).pathExtension.lowercased()
+                if extL == extR {
+                    cmp = lhs.name.localizedStandardCompare(rhs.name)
+                } else {
+                    cmp = extL.localizedStandardCompare(extR)
+                }
+            }
+            return sortAscending ? (cmp == .orderedAscending) : (cmp == .orderedDescending)
+        }
+    }
+
     private var parentPath: String? {
         guard currentPath != "/" && currentPath != "." && !currentPath.isEmpty else { return nil }
         let ns = (currentPath as NSString).deletingLastPathComponent
@@ -64,29 +126,94 @@ struct ShellSFTPView: View {
                 ToolbarItem(placement: .topBarLeading) {
                     WorkspaceSwitcherButton()
                 }
-                ToolbarItemGroup(placement: .topBarTrailing) {
+                ToolbarItem(placement: .topBarTrailing) {
                     if selectedHost != nil {
-                        Button {
-                            newDirName = ""
-                            showMkdirAlert = true
-                        } label: {
-                            Image(systemName: "folder.badge.plus")
-                        }
-                        .disabled(isLoading || isTransferring)
+                        Menu {
+                            Section("文件操作") {
+                                Button {
+                                    newDirName = ""
+                                    showMkdirAlert = true
+                                } label: {
+                                    Label("新建文件夹", systemImage: "folder.badge.plus")
+                                }
+                                .disabled(isLoading || isTransferring)
 
-                        Button {
-                            showUploadImporter = true
-                        } label: {
-                            Image(systemName: "arrow.up.doc")
-                        }
-                        .disabled(isLoading || isTransferring)
+                                Button {
+                                    showUploadImporter = true
+                                } label: {
+                                    Label("上传文件", systemImage: "arrow.up.doc")
+                                }
+                                .disabled(isLoading || isTransferring)
 
-                        Button {
-                            Task { await loadDirectory(path: currentPath) }
+                                Button {
+                                    Task { await loadDirectory(path: currentPath) }
+                                } label: {
+                                    Label("刷新目录", systemImage: "arrow.clockwise")
+                                }
+                                .disabled(isLoading)
+                            }
+
+                            Menu {
+                                ForEach(SFTPSortField.allCases) { field in
+                                    Button {
+                                        if sortField == field {
+                                            sortAscending.toggle()
+                                        } else {
+                                            sortFieldRaw = field.rawValue
+                                            sortAscending = (field == .name || field == .kind)
+                                        }
+                                    } label: {
+                                        HStack {
+                                            Text(field.label)
+                                            if sortField == field {
+                                                Image(systemName: sortAscending ? "arrow.up" : "arrow.down")
+                                            }
+                                        }
+                                    }
+                                }
+
+                                Divider()
+
+                                Button {
+                                    sortAscending.toggle()
+                                } label: {
+                                    Label(
+                                        sortAscending ? "当前：升序（切换为降序）" : "当前：降序（切换为升序）",
+                                        systemImage: sortAscending ? "arrow.up.arrow.down" : "arrow.down.arrow.up"
+                                    )
+                                }
+
+                                Button {
+                                    foldersFirst.toggle()
+                                } label: {
+                                    HStack {
+                                        Text("文件夹置顶")
+                                        if foldersFirst {
+                                            Image(systemName: "checkmark")
+                                        }
+                                    }
+                                }
+                            } label: {
+                                Label("排序：\(sortField.label)\(sortAscending ? " ↑" : " ↓")", systemImage: "arrow.up.arrow.down")
+                            }
+
+                            Divider()
+
+                            Button {
+                                showHiddenFiles.toggle()
+                            } label: {
+                                HStack {
+                                    Text("显示隐藏文件")
+                                    if showHiddenFiles {
+                                        Image(systemName: "checkmark")
+                                    }
+                                }
+                            }
                         } label: {
-                            Image(systemName: "arrow.clockwise")
+                            Image(systemName: "ellipsis.circle")
+                                .font(.body.weight(.semibold))
                         }
-                        .disabled(isLoading)
+                        .accessibilityLabel("更多操作")
                     }
                 }
             }
@@ -335,19 +462,19 @@ struct ShellSFTPView: View {
                 .tint(.mint)
             }
             .frame(maxWidth: .infinity, maxHeight: .infinity)
-        } else if entries.isEmpty {
+        } else if displayedEntries.isEmpty {
             VStack(spacing: 10) {
                 Image(systemName: "folder")
                     .font(.title)
                     .foregroundStyle(Color.secondary)
-                Text("当前目录为空")
+                Text(entries.isEmpty ? "当前目录为空" : "当前目录仅有隐藏文件")
                     .font(.subheadline)
                     .foregroundStyle(Color.secondary)
             }
             .frame(maxWidth: .infinity, maxHeight: .infinity)
         } else {
             List {
-                ForEach(entries) { entry in
+                ForEach(displayedEntries) { entry in
                     Button {
                         if entry.isDir {
                             Task { await loadDirectory(path: entry.path) }
