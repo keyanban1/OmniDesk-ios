@@ -288,60 +288,152 @@ struct UnifiedTailscaleView: View {
                     .font(.subheadline.weight(.bold))
                     .foregroundStyle(.secondary)
                 Spacer()
-                Text("点击可复制 IP")
+                Text("点按复制 · 右侧一键导入")
                     .font(.caption2)
                     .foregroundStyle(.secondary)
             }
 
             if store.status.peers.isEmpty {
-                Text(store.status.isRunning ? "暂无其他可见设备" : "启动并登录共享节点后，将自动发现 Tailnet 内所有在线设备（可供 LinkDesk 与 NodePilot 使用）。")
+                Text(store.status.isRunning ? "暂无其他可见设备" : "启动并登录共享节点后，将自动发现 Tailnet 内所有在线设备（可一键导入各工作区）。")
                     .font(.caption)
                     .foregroundStyle(.secondary)
                     .padding(.vertical, 6)
             } else {
                 ForEach(Array(store.status.peers.enumerated()), id: \.element.id) { idx, peer in
                     if idx > 0 { Divider() }
-                    Button {
-                        if let ip = peer.ips.first, !ip.isEmpty {
-                            UIPasteboard.general.string = ip
-                            copiedBanner = "已复制 \(peer.hostName) 的 IP：\(ip)"
-                        }
-                    } label: {
-                        HStack(spacing: 10) {
-                            Circle()
-                                .fill(peer.online ? Color.green : Color.gray.opacity(0.4))
-                                .frame(width: 9, height: 9)
-                            VStack(alignment: .leading, spacing: 2) {
-                                HStack(spacing: 6) {
-                                    Text(peer.hostName)
-                                        .font(.subheadline.weight(.semibold))
-                                        .foregroundStyle(.primary)
-                                    if !peer.os.isEmpty {
-                                        Text(peer.os)
-                                            .font(.caption2)
-                                            .foregroundStyle(.secondary)
-                                            .padding(.horizontal, 6)
-                                            .padding(.vertical, 1)
-                                            .background(AppTheme.cardElevated, in: Capsule())
-                                    }
-                                }
-                                Text(peer.ips.joined(separator: " · "))
-                                    .font(.caption.monospaced())
-                                    .foregroundStyle(.secondary)
+                    HStack(spacing: 10) {
+                        Button {
+                            if let ip = peer.ips.first, !ip.isEmpty {
+                                UIPasteboard.general.string = ip
+                                copiedBanner = "已复制 \(peer.hostName) 的 IP：\(ip)"
                             }
-                            Spacer()
-                            Image(systemName: "doc.on.doc")
-                                .font(.caption)
-                                .foregroundStyle(.secondary)
+                        } label: {
+                            HStack(spacing: 10) {
+                                Circle()
+                                    .fill(peer.online ? Color.green : Color.gray.opacity(0.4))
+                                    .frame(width: 9, height: 9)
+                                VStack(alignment: .leading, spacing: 2) {
+                                    HStack(spacing: 6) {
+                                        Text(peer.hostName)
+                                            .font(.subheadline.weight(.semibold))
+                                            .foregroundStyle(.primary)
+                                        if !peer.os.isEmpty {
+                                            Text(peer.os)
+                                                .font(.caption2)
+                                                .foregroundStyle(.secondary)
+                                                .padding(.horizontal, 6)
+                                                .padding(.vertical, 1)
+                                                .background(AppTheme.cardElevated, in: Capsule())
+                                        }
+                                    }
+                                    Text(peer.ips.joined(separator: " · "))
+                                        .font(.caption.monospaced())
+                                        .foregroundStyle(.secondary)
+                                }
+                                Spacer()
+                            }
+                            .padding(.vertical, 3)
+                            .contentShape(Rectangle())
                         }
-                        .padding(.vertical, 3)
-                        .contentShape(Rectangle())
+                        .buttonStyle(.plain)
+
+                        if let ip = peer.ips.first, !ip.isEmpty {
+                            Menu {
+                                Button {
+                                    UIPasteboard.general.string = ip
+                                    copiedBanner = "已复制 \(peer.hostName) 的 IP：\(ip)"
+                                } label: {
+                                    Label("复制 Tailscale IP", systemImage: "doc.on.doc")
+                                }
+
+                                Divider()
+
+                                Button {
+                                    importPeerToShellPilot(peer: peer, ip: ip)
+                                } label: {
+                                    Label("导入到 ShellPilot (SSH)", systemImage: "terminal.fill")
+                                }
+
+                                Button {
+                                    Task { await importPeerToDockerPilot(peer: peer, ip: ip) }
+                                } label: {
+                                    Label("导入到 DockerPilot (容器)", systemImage: "shippingbox.fill")
+                                }
+
+                                Button {
+                                    importPeerToLinkDesk(peer: peer, ip: ip)
+                                } label: {
+                                    Label("导入到 LinkDesk (远程控制)", systemImage: "display.2")
+                                }
+                            } label: {
+                                Image(systemName: "plus.circle.fill")
+                                    .font(.title3)
+                                    .foregroundStyle(Color.mint)
+                            }
+                        }
                     }
-                    .buttonStyle(.plain)
                 }
             }
         }
         .pveCard()
+    }
+
+    // MARK: - Cross-Workspace Peer Import Helpers
+
+    private func normalizedVendorFromPeerOS(_ os: String) -> String {
+        let lower = os.lowercased()
+        if lower.contains("macos") || lower.contains("darwin") { return "macos" }
+        if lower.contains("windows") { return "windows" }
+        if lower.contains("freebsd") { return "freebsd" }
+        if lower.contains("synology") { return "synology" }
+        if lower.contains("ubuntu") { return "ubuntu" }
+        if lower.contains("debian") { return "debian" }
+        if lower.contains("linux") { return "linux" }
+        return ""
+    }
+
+    private func importPeerToShellPilot(peer: TsPeer, ip: String) {
+        let host = ShellPilotStore.shared.findOrCreateHost(
+            name: peer.hostName.isEmpty ? ip : peer.hostName,
+            groupName: "Tailnet 设备",
+            routeMode: .tailscale,
+            lanHost: "",
+            tailscaleHost: ip,
+            port: 22,
+            username: "root",
+            osVendorId: normalizedVendorFromPeerOS(peer.os)
+        )
+        copiedBanner = "已导入「\(host.displayName)」到 ShellPilot"
+    }
+
+    private func importPeerToDockerPilot(peer: TsPeer, ip: String) async {
+        let profile = DockerHostProfile(
+            name: peer.hostName.isEmpty ? ip : peer.hostName,
+            mode: .sshSocket,
+            routeMode: .tailscale,
+            lanHost: "",
+            tailscaleHost: ip,
+            port: 22,
+            sshUser: "root",
+            sshAuthType: .password
+        )
+        await DockerPilotStore.shared.saveHost(profile, secrets: DockerHostSecrets(), activate: false)
+        copiedBanner = "已导入「\(profile.name)」到 DockerPilot"
+    }
+
+    private func importPeerToLinkDesk(peer: TsPeer, ip: String) {
+        let lower = peer.os.lowercased()
+        let isWindows = lower.contains("windows")
+        let isAndroid = lower.contains("android")
+        let schemePrefix = isWindows ? "rdp://" : (isAndroid ? "adb://" : "vnc://")
+        let defaultPort = isWindows ? "3389" : (isAndroid ? "5555" : "5900")
+        let model = ScrcpySessionModel()
+        model.sessionName = peer.hostName.isEmpty ? ip : peer.hostName
+        model.host = schemePrefix + ip
+        model.port = defaultPort
+        model.useTailscale = true
+        SessionManager.shared.saveSession(model)
+        copiedBanner = "已导入「\(model.sessionName)」到 LinkDesk"
     }
 
     // MARK: - Field Helpers

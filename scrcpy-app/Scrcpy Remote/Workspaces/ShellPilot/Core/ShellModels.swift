@@ -457,6 +457,18 @@ struct ShellSFTPWriteTextRequest: Encodable {
     let content: String
 }
 
+struct ShellSFTPChmodRequest: Encodable {
+    let host: ShellHostConfigPayload
+    let path: String
+    let mode: String
+}
+
+struct ShellTranscriptMatch: Identifiable, Equatable {
+    let id: Int
+    let lineNumber: Int
+    let text: String
+}
+
 struct ShellSFTPFileEntry: Decodable, Identifiable, Equatable {
     let name: String
     let path: String

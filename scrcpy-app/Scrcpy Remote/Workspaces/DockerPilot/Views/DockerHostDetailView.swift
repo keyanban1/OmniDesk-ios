@@ -57,6 +57,10 @@ struct DockerHostDetailView: View {
 
                 daemonControlCard
 
+                if let activeHost = store.activeHost {
+                    shellQuickJumpCard(activeHost)
+                }
+
                 if let m = metrics {
                     if m.supported {
                         hostTelemetryCard(m)
@@ -136,6 +140,82 @@ struct DockerHostDetailView: View {
             Button("取消", role: .cancel) { pendingAction = nil }
         } message: {
             Text(confirmMessage(for: pendingAction ?? ""))
+        }
+    }
+
+    // MARK: - Cross-Workspace ShellPilot Jump Card
+
+    private func shellQuickJumpCard(_ host: DockerHostProfile) -> some View {
+        VStack(alignment: .leading, spacing: 10) {
+            HStack(spacing: 8) {
+                Image(systemName: "terminal.fill")
+                    .foregroundStyle(Color.mint)
+                Text("跨工作区直达 ShellPilot")
+                    .font(.subheadline.bold())
+                Spacer()
+                Text("复用 SSH 凭据")
+                    .font(.caption2)
+                    .foregroundStyle(Color.secondary)
+            }
+
+            HStack(spacing: 10) {
+                Button {
+                    jumpToShellPilot(from: host, openSFTP: false)
+                } label: {
+                    Label("打开 SSH 终端", systemImage: "terminal.fill")
+                        .font(.subheadline.weight(.semibold))
+                        .frame(maxWidth: .infinity)
+                        .padding(.vertical, 9)
+                        .background(RoundedRectangle(cornerRadius: 11, style: .continuous).fill(Color.mint))
+                        .foregroundStyle(Color.black)
+                }
+                .buttonStyle(.plain)
+
+                Button {
+                    jumpToShellPilot(from: host, openSFTP: true)
+                } label: {
+                    Label("打开 SFTP 文件", systemImage: "folder.fill")
+                        .font(.subheadline.weight(.semibold))
+                        .frame(maxWidth: .infinity)
+                        .padding(.vertical, 9)
+                        .background(RoundedRectangle(cornerRadius: 11, style: .continuous).fill(Color.mint.opacity(0.16)))
+                        .foregroundStyle(Color.mint)
+                }
+                .buttonStyle(.plain)
+            }
+        }
+        .pveCard(padding: 14, cornerRadius: 16)
+    }
+
+    private func jumpToShellPilot(from host: DockerHostProfile, openSFTP: Bool) {
+        let dockerSecrets = store.loadSecrets(for: host.id)
+        let route: ShellRouteMode
+        switch host.routeMode {
+        case .auto: route = .auto
+        case .lan: route = .lan
+        case .tailscale: route = .tailscale
+        }
+        let auth: ShellAuthMode = (host.sshAuthType == .privateKey) ? .inlineKey : .password
+        let shellHost = ShellPilotStore.shared.findOrCreateHost(
+            name: host.name,
+            groupName: "Docker 宿主机",
+            routeMode: route,
+            lanHost: host.lanHost,
+            tailscaleHost: host.tailscaleHost,
+            port: host.mode == .sshSocket ? host.port : 22,
+            username: host.sshUser.isEmpty ? "root" : host.sshUser,
+            authMode: auth,
+            secrets: ShellHostSecrets(
+                password: dockerSecrets.sshPassword,
+                inlinePrivateKey: dockerSecrets.sshPrivateKey,
+                inlinePassphrase: dockerSecrets.sshPassphrase
+            )
+        )
+        WorkspaceManager.shared.switchTo(.shellPilot)
+        if openSFTP {
+            ShellPilotStore.shared.openSFTP(for: shellHost)
+        } else {
+            ShellPilotStore.shared.openTerminal(for: shellHost, forceNewTab: false)
         }
     }
 

@@ -51,6 +51,11 @@ struct ShellSFTPView: View {
     @State private var renamingEntry: ShellSFTPFileEntry? = nil
     @State private var renameNewName: String = ""
     @State private var deletingEntry: ShellSFTPFileEntry? = nil
+    @State private var chmodEntry: ShellSFTPFileEntry? = nil
+
+    @State private var searchText: String = ""
+    @State private var isEditingPath: Bool = false
+    @State private var pathInputText: String = ""
 
     @State private var editingFile: SFTPTextEditSession? = nil
     @State private var shareFileURL: URL? = nil
@@ -68,7 +73,12 @@ struct ShellSFTPView: View {
     }
 
     private var displayedEntries: [ShellSFTPFileEntry] {
-        let filtered = showHiddenFiles ? entries : entries.filter { !$0.name.hasPrefix(".") }
+        let q = searchText.trimmingCharacters(in: .whitespacesAndNewlines).lowercased()
+        let filtered = entries.filter { entry in
+            if !showHiddenFiles && entry.name.hasPrefix(".") { return false }
+            if !q.isEmpty && !entry.name.lowercased().contains(q) { return false }
+            return true
+        }
         return filtered.sorted { lhs, rhs in
             if foldersFirst && lhs.isDir != rhs.isDir {
                 return lhs.isDir && !rhs.isDir
@@ -306,6 +316,14 @@ struct ShellSFTPView: View {
                     .environmentObject(store)
                 }
             }
+            .sheet(item: $chmodEntry) { target in
+                if let host = selectedHost {
+                    ShellSFTPChmodSheet(host: host, entry: target) {
+                        Task { await loadDirectory(path: currentPath) }
+                    }
+                    .environmentObject(store)
+                }
+            }
             .sheet(isPresented: $showShareSheet) {
                 if let url = shareFileURL {
                     ShareSheet(activityItems: [url])
@@ -377,7 +395,7 @@ struct ShellSFTPView: View {
                 }
             }
 
-            // Path bar + Up button
+            // Path bar + Direct Path Jump + Up button
             HStack(spacing: 8) {
                 Button {
                     if let parent = parentPath {
@@ -392,14 +410,66 @@ struct ShellSFTPView: View {
                 }
                 .disabled(parentPath == nil || isLoading)
 
-                ScrollView(.horizontal, showsIndicators: false) {
-                    Text(currentPath)
-                        .font(.caption.monospaced())
-                        .foregroundStyle(Color.primary)
-                        .lineLimit(1)
+                if isEditingPath {
+                    HStack(spacing: 6) {
+                        TextField("输入路径（如 /etc/nginx）", text: $pathInputText)
+                            .font(.caption.monospaced())
+                            .textInputAutocapitalization(.never)
+                            .autocorrectionDisabled()
+                            .submitLabel(.go)
+                            .onSubmit {
+                                let dest = pathInputText.trimmingCharacters(in: .whitespacesAndNewlines)
+                                isEditingPath = false
+                                if !dest.isEmpty {
+                                    Task { await loadDirectory(path: dest) }
+                                }
+                            }
+                        Button("前往") {
+                            let dest = pathInputText.trimmingCharacters(in: .whitespacesAndNewlines)
+                            isEditingPath = false
+                            if !dest.isEmpty {
+                                Task { await loadDirectory(path: dest) }
+                            }
+                        }
+                        .font(.caption.weight(.semibold))
+                        .foregroundStyle(Color.mint)
+
+                        Button {
+                            isEditingPath = false
+                        } label: {
+                            Image(systemName: "xmark.circle.fill")
+                                .font(.caption)
+                                .foregroundStyle(Color.secondary)
+                        }
+                    }
+                    .padding(.horizontal, 8)
+                    .padding(.vertical, 4)
+                    .background(RoundedRectangle(cornerRadius: 7).fill(AppTheme.card))
+                } else {
+                    Button {
+                        pathInputText = currentPath
+                        isEditingPath = true
+                    } label: {
+                        HStack(spacing: 4) {
+                            ScrollView(.horizontal, showsIndicators: false) {
+                                Text(currentPath)
+                                    .font(.caption.monospaced())
+                                    .foregroundStyle(Color.primary)
+                                    .lineLimit(1)
+                            }
+                            Image(systemName: "pencil")
+                                .font(.system(size: 10))
+                                .foregroundStyle(Color.secondary)
+                        }
+                        .padding(.horizontal, 8)
+                        .padding(.vertical, 4)
+                        .background(RoundedRectangle(cornerRadius: 7).fill(AppTheme.card.opacity(0.75)))
+                    }
+                    .buttonStyle(.plain)
                 }
 
                 Button {
+                    isEditingPath = false
                     Task { await loadDirectory(path: "/") }
                 } label: {
                     Text("/")
@@ -409,6 +479,29 @@ struct ShellSFTPView: View {
                         .background(RoundedRectangle(cornerRadius: 6).fill(AppTheme.card))
                 }
             }
+
+            // Real-time Directory Filter Bar
+            HStack(spacing: 6) {
+                Image(systemName: "magnifyingglass")
+                    .font(.caption)
+                    .foregroundStyle(Color.secondary)
+                TextField("搜索当前目录文件…", text: $searchText)
+                    .font(.caption)
+                    .textInputAutocapitalization(.never)
+                    .autocorrectionDisabled()
+                if !searchText.isEmpty {
+                    Button {
+                        searchText = ""
+                    } label: {
+                        Image(systemName: "xmark.circle.fill")
+                            .font(.caption)
+                            .foregroundStyle(Color.secondary)
+                    }
+                }
+            }
+            .padding(.horizontal, 10)
+            .padding(.vertical, 6)
+            .background(RoundedRectangle(cornerRadius: 9).fill(AppTheme.card))
 
             if let transferStatus {
                 HStack(spacing: 8) {
@@ -541,6 +634,12 @@ struct ShellSFTPView: View {
                             renamingEntry = entry
                         } label: {
                             Label("重命名", systemImage: "pencil")
+                        }
+
+                        Button {
+                            chmodEntry = entry
+                        } label: {
+                            Label("修改权限 (chmod)", systemImage: "lock.shield")
                         }
 
                         Divider()
@@ -785,6 +884,182 @@ private struct ShellSFTPTextEditorSheet: View {
         defer { isSaving = false }
         do {
             try await store.sftpWriteText(host: host, path: path, content: text)
+            onSaved()
+            dismiss()
+        } catch {
+            errorMsg = error.localizedDescription
+        }
+    }
+}
+
+// MARK: - Visual POSIX Permission (chmod) Editor Sheet
+
+private struct ShellSFTPChmodSheet: View {
+    @EnvironmentObject var store: ShellPilotStore
+    @Environment(\.dismiss) private var dismiss
+
+    let host: ShellHostProfile
+    let entry: ShellSFTPFileEntry
+    let onSaved: () -> Void
+
+    @State private var ownerR = true
+    @State private var ownerW = true
+    @State private var ownerX = false
+    @State private var groupR = true
+    @State private var groupW = false
+    @State private var groupX = false
+    @State private var otherR = true
+    @State private var otherW = false
+    @State private var otherX = false
+
+    @State private var isSaving = false
+    @State private var errorMsg: String? = nil
+
+    private var octalString: String {
+        let u = (ownerR ? 4 : 0) + (ownerW ? 2 : 0) + (ownerX ? 1 : 0)
+        let g = (groupR ? 4 : 0) + (groupW ? 2 : 0) + (groupX ? 1 : 0)
+        let o = (otherR ? 4 : 0) + (otherW ? 2 : 0) + (otherX ? 1 : 0)
+        return "\(u)\(g)\(o)"
+    }
+
+    private var rwxPreview: String {
+        let prefix = entry.isDir ? "d" : "-"
+        return "\(prefix)\(ownerR ? "r" : "-")\(ownerW ? "w" : "-")\(ownerX ? "x" : "-")\(groupR ? "r" : "-")\(groupW ? "w" : "-")\(groupX ? "x" : "-")\(otherR ? "r" : "-")\(otherW ? "w" : "-")\(otherX ? "x" : "-")"
+    }
+
+    var body: some View {
+        NavigationStack {
+            Form {
+                Section("目标文件") {
+                    Text(entry.path)
+                        .font(.caption.monospaced())
+                        .foregroundStyle(Color.secondary)
+                    HStack {
+                        Text("新权限预览")
+                        Spacer()
+                        Text("0\(octalString) (\(rwxPreview))")
+                            .font(.subheadline.weight(.bold).monospaced())
+                            .foregroundStyle(Color.mint)
+                    }
+                }
+
+                Section("快捷预设") {
+                    HStack(spacing: 8) {
+                        presetButton("644", desc: "普通文件")
+                        presetButton("755", desc: "可执行/目录")
+                        presetButton("600", desc: "仅属主读写")
+                        presetButton("777", desc: "全部开放")
+                    }
+                }
+
+                Section("属主 (Owner)") {
+                    Toggle("读取 (r)", isOn: $ownerR)
+                    Toggle("写入 (w)", isOn: $ownerW)
+                    Toggle("执行 (x)", isOn: $ownerX)
+                }
+
+                Section("所属组 (Group)") {
+                    Toggle("读取 (r)", isOn: $groupR)
+                    Toggle("写入 (w)", isOn: $groupW)
+                    Toggle("执行 (x)", isOn: $groupX)
+                }
+
+                Section("其他用户 (Others)") {
+                    Toggle("读取 (r)", isOn: $otherR)
+                    Toggle("写入 (w)", isOn: $otherW)
+                    Toggle("执行 (x)", isOn: $otherX)
+                }
+
+                if let errorMsg {
+                    Section {
+                        Text(errorMsg)
+                            .font(.caption)
+                            .foregroundStyle(Color.red)
+                    }
+                }
+            }
+            .navigationTitle("修改权限 (chmod)")
+            .navigationBarTitleDisplayMode(.inline)
+            .toolbar {
+                ToolbarItem(placement: .cancellationAction) {
+                    Button("取消") { dismiss() }
+                }
+                ToolbarItem(placement: .confirmationAction) {
+                    Button {
+                        Task { await applyChmod() }
+                    } label: {
+                        if isSaving {
+                            ProgressView()
+                        } else {
+                            Text("应用").fontWeight(.semibold)
+                        }
+                    }
+                    .disabled(isSaving)
+                }
+            }
+            .onAppear {
+                parseInitialMode(entry.modeString)
+            }
+        }
+    }
+
+    private func presetButton(_ code: String, desc: String) -> some View {
+        Button {
+            applyOctal(code)
+        } label: {
+            VStack(spacing: 2) {
+                Text(code)
+                    .font(.caption.weight(.bold).monospaced())
+                Text(desc)
+                    .font(.system(size: 9))
+                    .lineLimit(1)
+            }
+            .frame(maxWidth: .infinity)
+            .padding(.vertical, 6)
+            .background(
+                RoundedRectangle(cornerRadius: 8)
+                    .fill(octalString == code ? Color.mint : Color.secondary.opacity(0.14))
+            )
+            .foregroundStyle(octalString == code ? Color.black : Color.primary)
+        }
+        .buttonStyle(.plain)
+    }
+
+    private func applyOctal(_ code: String) {
+        let chars = Array(code)
+        guard chars.count == 3,
+              let u = Int(String(chars[0])),
+              let g = Int(String(chars[1])),
+              let o = Int(String(chars[2])) else { return }
+        ownerR = (u & 4) != 0; ownerW = (u & 2) != 0; ownerX = (u & 1) != 0
+        groupR = (g & 4) != 0; groupW = (g & 2) != 0; groupX = (g & 1) != 0
+        otherR = (o & 4) != 0; otherW = (o & 2) != 0; otherX = (o & 1) != 0
+    }
+
+    private func parseInitialMode(_ modeStr: String) {
+        // Expects standard 10-char POSIX string like "-rw-r--r--" or "drwxr-xr-x"
+        let chars = Array(modeStr)
+        guard chars.count >= 10 else {
+            applyOctal(entry.isDir ? "755" : "644")
+            return
+        }
+        ownerR = chars[1] == "r"
+        ownerW = chars[2] == "w"
+        ownerX = chars[3] == "x" || chars[3] == "s"
+        groupR = chars[4] == "r"
+        groupW = chars[5] == "w"
+        groupX = chars[6] == "x" || chars[6] == "s"
+        otherR = chars[7] == "r"
+        otherW = chars[8] == "w"
+        otherX = chars[9] == "x" || chars[9] == "t"
+    }
+
+    private func applyChmod() async {
+        isSaving = true
+        errorMsg = nil
+        defer { isSaving = false }
+        do {
+            try await store.sftpChmod(host: host, path: entry.path, mode: octalString)
             onSaved()
             dismiss()
         } catch {

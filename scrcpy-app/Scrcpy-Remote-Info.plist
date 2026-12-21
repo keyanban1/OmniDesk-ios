@@ -4,6 +4,8 @@
 <dict>
 	<key>NSLocalNetworkUsageDescription</key>
 	<string>OmniDesk uses local network access to discover and connect to remote devices (ADB, VNC, RDP, SSH, intranet Web), custom proxy servers, and Proxmox VE servers on the same local network.</string>
+	<key>NSFaceIDUsageDescription</key>
+	<string>OmniDesk uses Face ID to protect your saved server credentials, SSH private keys, and remote sessions.</string>
 	<key>NSPhotoLibraryUsageDescription</key>
 	<string>OmniDesk needs photo library access when you choose photos or videos to upload in web pages.</string>
 	<key>UIFileSharingEnabled</key>

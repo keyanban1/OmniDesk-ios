@@ -12,6 +12,7 @@ import (
 	"io"
 	"net/http"
 	"path"
+	"strconv"
 	"strings"
 	"sync"
 	"time"
@@ -560,6 +561,28 @@ func (m *Manager) ServeHTTP(w http.ResponseWriter, r *http.Request) {
 		}
 		err := m.withSFTP(r.Context(), req.Host, func(sc *sftpClient) error {
 			return sc.Rename(req.OldPath, req.NewPath)
+		})
+		if err != nil {
+			writeJSON(w, http.StatusBadGateway, map[string]any{"error": err.Error()})
+			return
+		}
+		writeJSON(w, http.StatusOK, map[string]any{"ok": true})
+		return
+
+	case p == "sftp/chmod" && r.Method == http.MethodPost:
+		var req SFTPChmodRequest
+		if err := json.NewDecoder(io.LimitReader(r.Body, 256*1024)).Decode(&req); err != nil {
+			writeJSON(w, http.StatusBadRequest, map[string]any{"error": err.Error()})
+			return
+		}
+		modeStr := strings.TrimSpace(req.Mode)
+		parsed, parseErr := strconv.ParseUint(modeStr, 8, 32)
+		if parseErr != nil || parsed > 0o7777 {
+			writeJSON(w, http.StatusBadRequest, map[string]any{"error": "无效的八进制权限值（示例：755 或 0644）"})
+			return
+		}
+		err := m.withSFTP(r.Context(), req.Host, func(sc *sftpClient) error {
+			return sc.Chmod(req.Path, uint32(parsed))
 		})
 		if err != nil {
 			writeJSON(w, http.StatusBadGateway, map[string]any{"error": err.Error()})

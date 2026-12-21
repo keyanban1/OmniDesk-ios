@@ -22,6 +22,7 @@ const (
 	sshFXPClose    byte = 4
 	sshFXPRead     byte = 5
 	sshFXPWrite    byte = 6
+	sshFXPSetstat  byte = 9
 	sshFXPOpendir  byte = 11
 	sshFXPReaddir  byte = 12
 	sshFXPRemove   byte = 13
@@ -601,4 +602,27 @@ func (c *sftpClient) Upload(remotePath string, r io.Reader) (int64, error) {
 			return total, readErr
 		}
 	}
+}
+
+func (c *sftpClient) Chmod(remotePath string, mode uint32) error {
+	var req bytes.Buffer
+	_ = binary.Write(&req, binary.BigEndian, c.nextID())
+	appendSFTPString(&req, remotePath)
+	_ = binary.Write(&req, binary.BigEndian, sshFileXferAttrPermissions)
+	_ = binary.Write(&req, binary.BigEndian, mode&0o7777)
+	if err := c.writePacket(sshFXPSetstat, req.Bytes()); err != nil {
+		return err
+	}
+	rt, rp, err := c.readPacket()
+	if err != nil {
+		return err
+	}
+	if rt != sshFXPStatus {
+		return fmt.Errorf("unexpected SFTP chmod response %d", rt)
+	}
+	code, msg := parseSFTPStatus(rp)
+	if code != sshFXOk {
+		return errors.New(msg)
+	}
+	return nil
 }

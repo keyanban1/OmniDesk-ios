@@ -125,6 +125,13 @@ type SFTPWriteTextRequest struct {
 	Content string     `json:"content"`
 }
 
+// SFTPChmodRequest changes POSIX permissions (e.g. "755" or "0644") on a remote path.
+type SFTPChmodRequest struct {
+	Host HostConfig `json:"host"`
+	Path string     `json:"path"`
+	Mode string     `json:"mode"` // Octal string such as "755" or "0644"
+}
+
 // ForwardRuleConfig starts a local SSH port forward (-L 127.0.0.1:LocalPort -> RemoteHost:RemotePort).
 type ForwardRuleConfig struct {
 	ID         string     `json:"id"`

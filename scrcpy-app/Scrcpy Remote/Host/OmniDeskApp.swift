@@ -33,6 +33,7 @@ struct OmniDeskApp: App {
     @StateObject private var dockerPilotStore = DockerPilotStore.shared
     @StateObject private var shellPilotStore = ShellPilotStore.shared
     @StateObject private var unifiedLogStore = OmniDeskLogStore.shared
+    @StateObject private var appLockManager = AppLockManager.shared
     @StateObject private var schemeManager = AppSchemeManagerV2.shared
 
     @AppStorage("app_appearance") private var appearanceRaw: String = AppAppearance.system.rawValue
@@ -76,6 +77,18 @@ struct OmniDeskApp: App {
                     .ignoresSafeArea()
                     .zIndex(999)
                 }
+
+                if appLockManager.isPrivacyShieldVisible && !appLockManager.isLocked {
+                    AppPrivacyShieldView()
+                        .ignoresSafeArea()
+                        .zIndex(1000)
+                }
+
+                if appLockManager.isLocked {
+                    AppLockOverlayView(lockManager: appLockManager)
+                        .ignoresSafeArea()
+                        .zIndex(1001)
+                }
             }
             .preferredColorScheme(preferredScheme)
             .task {
@@ -92,6 +105,7 @@ struct OmniDeskApp: App {
             .onAppear {
                 syncUnifiedAppearance()
                 unifiedLogStore.syncOnLaunch()
+                appLockManager.handleInitialAppearance()
             }
             .onChange(of: appearanceRaw) { newRaw in
                 if let parsed = AppAppearance(rawValue: newRaw) {
@@ -99,6 +113,7 @@ struct OmniDeskApp: App {
                 }
             }
             .onChange(of: scenePhase) { newPhase in
+                appLockManager.handleScenePhaseChange(newPhase)
                 switch newPhase {
                 case .background:
                     enteredBackgroundAt = Date()
@@ -108,6 +123,9 @@ struct OmniDeskApp: App {
                     }
                     if workspaceManager.isMounted(.dockerPilot) {
                         dockerPilotStore.handleDidEnterBackground()
+                    }
+                    if workspaceManager.isMounted(.shellPilot) {
+                        shellPilotStore.handleDidEnterBackground()
                     }
                 case .active:
                     syncUnifiedAppearance()
@@ -151,6 +169,7 @@ struct OmniDeskApp: App {
             .sheet(isPresented: $workspaceManager.isGlobalSettingsPresented) {
                 GlobalSettingsView()
                     .environmentObject(appSettings)
+                    .environmentObject(pveAppState)
                     .preferredColorScheme(preferredScheme)
             }
             .sheet(isPresented: $workspaceManager.isUnifiedTailscalePresented) {

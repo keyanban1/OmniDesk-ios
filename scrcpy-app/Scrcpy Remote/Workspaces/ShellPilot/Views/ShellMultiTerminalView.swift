@@ -301,6 +301,9 @@ private struct ShellActiveTerminalWorkspace: View {
     @Binding var toastText: String?
     @State private var isToolboxPanelVisible: Bool = false
     @State private var selectedToolboxTab: ShellTerminalPanelTab = .keypad
+    @State private var showTranscriptSearch: Bool = false
+    @State private var exportLogURL: URL? = nil
+    @State private var showExportSheet: Bool = false
 
     var body: some View {
         let theme = tab.activeTheme
@@ -385,6 +388,16 @@ private struct ShellActiveTerminalWorkspace: View {
                 withAnimation(.easeInOut(duration: 0.18)) {
                     isToolboxPanelVisible = false
                 }
+            }
+        }
+        .sheet(isPresented: $showTranscriptSearch) {
+            ShellTerminalSearchSheet(tab: tab) { copiedMsg in
+                showLocalToast(copiedMsg)
+            }
+        }
+        .sheet(isPresented: $showExportSheet) {
+            if let url = exportLogURL {
+                ShareSheet(activityItems: [url])
             }
         }
     }
@@ -502,6 +515,31 @@ private struct ShellActiveTerminalWorkspace: View {
                         openToolboxPanel(to: .snippets)
                     } label: {
                         Label("快捷命令片段", systemImage: "text.badge.star")
+                    }
+
+                    Button {
+                        tab.resignKeyboard()
+                        showTranscriptSearch = true
+                    } label: {
+                        Label("搜索终端输出", systemImage: "magnifyingglass")
+                    }
+
+                    Button {
+                        if let url = tab.exportTranscriptFile() {
+                            exportLogURL = url
+                            showExportSheet = true
+                        } else {
+                            showLocalToast("暂无可导出的输出")
+                        }
+                    } label: {
+                        Label("导出终端日志 (.log)", systemImage: "square.and.arrow.up")
+                    }
+
+                    Button {
+                        UIPasteboard.general.string = tab.currentTranscript
+                        showLocalToast("已复制全部终端输出")
+                    } label: {
+                        Label("复制全部输出", systemImage: "doc.on.doc")
                     }
 
                     if let host = store.hosts.first(where: { $0.id == tab.hostId }) {
@@ -1402,5 +1440,103 @@ private struct ShellTerminalRepresentable: UIViewRepresentable {
             }
             return false
         }
+    }
+}
+
+// MARK: - Terminal Transcript Search Sheet
+
+private struct ShellTerminalSearchSheet: View {
+    @ObservedObject var tab: ShellTerminalTab
+    @Environment(\.dismiss) private var dismiss
+    let onCopied: (String) -> Void
+
+    @State private var query: String = ""
+
+    private var matches: [ShellTranscriptMatch] {
+        tab.searchTranscript(query: query)
+    }
+
+    var body: some View {
+        NavigationStack {
+            VStack(spacing: 0) {
+                HStack(spacing: 8) {
+                    Image(systemName: "magnifyingglass")
+                        .foregroundStyle(Color.secondary)
+                    TextField("搜索终端输出关键词…", text: $query)
+                        .textInputAutocapitalization(.never)
+                        .autocorrectionDisabled()
+                    if !query.isEmpty {
+                        Button {
+                            query = ""
+                        } label: {
+                            Image(systemName: "xmark.circle.fill")
+                                .foregroundStyle(Color.secondary)
+                        }
+                    }
+                }
+                .padding(.horizontal, 12)
+                .padding(.vertical, 9)
+                .background(RoundedRectangle(cornerRadius: 10).fill(AppTheme.card))
+                .padding(12)
+
+                if query.trimmingCharacters(in: .whitespacesAndNewlines).isEmpty {
+                    VStack(spacing: 8) {
+                        Image(systemName: "text.magnifyingglass")
+                            .font(.largeTitle)
+                            .foregroundStyle(Color.mint)
+                        Text("输入关键词搜索当前终端历史输出")
+                            .font(.subheadline)
+                            .foregroundStyle(Color.secondary)
+                        Text("按最新行优先展示，点击任意匹配行即可复制。")
+                            .font(.caption)
+                            .foregroundStyle(Color.secondary)
+                    }
+                    .frame(maxWidth: .infinity, maxHeight: .infinity)
+                } else if matches.isEmpty {
+                    VStack(spacing: 8) {
+                        Image(systemName: "doc.text.magnifyingglass")
+                            .font(.title2)
+                            .foregroundStyle(Color.secondary)
+                        Text("未找到包含「\(query)」的输出行")
+                            .font(.subheadline)
+                            .foregroundStyle(Color.secondary)
+                    }
+                    .frame(maxWidth: .infinity, maxHeight: .infinity)
+                } else {
+                    List {
+                        Section("共找到 \(matches.count) 条匹配（最新优先）") {
+                            ForEach(matches) { item in
+                                Button {
+                                    UIPasteboard.general.string = item.text
+                                    onCopied("已复制第 \(item.lineNumber) 行")
+                                    dismiss()
+                                } label: {
+                                    VStack(alignment: .leading, spacing: 3) {
+                                        Text("L\(item.lineNumber)")
+                                            .font(.caption2.weight(.bold).monospacedDigit())
+                                            .foregroundStyle(Color.mint)
+                                        Text(item.text)
+                                            .font(.system(size: 12, design: .monospaced))
+                                            .foregroundStyle(Color.primary)
+                                            .lineLimit(3)
+                                    }
+                                    .padding(.vertical, 2)
+                                }
+                            }
+                        }
+                    }
+                    .listStyle(.insetGrouped)
+                }
+            }
+            .background(AppTheme.canvas.ignoresSafeArea())
+            .navigationTitle("搜索终端输出")
+            .navigationBarTitleDisplayMode(.inline)
+            .toolbar {
+                ToolbarItem(placement: .confirmationAction) {
+                    Button("关闭") { dismiss() }
+                }
+            }
+        }
+        .presentationDetents([.medium, .large])
     }
 }

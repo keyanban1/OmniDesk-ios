@@ -40,9 +40,11 @@ enum OmniDeskThemeSync {
 struct GlobalSettingsView: View {
     @Environment(\.dismiss) private var dismiss
     @EnvironmentObject var appSettings: AppSettings
+    @EnvironmentObject var pveAppState: AppState
     @ObservedObject private var workspaceManager = WorkspaceManager.shared
     @ObservedObject private var tailscale = UnifiedTailscaleStore.shared
     @ObservedObject private var logStore = OmniDeskLogStore.shared
+    @ObservedObject private var lockManager = AppLockManager.shared
     @AppStorage("app_appearance") private var appearanceRaw: String = AppAppearance.system.rawValue
 
     private var appVersion: String {
@@ -154,7 +156,60 @@ struct GlobalSettingsView: View {
                 } header: {
                     Text("工作区管理 (\(workspaceManager.workspaces.count))")
                 } footer: {
-                    Text("工作区采用按需懒加载并在切换时保持内存状态。后续接入第 3、第 4 个工作区只需在 WorkspaceRegistry 注册即可自动出现。")
+                    Text("工作区采用按需懒加载并在切换时保持内存状态，支持自由扩展更多独立运维模块。")
+                }
+
+                // 2.5 Security Lock & Encrypted Backup
+                Section {
+                    Toggle(isOn: Binding(
+                        get: { lockManager.isLockEnabled },
+                        set: { desired in
+                            Task { _ = await lockManager.setLockEnabled(desired) }
+                        }
+                    )) {
+                        Label("\(lockManager.biometryDisplayName) 应用安全锁", systemImage: lockManager.biometryIconName)
+                    }
+
+                    if lockManager.isLockEnabled {
+                        Picker("自动上锁延时", selection: $lockManager.lockTimeout) {
+                            ForEach(AppLockTimeout.allCases) { opt in
+                                Text(opt.label).tag(opt)
+                            }
+                        }
+                    }
+
+                    Toggle(isOn: $lockManager.isPrivacyBlurEnabled) {
+                        Label("后台多任务高斯模糊遮罩", systemImage: "eye.slash.fill")
+                    }
+
+                    NavigationLink {
+                        OmniDeskBackupView()
+                            .environmentObject(pveAppState)
+                    } label: {
+                        HStack(spacing: 12) {
+                            ZStack {
+                                RoundedRectangle(cornerRadius: 10, style: .continuous)
+                                    .fill(Color.mint.opacity(0.16))
+                                    .frame(width: 38, height: 38)
+                                Image(systemName: "externaldrive.badge.checkmark")
+                                    .font(.system(size: 17, weight: .semibold))
+                                    .foregroundStyle(Color.mint)
+                            }
+                            VStack(alignment: .leading, spacing: 2) {
+                                Text("加密备份与恢复")
+                                    .font(.headline)
+                                Text("AES-256-GCM 全工作区配置与密钥一键导出/还原")
+                                    .font(.caption)
+                                    .foregroundStyle(Color.secondary)
+                                    .lineLimit(1)
+                            }
+                        }
+                        .padding(.vertical, 2)
+                    }
+                } header: {
+                    Text("安全与数据备份")
+                } footer: {
+                    Text("安全锁支持自动回退系统设备密码；加密备份文件 (.omnidesk) 可用于侧载重签或换机迁移。")
                 }
 
                 // 3. Unified Logs Center
@@ -193,7 +248,7 @@ struct GlobalSettingsView: View {
                 } header: {
                     Text("诊断与日志")
                 } footer: {
-                    Text("统一收集 LinkDesk、NodePilot、ProxyWeb、Tailscale 与 Go 内核的全部运行日志，支持按源筛选、脱敏导出与一键清理。")
+                    Text("统一收集 LinkDesk、NodePilot、ProxyWeb、DockerPilot、ShellPilot、Tailscale 与 Go 内核的全部运行日志，支持按源筛选、脱敏导出与一键清理。")
                 }
 
                 // 4. Unified Appearance

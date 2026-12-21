@@ -395,6 +395,13 @@ func serveMockSFTP(rw io.ReadWriter, mu *sync.Mutex, files map[string][]byte, di
 			mu.Unlock()
 			sendStatus(id, sshFXOk, "OK")
 
+		case sshFXPSetstat:
+			var id uint32
+			_ = binary.Read(r, binary.BigEndian, &id)
+			_, _ = readSFTPString(r)
+			_, _ = readSFTPAttrs(r)
+			sendStatus(id, sshFXOk, "OK")
+
 		case sshFXPClose:
 			var id uint32
 			_ = binary.Read(r, binary.BigEndian, &id)
@@ -731,7 +738,10 @@ func TestParseOSProbeOutputAndSFTPTailscaleFallback(t *testing.T) {
 	err := mgr.withSFTP(context.Background(), cfg, func(sc *sftpClient) error {
 		var lErr error
 		resolved, _, lErr = sc.ListDir(".")
-		return lErr
+		if lErr != nil {
+			return lErr
+		}
+		return sc.Chmod("/home/dev/readme.txt", 0o755)
 	})
 	if err != nil || resolved != "/home/dev" {
 		t.Fatalf("expected SFTP direct fallback to succeed, got resolved=%q err=%v", resolved, err)

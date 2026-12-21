@@ -228,6 +228,9 @@ final class ShellTerminalTab: ObservableObject, Identifiable {
     private var pendingOutputBytes: Int = 0
     private var typedLineBuffer: String = ""
     private var recentOutputTail: String = ""
+    private var transcriptBuffer: String = ""
+    private static let ansiRegex = try? NSRegularExpression(pattern: "\\x1B\\[[0-9;?]*[ -/]*[@-~]|\\x1B\\][^\\x07\\x1B]*(?:\\x07|\\x1B\\\\)", options: [])
+    var wasConnectedBeforeBackground: Bool = false
 
     /// Persistent SwiftTerm view owned by this tab so switching tabs preserves scrollback and screen state.
     private var ownedTerminalView: ShellPilotTerminalView?
@@ -528,6 +531,7 @@ final class ShellTerminalTab: ObservableObject, Identifiable {
             } else {
                 recentOutputTail = combined
             }
+            appendToTranscript(chunk)
         }
         if let tv = ownedTerminalView {
             tv.feed(byteArray: bytes[...])
@@ -537,6 +541,60 @@ final class ShellTerminalTab: ObservableObject, Identifiable {
             while pendingOutputBytes > 256 * 1024 && !pendingOutput.isEmpty {
                 pendingOutputBytes -= pendingOutput.removeFirst().count
             }
+        }
+    }
+
+    private func appendToTranscript(_ raw: String) {
+        let stripped: String
+        if let regex = Self.ansiRegex {
+            let ns = raw as NSString
+            stripped = regex.stringByReplacingMatches(
+                in: raw,
+                options: [],
+                range: NSRange(location: 0, length: ns.length),
+                withTemplate: ""
+            )
+        } else {
+            stripped = raw
+        }
+        let cleaned = stripped.replacingOccurrences(of: "\r\n", with: "\n").replacingOccurrences(of: "\r", with: "")
+        transcriptBuffer.append(cleaned)
+        if transcriptBuffer.count > 120_000 {
+            transcriptBuffer = String(transcriptBuffer.suffix(100_000))
+        }
+    }
+
+    var currentTranscript: String {
+        transcriptBuffer
+    }
+
+    func searchTranscript(query: String) -> [ShellTranscriptMatch] {
+        let q = query.trimmingCharacters(in: .whitespacesAndNewlines)
+        guard !q.isEmpty else { return [] }
+        let lines = transcriptBuffer.components(separatedBy: .newlines)
+        var results: [ShellTranscriptMatch] = []
+        for (idx, line) in lines.enumerated() {
+            if line.localizedCaseInsensitiveContains(q) {
+                results.append(ShellTranscriptMatch(id: idx + 1, lineNumber: idx + 1, text: line))
+            }
+        }
+        return results.reversed()
+    }
+
+    func exportTranscriptFile() -> URL? {
+        let safeName = title.replacingOccurrences(of: "/", with: "_").replacingOccurrences(of: " ", with: "_")
+        let fmt = DateFormatter()
+        fmt.dateFormat = "yyyyMMdd-HHmmss"
+        let fileName = "ShellPilot-\(safeName)-\(fmt.string(from: Date())).log"
+        let dir = FileManager.default.temporaryDirectory.appendingPathComponent("ShellPilotLogs", isDirectory: true)
+        try? FileManager.default.createDirectory(at: dir, withIntermediateDirectories: true)
+        let url = dir.appendingPathComponent(fileName)
+        let content = transcriptBuffer.isEmpty ? "(当前终端暂无可导出的输出记录)" : transcriptBuffer
+        do {
+            try content.write(to: url, atomically: true, encoding: .utf8)
+            return url
+        } catch {
+            return nil
         }
     }
 
@@ -824,11 +882,26 @@ final class ShellPilotStore: ObservableObject {
         await refreshForwards()
     }
 
+    func handleDidEnterBackground() {
+        for tab in terminalTabs {
+            tab.wasConnectedBeforeBackground = tab.state.isConnected
+        }
+    }
+
     func handleForegroundResume() {
         Task { @MainActor [weak self] in
             guard let self else { return }
             try? BridgeClient.shared.ensureRunning()
             await self.refreshForwards()
+
+            try? await Task.sleep(nanoseconds: 600_000_000)
+            for tab in self.terminalTabs where tab.wasConnectedBeforeBackground {
+                tab.wasConnectedBeforeBackground = false
+                if case .disconnected = tab.state {
+                    AppLogger.shared.info("shell", "Auto-reconnecting terminal tab '\(tab.title)' after foreground resume")
+                    tab.connect()
+                }
+            }
         }
     }
 
@@ -1469,6 +1542,55 @@ final class ShellPilotStore: ObservableObject {
             body: ShellSFTPWriteTextRequest(host: payload, path: path, content: content),
             timeoutSeconds: 30
         )
+    }
+
+    func sftpChmod(host: ShellHostProfile, path: String, mode: String) async throws {
+        try BridgeClient.shared.ensureRunning()
+        let payload = try buildPayload(for: host, trustChangedHostKey: true)
+        let _: [String: Bool] = try await BridgeClient.shared.requestEncodableJSON(
+            method: "POST",
+            path: "/_bridge/shell/sftp/chmod",
+            body: ShellSFTPChmodRequest(host: payload, path: path, mode: mode),
+            timeoutSeconds: 20
+        )
+    }
+
+    // MARK: - Cross-Workspace Host Resolution Helpers
+
+    func findOrCreateHost(
+        name: String,
+        groupName: String,
+        routeMode: ShellRouteMode,
+        lanHost: String,
+        tailscaleHost: String,
+        port: Int = 22,
+        username: String = "root",
+        authMode: ShellAuthMode = .password,
+        secrets: ShellHostSecrets? = nil,
+        osVendorId: String = ""
+    ) -> ShellHostProfile {
+        let cleanLan = lanHost.trimmingCharacters(in: .whitespacesAndNewlines)
+        let cleanTs = tailscaleHost.trimmingCharacters(in: .whitespacesAndNewlines)
+        if let existing = hosts.first(where: { h in
+            (!cleanLan.isEmpty && (h.lanHost == cleanLan || h.tailscaleHost == cleanLan))
+                || (!cleanTs.isEmpty && (h.tailscaleHost == cleanTs || h.lanHost == cleanTs))
+        }) {
+            return existing
+        }
+
+        let created = ShellHostProfile(
+            name: name,
+            groupName: groupName,
+            routeMode: routeMode,
+            lanHost: cleanLan,
+            tailscaleHost: cleanTs,
+            port: port > 0 ? port : 22,
+            username: username.isEmpty ? "root" : username,
+            authMode: authMode,
+            osVendorId: osVendorId
+        )
+        saveHost(created, secrets: secrets ?? ShellHostSecrets())
+        return created
     }
 
     func sftpDownloadToTemp(host: ShellHostProfile, remotePath: String, fileName: String) async throws -> URL {
