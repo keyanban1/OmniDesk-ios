@@ -14,7 +14,6 @@ struct ShellMultiTerminalView: View {
     @EnvironmentObject var store: ShellPilotStore
     @ObservedObject private var extraKeyStore = SSHExtraKeyStore.shared
 
-    @State private var showSnippetsSheet: Bool = false
     @State private var toastText: String? = nil
     @State private var showCloseAllAlert: Bool = false
 
@@ -52,7 +51,6 @@ struct ShellMultiTerminalView: View {
                         ShellActiveTerminalWorkspace(
                             tab: activeTab,
                             extraKeyStore: extraKeyStore,
-                            showSnippetsSheet: $showSnippetsSheet,
                             toastText: $toastText
                         )
                         .toolbar(.hidden, for: .tabBar)
@@ -62,16 +60,6 @@ struct ShellMultiTerminalView: View {
                             store.isTerminalPresented = false
                         }
                     }
-                }
-                .sheet(isPresented: $showSnippetsSheet) {
-                    ShellTerminalSnippetsDrawer { snippet in
-                        if let tab = store.activeTerminalTab {
-                            let payload = snippet.sendEnter ? (snippet.command + "\n") : snippet.command
-                            tab.sendText(payload)
-                            showToast("已发送：\(snippet.title)")
-                        }
-                    }
-                    .environmentObject(store)
                 }
                 .alert("关闭全部终端会话", isPresented: $showCloseAllAlert) {
                     Button("取消", role: .cancel) {}
@@ -310,8 +298,9 @@ private struct ShellActiveTerminalWorkspace: View {
     @ObservedObject var tab: ShellTerminalTab
     @ObservedObject var extraKeyStore: SSHExtraKeyStore
 
-    @Binding var showSnippetsSheet: Bool
     @Binding var toastText: String?
+    @State private var isToolboxPanelVisible: Bool = false
+    @State private var selectedToolboxTab: ShellTerminalPanelTab = .keypad
 
     var body: some View {
         let theme = tab.activeTheme
@@ -372,8 +361,32 @@ private struct ShellActiveTerminalWorkspace: View {
 
             // Mobile Extra Keys Toolbar
             extraKeysBar(theme: theme)
+
+            // Inline 4-Tab Multi-Function Panel (replaces keyboard area while keeping terminal visible)
+            if isToolboxPanelVisible {
+                ShellTerminalToolboxPanel(
+                    tab: tab,
+                    selectedTab: $selectedToolboxTab,
+                    onToast: { msg in showLocalToast(msg) },
+                    onSwitchToKeyboard: {
+                        withAnimation(.easeInOut(duration: 0.2)) {
+                            isToolboxPanelVisible = false
+                        }
+                        _ = tab.ensureTerminalView().becomeFirstResponder()
+                    }
+                )
+                .environmentObject(store)
+                .transition(.move(edge: .bottom).combined(with: .opacity))
+            }
         }
         .background(theme.backgroundColor.ignoresSafeArea())
+        .onReceive(NotificationCenter.default.publisher(for: UIResponder.keyboardWillShowNotification)) { _ in
+            if isToolboxPanelVisible {
+                withAnimation(.easeInOut(duration: 0.18)) {
+                    isToolboxPanelVisible = false
+                }
+            }
+        }
     }
 
     private func topTabBar(theme: SSHTerminalTheme) -> some View {
@@ -486,7 +499,7 @@ private struct ShellActiveTerminalWorkspace: View {
                     }
 
                     Button {
-                        showSnippetsSheet = true
+                        openToolboxPanel(to: .snippets)
                     } label: {
                         Label("快捷命令片段", systemImage: "text.badge.star")
                     }
@@ -510,21 +523,6 @@ private struct ShellActiveTerminalWorkspace: View {
                         tab.adjustFontSize(delta: -1)
                     } label: {
                         Label("缩小字体", systemImage: "minus.magnifyingglass")
-                    }
-                }
-
-                Section("终端配色") {
-                    ForEach(SSHTerminalTheme.all) { candidate in
-                        Button {
-                            tab.setTheme(candidate.id)
-                        } label: {
-                            HStack {
-                                Text(candidate.name)
-                                if candidate.id == tab.activeThemeId {
-                                    Image(systemName: "checkmark")
-                                }
-                            }
-                        }
                     }
                 }
 
@@ -556,13 +554,21 @@ private struct ShellActiveTerminalWorkspace: View {
     private func extraKeysBar(theme: SSHTerminalTheme) -> some View {
         HStack(spacing: 0) {
             Button {
-                showSnippetsSheet = true
+                UIImpactFeedbackGenerator(style: .light).impactOccurred()
+                toggleToolboxPanel()
             } label: {
-                Image(systemName: "text.badge.star")
+                Image(systemName: isToolboxPanelVisible ? "chevron.down" : "square.grid.2x2.fill")
                     .font(.system(size: 14, weight: .semibold))
-                    .foregroundStyle(Color.mint)
-                    .frame(width: 38, height: 34)
+                    .foregroundStyle(isToolboxPanelVisible ? Color.black : Color.mint)
+                    .frame(width: 34, height: 30)
+                    .background(
+                        RoundedRectangle(cornerRadius: 7, style: .continuous)
+                            .fill(isToolboxPanelVisible ? Color.mint : Color.mint.opacity(0.14))
+                    )
+                    .padding(.horizontal, 5)
             }
+            .buttonStyle(.plain)
+            .accessibilityLabel("多功能面板")
 
             Divider()
                 .frame(height: 22)
@@ -787,9 +793,36 @@ private struct ShellActiveTerminalWorkspace: View {
         .padding(20)
     }
 
+    private func toggleToolboxPanel() {
+        if isToolboxPanelVisible {
+            withAnimation(.easeInOut(duration: 0.2)) {
+                isToolboxPanelVisible = false
+            }
+            _ = tab.ensureTerminalView().becomeFirstResponder()
+        } else {
+            tab.resignKeyboard()
+            withAnimation(.easeInOut(duration: 0.2)) {
+                isToolboxPanelVisible = true
+            }
+        }
+    }
+
+    private func openToolboxPanel(to panelTab: ShellTerminalPanelTab) {
+        selectedToolboxTab = panelTab
+        tab.resignKeyboard()
+        withAnimation(.easeInOut(duration: 0.2)) {
+            isToolboxPanelVisible = true
+        }
+    }
+
     private func toggleKeyboard() {
         let tv = tab.ensureTerminalView()
-        if tv.isFirstResponder {
+        if isToolboxPanelVisible {
+            withAnimation(.easeInOut(duration: 0.2)) {
+                isToolboxPanelVisible = false
+            }
+            _ = tv.becomeFirstResponder()
+        } else if tv.isFirstResponder {
             _ = tv.resignFirstResponder()
         } else {
             _ = tv.becomeFirstResponder()
@@ -1369,60 +1402,5 @@ private struct ShellTerminalRepresentable: UIViewRepresentable {
             }
             return false
         }
-    }
-}
-
-// MARK: - Snippets Quick Drawer
-
-private struct ShellTerminalSnippetsDrawer: View {
-    @EnvironmentObject var store: ShellPilotStore
-    @Environment(\.dismiss) private var dismiss
-    let onRun: (ShellSnippet) -> Void
-
-    private var grouped: [(group: String, items: [ShellSnippet])] {
-        let dict = Dictionary(grouping: store.snippets) { $0.normalizedGroup }
-        return dict.keys.sorted().map { ($0, dict[$0] ?? []) }
-    }
-
-    var body: some View {
-        NavigationStack {
-            List {
-                ForEach(grouped, id: \.group) { section in
-                    Section(section.group) {
-                        ForEach(section.items) { snippet in
-                            Button {
-                                onRun(snippet)
-                                dismiss()
-                            } label: {
-                                VStack(alignment: .leading, spacing: 4) {
-                                    HStack {
-                                        Text(snippet.title)
-                                            .font(.subheadline.weight(.semibold))
-                                            .foregroundStyle(Color.primary)
-                                        Spacer()
-                                        Image(systemName: "paperplane.fill")
-                                            .font(.caption)
-                                            .foregroundStyle(Color.mint)
-                                    }
-                                    Text(snippet.command)
-                                        .font(.caption.monospaced())
-                                        .foregroundStyle(Color.secondary)
-                                        .lineLimit(2)
-                                }
-                                .padding(.vertical, 2)
-                            }
-                        }
-                    }
-                }
-            }
-            .navigationTitle("快捷命令片段")
-            .navigationBarTitleDisplayMode(.inline)
-            .toolbar {
-                ToolbarItem(placement: .confirmationAction) {
-                    Button("关闭") { dismiss() }
-                }
-            }
-        }
-        .presentationDetents([.medium, .large])
     }
 }

@@ -226,6 +226,8 @@ final class ShellTerminalTab: ObservableObject, Identifiable {
     private var isManualDisconnect: Bool = false
     private var pendingOutput: [[UInt8]] = []
     private var pendingOutputBytes: Int = 0
+    private var typedLineBuffer: String = ""
+    private var recentOutputTail: String = ""
 
     /// Persistent SwiftTerm view owned by this tab so switching tabs preserves scrollback and screen state.
     private var ownedTerminalView: ShellPilotTerminalView?
@@ -370,18 +372,91 @@ final class ShellTerminalTab: ObservableObject, Identifiable {
         }
     }
 
-    func sendText(_ text: String) {
+    func sendText(_ text: String, recordInHistory: Bool = false) {
         guard !text.isEmpty else { return }
-        sendBytes(Array(text.utf8))
+        if recordInHistory {
+            let trimmed = text.trimmingCharacters(in: .whitespacesAndNewlines)
+            if trimmed.count >= 2 && !looksLikePasswordPrompt {
+                ShellPilotStore.shared.recordCommandHistory(hostId: hostId, command: trimmed)
+            }
+            typedLineBuffer = ""
+            sendBytes(Array(text.utf8), trackForHistory: false)
+        } else {
+            sendBytes(Array(text.utf8), trackForHistory: true)
+        }
     }
 
-    func sendBytes(_ bytes: [UInt8]) {
+    func sendBytes(_ bytes: [UInt8], trackForHistory: Bool = true) {
         guard !bytes.isEmpty, let task = wsTask else { return }
+        if trackForHistory {
+            updateHistoryBuffer(with: bytes)
+        }
         let data = Data(bytes)
         task.send(.data(data)) { error in
             if let error {
                 Task { @MainActor in
                     AppLogger.shared.warn("shell", "WS send bytes failed: \(error.localizedDescription)")
+                }
+            }
+        }
+    }
+
+    private var looksLikePasswordPrompt: Bool {
+        let lower = recentOutputTail.lowercased()
+        return lower.contains("password:")
+            || lower.contains("passphrase")
+            || lower.contains("[sudo]")
+            || lower.contains("verification code")
+            || lower.contains("enter pin")
+    }
+
+    private func updateHistoryBuffer(with bytes: [UInt8]) {
+        // Ignore escape sequences (arrows, F-keys, Home/End, etc.)
+        if bytes.first == 0x1B {
+            return
+        }
+        // Ctrl+C / Ctrl+D / Ctrl+U / Ctrl+Z clears current command line buffer
+        if bytes.count == 1, let b = bytes.first {
+            switch b {
+            case 0x03, 0x04, 0x15, 0x1A:
+                typedLineBuffer = ""
+                return
+            case 0x7F, 0x08:
+                if !typedLineBuffer.isEmpty {
+                    typedLineBuffer.removeLast()
+                }
+                return
+            case 0x0D, 0x0A:
+                let cmd = typedLineBuffer.trimmingCharacters(in: .whitespacesAndNewlines)
+                typedLineBuffer = ""
+                if cmd.count >= 2 && cmd.count <= 300 && !looksLikePasswordPrompt {
+                    ShellPilotStore.shared.recordCommandHistory(hostId: hostId, command: cmd)
+                }
+                return
+            case 0x09:
+                // Tab auto-completion invalidates local guess until user completes/edits
+                return
+            default:
+                if b < 0x20 { return }
+            }
+        }
+
+        if let str = String(bytes: bytes, encoding: .utf8) {
+            for ch in str {
+                if ch == "\r" || ch == "\n" {
+                    let cmd = typedLineBuffer.trimmingCharacters(in: .whitespacesAndNewlines)
+                    typedLineBuffer = ""
+                    if cmd.count >= 2 && cmd.count <= 300 && !looksLikePasswordPrompt {
+                        ShellPilotStore.shared.recordCommandHistory(hostId: hostId, command: cmd)
+                    }
+                } else if ch == "\u{7F}" || ch == "\u{08}" {
+                    if !typedLineBuffer.isEmpty {
+                        typedLineBuffer.removeLast()
+                    }
+                } else if !ch.isNewline, let scalar = ch.unicodeScalars.first, scalar.value >= 0x20 {
+                    if typedLineBuffer.count < 320 {
+                        typedLineBuffer.append(ch)
+                    }
                 }
             }
         }
@@ -441,10 +516,19 @@ final class ShellTerminalTab: ObservableObject, Identifiable {
     func setTheme(_ themeId: String) {
         activeThemeId = themeId
         applyThemeAndFont()
+        ShellPilotStore.shared.updateHostTheme(hostId: hostId, themeId: themeId)
     }
 
     private func feedOutput(_ bytes: [UInt8]) {
         guard !bytes.isEmpty else { return }
+        if let chunk = String(bytes: bytes, encoding: .utf8) {
+            let combined = recentOutputTail + chunk
+            if combined.count > 200 {
+                recentOutputTail = String(combined.suffix(200))
+            } else {
+                recentOutputTail = combined
+            }
+        }
         if let tv = ownedTerminalView {
             tv.feed(byteArray: bytes[...])
         } else {
@@ -631,6 +715,7 @@ final class ShellPilotStore: ObservableObject {
     @Published var keys: [ShellKeyItem] = []
     @Published var snippets: [ShellSnippet] = []
     @Published var forwardRules: [ShellPortForwardProfile] = []
+    @Published var commandHistoryByHost: [String: [String]] = [:]
 
     @Published var probeResults: [String: ShellProbeResult] = [:]
     @Published var probingHostIds: Set<String> = []
@@ -655,6 +740,7 @@ final class ShellPilotStore: ObservableObject {
         static let keys = "omnidesk.shellpilot.keys_v1"
         static let snippets = "omnidesk.shellpilot.snippets_v1"
         static let forwards = "omnidesk.shellpilot.forwards_v1"
+        static let commandHistory = "omnidesk.shellpilot.cmd_history_v1"
     }
 
     static let defaultSnippets: [ShellSnippet] = [
@@ -699,6 +785,10 @@ final class ShellPilotStore: ObservableObject {
         if let data = ud.data(forKey: Keys.forwards),
            let decoded = try? JSONDecoder().decode([ShellPortForwardProfile].self, from: data) {
             self.forwardRules = decoded
+        }
+        if let data = ud.data(forKey: Keys.commandHistory),
+           let decoded = try? JSONDecoder().decode([String: [String]].self, from: data) {
+            self.commandHistoryByHost = decoded
         }
         self.selectedSFTPHostId = hosts.first?.id ?? ""
         self.lastTailscaleRunning = UnifiedTailscaleStore.shared.isRunning
@@ -771,6 +861,50 @@ final class ShellPilotStore: ObservableObject {
             hosts[idx].osDisplayName = cleanDisplay
         }
         persistHosts()
+    }
+
+    func updateHostTheme(hostId: String, themeId: String) {
+        guard let idx = hosts.firstIndex(where: { $0.id == hostId }) else { return }
+        if hosts[idx].themeId == themeId { return }
+        hosts[idx].themeId = themeId
+        persistHosts()
+    }
+
+    // MARK: - Per-Host Command History (Max 30, Deduplicated, Most-Recent First)
+
+    func commandHistory(for hostId: String) -> [String] {
+        commandHistoryByHost[hostId] ?? []
+    }
+
+    func recordCommandHistory(hostId: String, command: String) {
+        let trimmed = command.trimmingCharacters(in: .whitespacesAndNewlines)
+        guard !hostId.isEmpty, trimmed.count >= 2 else { return }
+        var list = commandHistoryByHost[hostId] ?? []
+        list.removeAll { $0 == trimmed }
+        list.insert(trimmed, at: 0)
+        if list.count > 30 {
+            list = Array(list.prefix(30))
+        }
+        commandHistoryByHost[hostId] = list
+        persistCommandHistory()
+    }
+
+    func removeCommandHistory(hostId: String, command: String) {
+        var list = commandHistoryByHost[hostId] ?? []
+        list.removeAll { $0 == command }
+        commandHistoryByHost[hostId] = list
+        persistCommandHistory()
+    }
+
+    func clearCommandHistory(for hostId: String) {
+        commandHistoryByHost[hostId] = []
+        persistCommandHistory()
+    }
+
+    private func persistCommandHistory() {
+        if let data = try? JSONEncoder().encode(commandHistoryByHost) {
+            UserDefaults.standard.set(data, forKey: Keys.commandHistory)
+        }
     }
 
     func detectHostOS(_ host: ShellHostProfile) async {
@@ -1017,7 +1151,7 @@ final class ShellPilotStore: ObservableObject {
             return
         }
         let payload = snippet.sendEnter ? (snippet.command + "\n") : snippet.command
-        tab.sendText(payload)
+        tab.sendText(payload, recordInHistory: snippet.sendEnter)
         let needsTabSwitch = selectedTab != .terminals
         selectedTab = .terminals
         if needsTabSwitch && !isTerminalPresented {
