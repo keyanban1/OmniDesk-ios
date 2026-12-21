@@ -377,6 +377,19 @@ typealias ActionConfirmationCallback = (ScrcpyAction, @escaping () -> Void) -> V
                     self.cancelVNCAutoReconnect(clearStatusMessage: false)
                 }
 
+                // Release any Tailscale port forward and stale client state from the failed attempt
+                // so subsequent VNC / ADB retries start completely clean.
+                if self.isUsingTailscale {
+                    _ = SessionNetworking.shared.stopAllForwarding()
+                }
+                self.currentSession = nil
+                self.connectingSession = nil
+                self.actualHost = nil
+                self.actualPort = nil
+                self.isUsingTailscale = false
+                self.tailscaleLocalPort = nil
+                self.scrcpyClientWrapper = nil
+
                 WindowUtil.restoreMainAppWindowSystemChrome()
                 
                 // 连接失败后，不自动清理，等待用户主动 dismiss
@@ -624,8 +637,8 @@ typealias ActionConfirmationCallback = (ScrcpyAction, @escaping () -> Void) -> V
         currentConnectionCallback = statusCallback
         currentErrorCallback = errorCallback
 
-        // 如果当前状态不是 Disconnected，先断开现有连接（保留本次新设置的回调与 pendingAction）
-        if connectionStatus != ScrcpyStatusDisconnected {
+        // 如果当前状态是活跃或正在连接，先断开现有连接（已失败状态已清理完毕，可直接发起新连接）
+        if connectionStatus != ScrcpyStatusDisconnected && connectionStatus != ScrcpyStatusConnectingFailed {
             print("🔄 [SessionConnectionManager] Current status is \(connectionStatus.description), disconnecting first")
             disconnectCurrent(clearPendingAction: !isConnectingWithAction, clearCallbacks: false, cancelPendingAttempt: false)
 
@@ -760,8 +773,9 @@ typealias ActionConfirmationCallback = (ScrcpyAction, @escaping () -> Void) -> V
                 var connectionInfo = await SessionNetworking.shared.getConnectionInfo(for: session)
                 if Task.isCancelled { return }
 
-                // 如果是 Tailscale 连接且首次获取信息失败，则重试一次（重建 tsnet 节点）
-                if connectionInfo == nil && session.useTailscale {
+                // 如果是 Tailscale 连接且首次获取信息失败（且并非等待网页登录），则重试一次（重建 tsnet 节点）
+                let tsNeedsLogin = await MainActor.run { UnifiedTailscaleStore.shared.needsLogin }
+                if connectionInfo == nil && session.useTailscale && !tsNeedsLogin {
                     print("⚠️ [SessionConnectionManager] Failed to get Tailscale connection info, retrying once...")
 
                     // 停止当前转发并强制刷新 Tailscale 连接

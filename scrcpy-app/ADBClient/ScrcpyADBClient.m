@@ -273,75 +273,86 @@ void ScrcpyTryResetVideo(void) {
     self.sessionArguments = arguments;
     self.connectedSerial = serial;
     
-    // First kill the ADB server before connecting
     __weak typeof(self) weakSelf = self;
-    // Now connect to the ADB device
-    [ADBClient.shared executeADBCommandAsync:@[@"connect", serial] callback:^(NSString * _Nullable connectResult, int returnCode) {
-        __strong typeof(weakSelf) strongSelf = weakSelf;
-        NSLog(@"ADB Result: %@, %@", connectResult, @(returnCode));
-        NSArray *connectedDevices = [ADBClient.shared adbDevices];
-        NSLog(@"ADB Devices: %@", connectedDevices);
-        
-        NSString *authTips = @"\n\nPlease check and accpet the adb authorization request on your device.";
+    void (^cleanupLoopbackIfNeeded)(void) = ^{
+        if ([serial hasPrefix:@"127.0.0.1:"]) {
+            [ADBClient.shared executeADBCommandAsync:@[@"disconnect", serial] callback:nil];
+        }
+    };
 
-        if (returnCode != 0 || [connectResult containsString:@"failed"]) {
-            NSLog(@"❌ ADB connect failed: %@", connectResult);
+    void (^performADBConnect)(void) = ^{
+        [ADBClient.shared executeADBCommandAsync:@[@"connect", serial] callback:^(NSString * _Nullable connectResult, int returnCode) {
+            __strong typeof(weakSelf) strongSelf = weakSelf;
+            NSLog(@"ADB Result: %@, %@", connectResult, @(returnCode));
+            NSArray *connectedDevices = [ADBClient.shared adbDevices];
+            NSLog(@"ADB Devices: %@", connectedDevices);
+            
+            NSString *authTips = @"\n\nPlease check and accpet the adb authorization request on your device.";
 
-            // A "failed to connect" here means adb could not even reach the
-            // target socket — this is a reachability problem, not a pending
-            // authorization prompt. Appending the auth tip in that case is
-            // actively misleading (the device may be perfectly authorized but
-            // simply unreachable), which is exactly what users hit when the
-            // Tailscale forward's upstream address is not reachable inside the
-            // tailnet (e.g. a LAN IP after leaving WiFi). Give network-aware
-            // guidance instead.
-            BOOL unreachable = [connectResult containsString:@"failed to connect"]
-                            || [connectResult containsString:@"Connection refused"]
-                            || [connectResult containsString:@"cannot connect"];
-            NSString *tips = authTips;
-            if (unreachable) {
-                BOOL usingTailscale = [arguments[@"isUsingTailscale"] boolValue];
-                if (usingTailscale) {
-                    NSString *remoteHost = arguments[@"tailscaleRemoteHost"] ?: @"the target address";
-                    NSString *remotePort = arguments[@"tailscaleRemotePort"] ?: @"";
-                    NSString *remote = remotePort.length ? [NSString stringWithFormat:@"%@:%@", remoteHost, remotePort] : remoteHost;
-                    tips = [NSString stringWithFormat:
-                            @"\n\nTailscale could not reach %@ inside the tailnet. Make sure the Android device is joined to the same Tailscale network (or reachable via a subnet router), and that you use its Tailscale IP / MagicDNS name rather than a LAN address such as 192.168.x.x.", remote];
-                } else {
-                    tips = @"\n\nCould not reach the device. Check that the IP/port is correct, the device is powered on and on the same network, and that wireless debugging (adb over TCP) is enabled.";
+            if (returnCode != 0 || [connectResult containsString:@"failed"]) {
+                NSLog(@"❌ ADB connect failed: %@", connectResult);
+                cleanupLoopbackIfNeeded();
+
+                BOOL unreachable = [connectResult containsString:@"failed to connect"]
+                                || [connectResult containsString:@"Connection refused"]
+                                || [connectResult containsString:@"cannot connect"];
+                NSString *tips = authTips;
+                if (unreachable) {
+                    BOOL usingTailscale = [arguments[@"isUsingTailscale"] boolValue];
+                    if (usingTailscale) {
+                        NSString *remoteHost = arguments[@"tailscaleRemoteHost"] ?: @"the target address";
+                        NSString *remotePort = arguments[@"tailscaleRemotePort"] ?: @"";
+                        NSString *remote = remotePort.length ? [NSString stringWithFormat:@"%@:%@", remoteHost, remotePort] : remoteHost;
+                        tips = [NSString stringWithFormat:
+                                @"\n\nTailscale could not reach %@ inside the tailnet. Make sure the Android device is joined to the same Tailscale network (or reachable via a subnet router), and that you use its Tailscale IP / MagicDNS name rather than a LAN address such as 192.168.x.x.", remote];
+                    } else {
+                        tips = @"\n\nCould not reach the device. Check that the IP/port is correct, the device is powered on and on the same network, and that wireless debugging (adb over TCP) is enabled.";
+                    }
                 }
-            }
 
-            NSString *baseResult = connectResult ?: @"ADB connect failed";
-            ScrcpyUpdateStatus(ScrcpyStatusConnectingFailed, [baseResult stringByAppendingString:tips].UTF8String);
-            return;
-        }
-        
-        // Check if the device is connected
-        if (connectedDevices.count == 0) {
-            NSLog(@"❌ No ADB devices connected");
-            ScrcpyUpdateStatus(ScrcpyStatusConnectingFailed, "No ADB devices connected");
-            return;
-        }
-        
-        // Check if the serial matches the connected device
-        for (ADBDevice *device in connectedDevices) {
-            if ([device.serial isEqualToString:serial] && device.status != ADBDeviceStatusDevice) {
-                NSLog(@"🦺 ADB device connected status: %@", device);
-                NSString *errorMessage = [NSString stringWithFormat:@"Device connect status:\n%@ -> %@%@", device.serial, device.statusText, authTips];
-                ScrcpyUpdateStatus(ScrcpyStatusConnectingFailed, errorMessage.UTF8String);
+                NSString *baseResult = connectResult ?: @"ADB connect failed";
+                ScrcpyUpdateStatus(ScrcpyStatusConnectingFailed, [baseResult stringByAppendingString:tips].UTF8String);
                 return;
             }
-        }
-        
-        // Notify completion when ADB connected
-        if (strongSelf.sessionCompletion) {
-            strongSelf.sessionCompletion(ScrcpyStatusADBConnected, connectResult ?: @"");
-        }
-        
-        // Perform selector to prevent runloop hang, this will cause view not rendering
-        [self performSelectorOnMainThread:@selector(startScrcpy:) withObject:serial waitUntilDone:NO];
-    }];
+            
+            // Check if the device is connected
+            if (connectedDevices.count == 0) {
+                NSLog(@"❌ No ADB devices connected");
+                cleanupLoopbackIfNeeded();
+                ScrcpyUpdateStatus(ScrcpyStatusConnectingFailed, "No ADB devices connected");
+                return;
+            }
+            
+            // Check if the serial matches the connected device
+            for (ADBDevice *device in connectedDevices) {
+                if ([device.serial isEqualToString:serial] && device.status != ADBDeviceStatusDevice) {
+                    NSLog(@"🦺 ADB device connected status: %@", device);
+                    cleanupLoopbackIfNeeded();
+                    NSString *errorMessage = [NSString stringWithFormat:@"Device connect status:\n%@ -> %@%@", device.serial, device.statusText, authTips];
+                    ScrcpyUpdateStatus(ScrcpyStatusConnectingFailed, errorMessage.UTF8String);
+                    return;
+                }
+            }
+            
+            // Notify completion when ADB connected
+            if (strongSelf.sessionCompletion) {
+                strongSelf.sessionCompletion(ScrcpyStatusADBConnected, connectResult ?: @"");
+            }
+            
+            // Perform selector to prevent runloop hang, this will cause view not rendering
+            [strongSelf performSelectorOnMainThread:@selector(startScrcpy:) withObject:serial waitUntilDone:NO];
+        }];
+    };
+
+    // Always evict any stale loopback transport (e.g. an earlier offline entry on 127.0.0.1:20000)
+    // before calling `adb connect`, otherwise adb-mobile returns "already connected" with status offline.
+    if ([serial hasPrefix:@"127.0.0.1:"]) {
+        [ADBClient.shared executeADBCommandAsync:@[@"disconnect", serial] callback:^(NSString * _Nullable disconnectRes, int disconnectCode) {
+            performADBConnect();
+        }];
+    } else {
+        performADBConnect();
+    }
 }
 
 - (NSString *)optionArgumentKeyMapping:(NSString *)key {

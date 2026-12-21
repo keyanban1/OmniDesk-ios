@@ -179,7 +179,10 @@ func (f *TSNetForwarder) Configure(authKey, hostname, stateDir string) error {
 
 	f.mutex.Lock()
 	changed := false
-	if f.authKey != authKey {
+	if authKey != "" && f.authKey != authKey {
+		f.authKey = authKey
+		changed = true
+	} else if !f.isStarted && f.authKey != authKey {
 		f.authKey = authKey
 		changed = true
 	}
@@ -576,6 +579,13 @@ func (f *TSNetForwarder) handleConnection(ctx context.Context, localConn net.Con
 			cb.OnForwardError(info.RemoteAddr, info.RemotePort, info.LocalPort, err)
 		}
 		return
+	}
+
+	// If the shared tsnet node is still finishing startup/wake-up, wait briefly before dialing.
+	if f.IsStarting() {
+		waitCtx, waitCancel := context.WithTimeout(ctx, 8*time.Second)
+		_ = f.WaitUntilRunning(waitCtx)
+		waitCancel()
 	}
 
 	// Connect to remote address through tsnet with an explicit dial timeout

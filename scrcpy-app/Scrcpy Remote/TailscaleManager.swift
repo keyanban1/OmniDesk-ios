@@ -515,9 +515,10 @@ class TailscaleManager {
         let configChanged = authKey != lastConfiguredAuthKey || hostname != lastConfiguredHostname
         stateLock.unlock()
 
-        // Skip if configuration hasn't changed and we're already connected
-        if !configChanged && isConnected() {
-            print("[TailscaleManager] Configuration unchanged and already connected")
+        // If the shared node is already running or actively starting (managed by UnifiedTailscaleStore),
+        // don't tear down / reconfigure it unless credentials genuinely changed.
+        if isStarted() && !configChanged {
+            print("[TailscaleManager] Shared node already started with unchanged configuration")
             return true
         }
 
@@ -651,10 +652,10 @@ class TailscaleManager {
         }
         stateLock.unlock()
 
-        // If we returned from background or caller forced a reconnect, rebuild tsnet.Server
-        // so reclaimed WireGuard/DERP sockets are cleanly re-established.
-        if needsRefresh && isStarted() {
-            print("[TailscaleManager] Rebuilding tsnet server after background/forceReconnect")
+        // If caller explicitly forced a reconnect, rebuild tsnet.Server.
+        // Do NOT tear down a shared node that is already starting via UnifiedTailscaleStore.
+        if forceReconnect && isStarted() {
+            print("[TailscaleManager] Rebuilding tsnet server due to forceReconnect")
             stateLock.lock()
             activeForwards.removeAll()
             lastConnectionTime = Date()
@@ -664,8 +665,17 @@ class TailscaleManager {
             return true
         }
 
-        // If already connected and within keep-alive window, return success
-        if isConnected() && shouldKeepConnectionAlive {
+        // If already connected (or already started and actively booting via UnifiedTailscaleStore),
+        // reuse the shared node instead of resetting connectStatus or spawning a duplicate connect.
+        if isConnected() {
+            extendConnectionKeepAlive()
+            return true
+        }
+        if isStarted() && !needsRefresh {
+            stateLock.lock()
+            lastConnectionTime = Date()
+            stateLock.unlock()
+            setupKeepAliveTimer()
             return true
         }
 

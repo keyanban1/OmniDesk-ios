@@ -200,6 +200,12 @@ func tsnet_reconnect_async() {
 //
 //export tsnet_get_connect_status
 func tsnet_get_connect_status() C.int {
+	if tsnetForwarder.IsRunning() {
+		stateMu.Lock()
+		connectStatus = 1
+		stateMu.Unlock()
+		return 1
+	}
 	if !tsnetForwarder.IsStarted() {
 		stateMu.RLock()
 		status := connectStatus
@@ -209,10 +215,15 @@ func tsnet_get_connect_status() C.int {
 		}
 		return C.int(status)
 	}
+	// Server is started but not yet Running (e.g. Starting / NeedsLogin):
+	// never report 1 (connected) prematurely so forwards wait until Running.
 	stateMu.RLock()
 	status := connectStatus
 	stateMu.RUnlock()
-	return C.int(status)
+	if status == -1 {
+		return -1
+	}
+	return 0
 }
 
 // tsnet_get_last_hostname gets the last connected hostname

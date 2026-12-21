@@ -29,9 +29,10 @@ struct NetworkConnectionInfo {
 class SessionNetworking {
     static let shared = SessionNetworking()
 
-    // Port range for local forwarding
+    // Port range for local forwarding (rotating cursor prevents reusing a port stuck in TIME_WAIT / adb offline)
     private let forwardPortMin = 20000
     private let forwardPortMax = 30000
+    private var nextPortCursor = 20000
 
     // Lock protecting activeSessionForwards and statusUpdateCallback across threads
     private let lock = NSLock()
@@ -261,15 +262,24 @@ class SessionNetworking {
         )
     }
     
-    /// Wait for Tailscale connection to be established
+    /// Wait for Tailscale connection to be established (must actually reach Running state)
     private func waitForTailscaleConnection(timeout: TimeInterval) async -> Bool {
         let startTime = Date()
         
         while Date().timeIntervalSince(startTime) < timeout {
+            if Task.isCancelled { return false }
+
+            let unifiedNeedsLogin = await MainActor.run { UnifiedTailscaleStore.shared.needsLogin }
+            if unifiedNeedsLogin {
+                statusUpdateCallback?("Tailscale 需要登录，请前往 Tailscale 设置完成认证")
+                return false
+            }
+
             let status = TailscaleManager.shared.getConnectionStatus()
-            if status == 1 && TailscaleManager.shared.isStarted() {
+            let started = TailscaleManager.shared.isStarted()
+            if status == 1 && started {
                 return true
-            } else if status == -1 {
+            } else if status == -1 && !started {
                 // Connection failed
                 return false
             }
@@ -281,17 +291,21 @@ class SessionNetworking {
         return false
     }
     
-    /// Find an available port in the specified range
+    /// Find an available port in the specified range using a rotating cursor
     private func findAvailablePort(excluding: Set<Int> = []) -> Int? {
-        // Get currently used ports
+        // Get currently used ports and starting cursor
         lock.lock()
-        var usedPorts = Set(activeSessionForwards.values.map { $0.localPort })
+        let usedPorts = Set(activeSessionForwards.values.map { $0.localPort }).union(excluding)
+        let startCursor = nextPortCursor
         lock.unlock()
-        usedPorts.formUnion(excluding)
 
-        // Try to find an available port
-        for port in forwardPortMin...forwardPortMax {
+        let span = forwardPortMax - forwardPortMin + 1
+        for offset in 0..<span {
+            let port = forwardPortMin + ((startCursor - forwardPortMin + offset) % span)
             if !usedPorts.contains(port) && isPortAvailable(port: port) {
+                lock.lock()
+                nextPortCursor = (port >= forwardPortMax) ? forwardPortMin : (port + 1)
+                lock.unlock()
                 return port
             }
         }
