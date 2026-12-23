@@ -409,6 +409,8 @@ struct DockerComposeServiceSummary: Codable, Identifiable, Equatable {
     }
 
     init(from decoder: Decoder) throws {
+        let c = try decoder.container(keyedBy: CodingKeys.self)
+        serviceName = try c.decodeIfPresent(String.self, forKey: .serviceName) ?? ""
         image = try c.decodeIfPresent(String.self, forKey: .image) ?? ""
         containerName = try c.decodeIfPresent(String.self, forKey: .containerName) ?? ""
         containerId = try c.decodeIfPresent(String.self, forKey: .containerId) ?? ""
