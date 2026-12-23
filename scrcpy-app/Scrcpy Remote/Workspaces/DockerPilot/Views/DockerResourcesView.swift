@@ -136,12 +136,15 @@ struct DockerResourcesView: View {
                     Button {
                         Task { await store.refreshResources() }
                     } label: {
-                        if store.isLoadingResources {
-                            ProgressView().controlSize(.small)
-                        } else {
+                        ZStack {
                             Image(systemName: "arrow.clockwise")
+                                .opacity(store.isLoadingResources ? 0 : 1)
+                            ProgressView()
+                                .controlSize(.small)
+                                .opacity(store.isLoadingResources ? 1 : 0)
                         }
                     }
+                    .disabled(store.isLoadingResources)
                 }
             }
             .refreshable {

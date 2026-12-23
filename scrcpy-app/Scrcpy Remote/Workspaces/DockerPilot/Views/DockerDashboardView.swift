@@ -117,12 +117,15 @@ struct DockerDashboardView: View {
                     Button {
                         Task { await store.refreshOverview() }
                     } label: {
-                        if store.isLoadingOverview {
-                            ProgressView().controlSize(.small)
-                        } else {
+                        ZStack {
                             Image(systemName: "arrow.clockwise")
+                                .opacity(store.isLoadingOverview ? 0 : 1)
+                            ProgressView()
+                                .controlSize(.small)
+                                .opacity(store.isLoadingOverview ? 1 : 0)
                         }
                     }
+                    .disabled(store.isLoadingOverview)
                 }
             }
             .refreshable {

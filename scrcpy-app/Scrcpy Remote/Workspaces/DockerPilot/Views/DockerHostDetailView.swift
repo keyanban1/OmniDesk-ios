@@ -96,16 +96,21 @@ struct DockerHostDetailView: View {
                 Button {
                     Task { await reloadMetrics(showSpinner: true) }
                 } label: {
-                    if isLoading {
-                        ProgressView().controlSize(.small)
-                    } else {
+                    ZStack {
                         Image(systemName: "arrow.clockwise")
+                            .opacity(isLoading ? 0 : 1)
+                        ProgressView()
+                            .controlSize(.small)
+                            .opacity(isLoading ? 1 : 0)
                     }
                 }
+                .disabled(isLoading)
             }
         }
         .refreshable {
-            await reloadMetrics(showSpinner: false)
+            await Task { @MainActor in
+                await reloadMetrics(showSpinner: false)
+            }.value
         }
         .task {
             await reloadMetrics(showSpinner: true)
@@ -539,6 +544,7 @@ struct DockerHostDetailView: View {
             metrics = m
             metricsError = nil
         } catch {
+            if DockerPilotStore.isCancellationError(error) { return }
             metricsError = error.localizedDescription
         }
     }

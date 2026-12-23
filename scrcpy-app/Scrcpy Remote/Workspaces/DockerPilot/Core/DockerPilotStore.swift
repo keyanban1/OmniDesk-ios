@@ -39,6 +39,15 @@ final class DockerPilotStore: ObservableObject {
     private var tsSyncCancellable: AnyCancellable?
     private var lastTailscaleRunning: Bool = false
     private var pendingRefreshAfterTailscale: Bool = false
+    private var inFlightOverviewTask: Task<Void, Never>? = nil
+    private var inFlightResourcesTask: Task<Void, Never>? = nil
+
+    nonisolated static func isCancellationError(_ error: Error) -> Bool {
+        if error is CancellationError { return true }
+        if let urlErr = error as? URLError, urlErr.code == .cancelled { return true }
+        let nsErr = error as NSError
+        return nsErr.domain == NSURLErrorDomain && nsErr.code == NSURLErrorCancelled
+    }
 
     private enum Keys {
         static let hosts = "omnidesk.dockerpilot.hosts_v1"
@@ -309,6 +318,7 @@ final class DockerPilotStore: ObservableObject {
                 }
             }
         } catch {
+            if Self.isCancellationError(error) { return }
             AppLogger.shared.error("docker", "Configure host \(host.name) failed: \(error.localizedDescription)")
             if silentIfTailscaleConnecting && shouldSuppressTransientTailscaleError {
                 self.pendingRefreshAfterTailscale = true
@@ -319,6 +329,23 @@ final class DockerPilotStore: ObservableObject {
     }
 
     func refreshOverview() async {
+        guard activeHost != nil else { return }
+        if let existing = inFlightOverviewTask {
+            await existing.value
+            return
+        }
+        // Run inside an unstructured Task so SwiftUI's .refreshable gesture/layout cancellation
+        // never aborts the in-flight URLSession request with URLError.cancelled (-999).
+        let task = Task { @MainActor [weak self] in
+            guard let self else { return }
+            defer { self.inFlightOverviewTask = nil }
+            await self.performRefreshOverview()
+        }
+        inFlightOverviewTask = task
+        await task.value
+    }
+
+    private func performRefreshOverview() async {
         guard activeHost != nil else { return }
         isLoadingOverview = true
         defer { isLoadingOverview = false }
@@ -340,6 +367,7 @@ final class DockerPilotStore: ObservableObject {
             self.errorMessage = nil
             self.lastUpdated = Date()
         } catch {
+            if Self.isCancellationError(error) { return }
             AppLogger.shared.error("docker", "Overview refresh failed: \(error.localizedDescription)")
             if !shouldSuppressTransientTailscaleError {
                 self.errorMessage = error.localizedDescription
@@ -554,6 +582,22 @@ final class DockerPilotStore: ObservableObject {
 
     func refreshResources() async {
         guard activeHost != nil else { return }
+        if let existing = inFlightResourcesTask {
+            await existing.value
+            return
+        }
+        // Insulate from SwiftUI .refreshable task cancellation (especially with .searchable).
+        let task = Task { @MainActor [weak self] in
+            guard let self else { return }
+            defer { self.inFlightResourcesTask = nil }
+            await self.performRefreshResources()
+        }
+        inFlightResourcesTask = task
+        await task.value
+    }
+
+    private func performRefreshResources() async {
+        guard activeHost != nil else { return }
         isLoadingResources = true
         defer { isLoadingResources = false }
 
@@ -576,8 +620,12 @@ final class DockerPilotStore: ObservableObject {
             try BridgeClient.shared.ensureRunning()
             if !status.configured {
                 await connectActiveHost()
+                if !status.connected {
+                    return
+                }
             }
         } catch {
+            if Self.isCancellationError(error) { return }
             if !shouldSuppressTransientTailscaleError {
                 self.errorMessage = error.localizedDescription
             }
@@ -590,8 +638,10 @@ final class DockerPilotStore: ObservableObject {
             let i: ImagesResp = try await BridgeClient.shared.requestRawJSON(method: "GET", path: "/_bridge/docker/images")
             self.images = i.images
         } catch {
-            AppLogger.shared.error("docker", "Images refresh failed: \(error.localizedDescription)")
-            firstError = firstError ?? error.localizedDescription
+            if !Self.isCancellationError(error) {
+                AppLogger.shared.error("docker", "Images refresh failed: \(error.localizedDescription)")
+                firstError = firstError ?? error.localizedDescription
+            }
         }
 
         do {
@@ -599,16 +649,20 @@ final class DockerPilotStore: ObservableObject {
             self.volumes = v.volumes
             self.bindMounts = v.bindMounts
         } catch {
-            AppLogger.shared.error("docker", "Volumes refresh failed: \(error.localizedDescription)")
-            firstError = firstError ?? error.localizedDescription
+            if !Self.isCancellationError(error) {
+                AppLogger.shared.error("docker", "Volumes refresh failed: \(error.localizedDescription)")
+                firstError = firstError ?? error.localizedDescription
+            }
         }
 
         do {
             let n: NetworksResp = try await BridgeClient.shared.requestRawJSON(method: "GET", path: "/_bridge/docker/networks")
             self.networks = n.networks
         } catch {
-            AppLogger.shared.error("docker", "Networks refresh failed: \(error.localizedDescription)")
-            firstError = firstError ?? error.localizedDescription
+            if !Self.isCancellationError(error) {
+                AppLogger.shared.error("docker", "Networks refresh failed: \(error.localizedDescription)")
+                firstError = firstError ?? error.localizedDescription
+            }
         }
 
         if let err = firstError {

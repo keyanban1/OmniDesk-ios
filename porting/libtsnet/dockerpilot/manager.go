@@ -150,6 +150,9 @@ func (m *Manager) getActiveTransport() (*sessionTransport, error) {
 }
 
 func (m *Manager) markResult(err error) {
+	if errors.Is(err, context.Canceled) {
+		return
+	}
 	m.mu.Lock()
 	defer m.mu.Unlock()
 	m.updatedAt = time.Now()
