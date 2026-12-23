@@ -35,6 +35,10 @@ struct DockerPilotRootView: View {
             DockerHostEditView(existing: nil)
                 .environmentObject(dockerStore)
         }
+        .sheet(isPresented: $dockerStore.showOperationLogsSheet) {
+            DockerOperationLogsSheet()
+                .environmentObject(dockerStore)
+        }
         .task {
             await dockerStore.bootstrapIfNeeded()
         }
@@ -70,6 +74,15 @@ struct DockerHostPickerButton: View {
                 onAddHost()
             } label: {
                 Label("添加 Docker 宿主机", systemImage: "plus.circle")
+            }
+            Divider()
+            Button {
+                store.openOperationLogs()
+            } label: {
+                Label(
+                    store.operationLogs.isEmpty ? "操作输出日志" : "操作输出日志 (\(store.operationLogs.count))",
+                    systemImage: "terminal"
+                )
             }
         } label: {
             HStack(spacing: 5) {

@@ -29,17 +29,7 @@ struct DockerDashboardView: View {
                     TailscaleStatusBanner()
 
                     if let notice = store.actionNotice {
-                        HStack(spacing: 8) {
-                            Image(systemName: "checkmark.circle.fill")
-                                .foregroundStyle(Color.green)
-                            Text(notice)
-                                .font(.caption.weight(.medium))
-                                .foregroundStyle(Color.primary)
-                            Spacer()
-                        }
-                        .padding(.horizontal, 14)
-                        .padding(.vertical, 10)
-                        .background(Color.green.opacity(0.12), in: RoundedRectangle(cornerRadius: 12, style: .continuous))
+                        DockerOperationNoticeBanner(message: notice)
                     }
 
                     if store.hosts.isEmpty {
@@ -154,7 +144,13 @@ struct DockerDashboardView: View {
                 .tint(.cyan)
                 .controlSize(.small)
 
-                Button("查看诊断日志") {
+                Button("操作日志") {
+                    store.openOperationLogs()
+                }
+                .buttonStyle(.bordered)
+                .controlSize(.small)
+
+                Button("诊断日志") {
                     WorkspaceManager.shared.openUnifiedLogs()
                 }
                 .buttonStyle(.bordered)

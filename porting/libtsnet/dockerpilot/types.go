@@ -287,6 +287,15 @@ type RetagImageResult struct {
 	Warning    string `json:"warning,omitempty"`
 }
 
+// OperationResult returns structured execution output for pull, container actions, etc.
+type OperationResult struct {
+	OK      bool   `json:"ok"`
+	Action  string `json:"action,omitempty"`
+	Target  string `json:"target,omitempty"`
+	Output  string `json:"output,omitempty"`
+	Message string `json:"message,omitempty"`
+}
+
 // ContainerStats holds computed resource metrics for a single container.
 type ContainerStats struct {
 	ContainerID    string  `json:"containerId"`

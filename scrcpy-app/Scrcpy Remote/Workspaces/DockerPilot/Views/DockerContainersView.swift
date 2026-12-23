@@ -193,17 +193,7 @@ struct DockerContainersView: View {
             ScrollView {
                 LazyVStack(spacing: 12) {
                     if let notice = store.actionNotice {
-                        HStack(spacing: 8) {
-                            Image(systemName: "checkmark.circle.fill")
-                                .foregroundStyle(Color.green)
-                            Text(notice)
-                                .font(.caption.weight(.medium))
-                                .foregroundStyle(Color.primary)
-                            Spacer()
-                        }
-                        .padding(.horizontal, 14)
-                        .padding(.vertical, 10)
-                        .background(Color.green.opacity(0.12), in: RoundedRectangle(cornerRadius: 12, style: .continuous))
+                        DockerOperationNoticeBanner(message: notice)
                     }
 
                     if store.hosts.isEmpty {

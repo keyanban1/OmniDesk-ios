@@ -1093,3 +1093,50 @@ struct DockerPruneResult: Codable, Equatable {
         message = try c.decodeIfPresent(String.self, forKey: .message) ?? ""
     }
 }
+
+struct DockerOperationResult: Codable, Equatable {
+    var ok: Bool = false
+    var action: String = ""
+    var target: String = ""
+    var output: String = ""
+    var message: String = ""
+
+    enum CodingKeys: String, CodingKey {
+        case ok, action, target, output, message
+    }
+
+    init(ok: Bool = false, action: String = "", target: String = "", output: String = "", message: String = "") {
+        self.ok = ok
+        self.action = action
+        self.target = target
+        self.output = output
+        self.message = message
+    }
+
+    init(from decoder: Decoder) throws {
+        let c = try decoder.container(keyedBy: CodingKeys.self)
+        ok = try c.decodeIfPresent(Bool.self, forKey: .ok) ?? false
+        action = try c.decodeIfPresent(String.self, forKey: .action) ?? ""
+        target = try c.decodeIfPresent(String.self, forKey: .target) ?? ""
+        output = try c.decodeIfPresent(String.self, forKey: .output) ?? ""
+        message = try c.decodeIfPresent(String.self, forKey: .message) ?? ""
+    }
+}
+
+struct DockerOperationLogEntry: Identifiable, Equatable {
+    let id = UUID()
+    let timestamp: Date
+    let title: String
+    let success: Bool
+    let output: String
+
+    private static let timeFormatter: DateFormatter = {
+        let fmt = DateFormatter()
+        fmt.dateFormat = "HH:mm:ss"
+        return fmt
+    }()
+
+    var formattedTime: String {
+        Self.timeFormatter.string(from: timestamp)
+    }
+}

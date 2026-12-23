@@ -6,6 +6,7 @@
 //
 
 import SwiftUI
+import UIKit
 
 struct DockerResourcesView: View {
     @EnvironmentObject var store: DockerPilotStore
@@ -24,6 +25,8 @@ struct DockerResourcesView: View {
     @State private var pullImageName: String = ""
     @State private var isPulling: Bool = false
     @State private var pullError: String? = nil
+    @State private var pullOutputLog: String = ""
+    @State private var pullSucceeded: Bool = false
     @State private var showPruneConfirm: Bool = false
 
     // Create container from image & Retag image state
@@ -74,17 +77,7 @@ struct DockerResourcesView: View {
                         DockerEmptyHostCard { showAddHostSheet = true }
                     } else {
                         if let notice = store.actionNotice {
-                            HStack(spacing: 8) {
-                                Image(systemName: "checkmark.circle.fill")
-                                    .foregroundStyle(Color.green)
-                                Text(notice)
-                                    .font(.caption.weight(.medium))
-                                    .foregroundStyle(Color.primary)
-                                Spacer()
-                            }
-                            .padding(.horizontal, 14)
-                            .padding(.vertical, 10)
-                            .background(Color.green.opacity(0.12), in: RoundedRectangle(cornerRadius: 12, style: .continuous))
+                            DockerOperationNoticeBanner(message: notice)
                         }
 
                         if let err = store.errorMessage, !err.isEmpty {
@@ -94,7 +87,16 @@ struct DockerResourcesView: View {
                                 Text(err)
                                     .font(.caption)
                                     .foregroundStyle(Color.secondary)
+                                    .lineLimit(3)
                                 Spacer()
+                                if let latest = store.operationLogs.first {
+                                    Button("日志") {
+                                        store.openOperationLogs(entry: latest)
+                                    }
+                                    .font(.caption2.weight(.semibold))
+                                    .buttonStyle(.bordered)
+                                    .controlSize(.mini)
+                                }
                             }
                             .padding(.horizontal, 14)
                             .padding(.vertical, 10)
@@ -225,6 +227,8 @@ struct DockerResourcesView: View {
             if selectedTab == .images {
                 Button {
                     pullError = nil
+                    pullOutputLog = ""
+                    pullSucceeded = false
                     showPullSheet = true
                 } label: {
                     Label("拉取", systemImage: "arrow.down.circle.fill")
@@ -494,21 +498,66 @@ struct DockerResourcesView: View {
         NavigationStack {
             Form {
                 Section {
-                    TextField("例如：nginx:alpine 或 ghcr.io/org/app:latest", text: $pullImageName)
+                    TextField("例如：dockerimages.isong.fun/calciumion/new-api 或 nginx:alpine", text: $pullImageName)
                         .textInputAutocapitalization(.never)
                         .autocorrectionDisabled()
                         .font(.subheadline.monospaced())
                 } header: {
                     Text("镜像名称与标签")
                 } footer: {
-                    Text("拉取大型镜像可能需要数十秒至数分钟，请保持应用在前台。")
+                    Text("支持自定义镜像仓库/加速地址与私有仓库凭证；未填写 Tag 时自动补全为 :latest。拉取大型镜像可能需要数十秒至数分钟，请保持应用在前台。")
+                }
+
+                if isPulling {
+                    Section("拉取状态") {
+                        HStack(spacing: 10) {
+                            ProgressView()
+                            Text("正在拉取 \(pullImageName.trimmingCharacters(in: .whitespacesAndNewlines))…")
+                                .font(.caption.monospaced())
+                                .foregroundStyle(Color.secondary)
+                        }
+                    }
+                }
+
+                if pullSucceeded {
+                    Section {
+                        Label("镜像拉取完成", systemImage: "checkmark.circle.fill")
+                            .font(.subheadline.weight(.semibold))
+                            .foregroundStyle(Color.green)
+                    }
                 }
 
                 if let err = pullError {
-                    Section {
+                    Section("错误信息") {
                         Text(err)
-                            .font(.caption)
+                            .font(.caption.monospaced())
                             .foregroundStyle(Color.red)
+                            .textSelection(.enabled)
+                    }
+                }
+
+                if !pullOutputLog.isEmpty {
+                    Section {
+                        ScrollView {
+                            Text(pullOutputLog)
+                                .font(.system(size: 11, design: .monospaced))
+                                .foregroundStyle(Color(red: 0.88, green: 0.93, blue: 0.96))
+                                .frame(maxWidth: .infinity, alignment: .leading)
+                                .textSelection(.enabled)
+                                .padding(10)
+                        }
+                        .frame(minHeight: 140, maxHeight: 280)
+                        .background(Color(red: 0.06, green: 0.08, blue: 0.11), in: RoundedRectangle(cornerRadius: 10, style: .continuous))
+                        .listRowInsets(EdgeInsets(top: 8, leading: 10, bottom: 8, trailing: 10))
+                    } header: {
+                        HStack {
+                            Text("拉取日志输出")
+                            Spacer()
+                            Button("复制") {
+                                UIPasteboard.general.string = pullOutputLog
+                            }
+                            .font(.caption2.weight(.semibold))
+                        }
                     }
                 }
             }
@@ -516,7 +565,7 @@ struct DockerResourcesView: View {
             .navigationBarTitleDisplayMode(.inline)
             .toolbar {
                 ToolbarItem(placement: .topBarLeading) {
-                    Button("取消") { showPullSheet = false }
+                    Button(pullSucceeded ? "完成" : "取消") { showPullSheet = false }
                         .disabled(isPulling)
                 }
                 ToolbarItem(placement: .topBarTrailing) {
@@ -524,12 +573,15 @@ struct DockerResourcesView: View {
                         Task {
                             isPulling = true
                             pullError = nil
+                            pullSucceeded = false
+                            pullOutputLog = ""
                             do {
-                                try await store.pullImage(pullImageName)
-                                pullImageName = ""
-                                showPullSheet = false
+                                let res = try await store.pullImage(pullImageName)
+                                pullOutputLog = res.output.isEmpty ? res.message : res.output
+                                pullSucceeded = true
                             } catch {
                                 pullError = error.localizedDescription
+                                pullOutputLog = store.operationLogs.first?.output ?? error.localizedDescription
                             }
                             isPulling = false
                         }

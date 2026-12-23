@@ -637,51 +637,92 @@ func (m *Manager) InspectContainer(ctx context.Context, id string) (ContainerDet
 }
 
 func (m *Manager) ContainerAction(ctx context.Context, id, action string, force bool) error {
+	_, err := m.ContainerActionWithOutput(ctx, id, action, force)
+	return err
+}
+
+func (m *Manager) ContainerActionWithOutput(ctx context.Context, id, action string, force bool) (OperationResult, error) {
 	tr, err := m.getActiveTransport()
 	if err != nil {
-		return err
+		return OperationResult{}, err
 	}
 
+	actLower := strings.ToLower(strings.TrimSpace(action))
 	escaped := url.PathEscape(id)
 	method := http.MethodPost
-	var path string
-	switch strings.ToLower(action) {
+	var apiPath string
+	switch actLower {
 	case "start":
-		path = "/containers/" + escaped + "/start"
+		apiPath = "/containers/" + escaped + "/start"
 	case "stop":
-		path = "/containers/" + escaped + "/stop?t=10"
+		apiPath = "/containers/" + escaped + "/stop?t=10"
 	case "restart":
-		path = "/containers/" + escaped + "/restart?t=10"
+		apiPath = "/containers/" + escaped + "/restart?t=10"
 	case "pause":
-		path = "/containers/" + escaped + "/pause"
+		apiPath = "/containers/" + escaped + "/pause"
 	case "unpause":
-		path = "/containers/" + escaped + "/unpause"
+		apiPath = "/containers/" + escaped + "/unpause"
 	case "kill":
-		path = "/containers/" + escaped + "/kill"
+		apiPath = "/containers/" + escaped + "/kill"
 	case "remove", "delete":
 		method = http.MethodDelete
 		if force {
-			path = "/containers/" + escaped + "?force=1"
+			apiPath = "/containers/" + escaped + "?force=1"
 		} else {
-			path = "/containers/" + escaped
+			apiPath = "/containers/" + escaped
 		}
 	default:
-		return fmt.Errorf("不支持的容器操作: %s", action)
+		return OperationResult{}, fmt.Errorf("不支持的容器操作: %s", action)
 	}
 
-	resp, err := m.doDockerRequest(ctx, tr, method, path, nil, "")
+	shortID := id
+	if len(shortID) > 12 {
+		shortID = shortID[:12]
+	}
+
+	var logLines []string
+	logLines = append(logLines, fmt.Sprintf("[%s] 执行容器操作: %s (target=%s)", time.Now().Format("15:04:05"), actLower, shortID))
+	logLines = append(logLines, fmt.Sprintf("→ %s %s", method, apiPath))
+
+	startAt := time.Now()
+	resp, err := m.doDockerRequest(ctx, tr, method, apiPath, nil, "")
+	elapsedMs := time.Since(startAt).Milliseconds()
 	if err != nil {
 		m.markResult(err)
-		return err
+		logLines = append(logLines, fmt.Sprintf("✗ 失败 (%dms): %v", elapsedMs, err))
+		return OperationResult{
+			OK:      false,
+			Action:  actLower,
+			Target:  shortID,
+			Output:  strings.Join(logLines, "\n"),
+			Message: err.Error(),
+		}, err
 	}
-	defer resp.Body.Close()
-	_, _ = io.Copy(io.Discard, resp.Body)
+	statusStr := resp.Status
+	bodyBytes, _ := io.ReadAll(io.LimitReader(resp.Body, 4096))
+	_ = resp.Body.Close()
 	m.markResult(nil)
 
-	if m.logger != nil {
-		m.logger.Info("docker", "container action=%s id=%s ok", action, id)
+	logLines = append(logLines, fmt.Sprintf("✓ 完成: HTTP %s (%dms)", statusStr, elapsedMs))
+	if trimmed := strings.TrimSpace(string(bodyBytes)); trimmed != "" {
+		logLines = append(logLines, trimmed)
 	}
-	return nil
+	if actLower != "remove" && actLower != "delete" {
+		if detail, iErr := m.InspectContainer(ctx, id); iErr == nil {
+			logLines = append(logLines, fmt.Sprintf("当前状态: %s · 容器名: %s · 镜像: %s", detail.State, detail.Name, detail.Image))
+		}
+	}
+
+	if m.logger != nil {
+		m.logger.Info("docker", "container action=%s id=%s status=%s (%dms)", actLower, shortID, statusStr, elapsedMs)
+	}
+	return OperationResult{
+		OK:      true,
+		Action:  actLower,
+		Target:  shortID,
+		Output:  strings.Join(logLines, "\n"),
+		Message: fmt.Sprintf("容器 %s 操作成功 (%dms)", actLower, elapsedMs),
+	}, nil
 }
 
 // CreateContainer creates a Docker container (optionally pulling a missing image and starting it).
@@ -1371,50 +1412,236 @@ func (m *Manager) ListImages(ctx context.Context) ([]ImageSummary, error) {
 	return out, nil
 }
 
+// normalizeImagePullRef validates and splits a Docker image reference for pulling.
+// Importantly, if no explicit tag or @sha256 digest is provided (e.g.
+// "dockerimages.isong.fun/calciumion/new-api"), it defaults tag to "latest" so Docker Engine's
+// /images/create API does NOT attempt to pull all tags (/v2/<repo>/tags/list), which many
+// custom registries and mirror proxies reject.
+func normalizeImagePullRef(raw string) (fullRef, repo, tag string, isDigest bool, err error) {
+	s := strings.TrimSpace(raw)
+	// Gracefully strip accidental "docker pull " prefix if pasted directly.
+	if len(s) >= 12 && strings.EqualFold(s[:12], "docker pull ") {
+		s = strings.TrimSpace(s[12:])
+	}
+	if s == "" {
+		return "", "", "", false, errors.New("镜像名称不能为空")
+	}
+	if strings.HasPrefix(s, "-") {
+		return "", "", "", false, errors.New("镜像名称不能以 '-' 开头")
+	}
+	for _, r := range s {
+		if r <= 0x20 || r == 0x7f || strings.ContainsRune("'\";&|`$()<>\\", r) {
+			return "", "", "", false, fmt.Errorf("镜像名称包含非法字符: %q", r)
+		}
+	}
+
+	if idx := strings.Index(s, "@"); idx >= 0 {
+		repoPart := s[:idx]
+		digestPart := s[idx+1:]
+		if repoPart == "" || !strings.Contains(digestPart, ":") {
+			return "", "", "", false, errors.New("镜像 Digest 格式无效")
+		}
+		return s, s, "", true, nil
+	}
+
+	lastSlash := strings.LastIndex(s, "/")
+	lastColon := strings.LastIndex(s, ":")
+	if lastColon > lastSlash {
+		repo = s[:lastColon]
+		tag = s[lastColon+1:]
+		if repo == "" {
+			return "", "", "", false, errors.New("镜像仓库名不能为空")
+		}
+		if tag == "" {
+			tag = "latest"
+		}
+		return repo + ":" + tag, repo, tag, false, nil
+	}
+
+	// No explicit tag -> default to :latest
+	return s + ":latest", s, "latest", false, nil
+}
+
 func (m *Manager) PullImage(ctx context.Context, imageRef string) error {
+	_, err := m.PullImageWithOutput(ctx, imageRef)
+	return err
+}
+
+func (m *Manager) PullImageWithOutput(ctx context.Context, imageRef string) (OperationResult, error) {
 	tr, err := m.getActiveTransport()
 	if err != nil {
-		return err
+		return OperationResult{}, err
 	}
-	imageRef = strings.TrimSpace(imageRef)
-	if imageRef == "" {
-		return errors.New("镜像名称不能为空")
+	fullRef, repo, tag, isDigest, err := normalizeImagePullRef(imageRef)
+	if err != nil {
+		return OperationResult{}, err
 	}
-	// Pulling large images can take >35s; use dedicated client without short timeout.
+
+	// In SSH mode, prefer running `docker pull -- <fullRef>` on the host first so custom/private
+	// registries automatically inherit host ~/.docker/config.json auth, credential helpers,
+	// daemon mirrors, and return rich human-readable progress logs.
+	if tr.cfg.Mode == "ssh_socket" {
+		pullCtx, cancel := context.WithTimeout(ctx, 5*time.Minute)
+		defer cancel()
+
+		startAt := time.Now()
+		cmd := fmt.Sprintf("docker pull -- %s", shellQuote(fullRef))
+		out, sshErr := m.runSSHCommand(pullCtx, tr, cmd)
+		elapsedMs := time.Since(startAt).Milliseconds()
+		trimmedOut := strings.TrimSpace(out)
+		if len(trimmedOut) > 8192 {
+			trimmedOut = trimmedOut[len(trimmedOut)-8192:]
+		}
+
+		// Only fall back to direct Engine HTTP API if the docker CLI binary is missing on host.
+		if sshErr == nil {
+			header := fmt.Sprintf("[%s] $ docker pull %s\n", time.Now().Format("15:04:05"), fullRef)
+			footer := fmt.Sprintf("\n✓ 拉取完成 (%dms)", elapsedMs)
+			fullLog := header + trimmedOut + footer
+			if m.logger != nil {
+				m.logger.Info("docker", "pulled image via ssh cli %s (%dms)", fullRef, elapsedMs)
+			}
+			return OperationResult{
+				OK:      true,
+				Action:  "pull",
+				Target:  fullRef,
+				Output:  fullLog,
+				Message: fmt.Sprintf("镜像 %s 拉取完成", fullRef),
+			}, nil
+		}
+
+		lowerOut := strings.ToLower(trimmedOut)
+		cliMissing := strings.Contains(lowerOut, "command not found") || strings.Contains(lowerOut, "not found") && strings.Contains(lowerOut, "docker")
+		if !cliMissing {
+			header := fmt.Sprintf("[%s] $ docker pull %s\n", time.Now().Format("15:04:05"), fullRef)
+			fullLog := header + trimmedOut
+			if trimmedOut == "" {
+				fullLog = header + sshErr.Error()
+			}
+			if m.logger != nil {
+				m.logger.Warn("docker", "ssh docker pull %s failed: %v", fullRef, sshErr)
+			}
+			errMsg := sshErr.Error()
+			if trimmedOut != "" {
+				errMsg = trimmedOut
+			}
+			return OperationResult{
+				OK:      false,
+				Action:  "pull",
+				Target:  fullRef,
+				Output:  fullLog,
+				Message: errMsg,
+			}, fmt.Errorf("拉取镜像 %s 失败: %s", fullRef, errMsg)
+		}
+	}
+
+	// Remote API mode (or SSH fallback when docker CLI is unavailable):
+	// Always pass explicit fromImage + tag so custom registries don't fail on tags/list.
+	pullURL := tr.baseURL() + "/images/create?fromImage=" + url.QueryEscape(repo)
+	if !isDigest && tag != "" {
+		pullURL += "&tag=" + url.QueryEscape(tag)
+	}
+
+	startAt := time.Now()
 	pullClient := &http.Client{
 		Transport: tr.getHTTPClient().Transport,
 		Timeout:   5 * time.Minute,
 	}
-	req, err := http.NewRequestWithContext(ctx, http.MethodPost,
-		tr.baseURL()+"/images/create?fromImage="+url.QueryEscape(imageRef), nil)
+	req, err := http.NewRequestWithContext(ctx, http.MethodPost, pullURL, nil)
 	if err != nil {
-		return err
+		return OperationResult{}, err
 	}
 	tr.applyAuthHeaders(req)
 	resp, err := pullClient.Do(req)
 	if err != nil {
-		return err
+		return OperationResult{}, err
 	}
 	defer resp.Body.Close()
+
+	var logLines []string
+	logLines = append(logLines, fmt.Sprintf("[%s] POST /images/create (%s)", time.Now().Format("15:04:05"), fullRef))
+
 	if resp.StatusCode >= 400 {
 		errBody, _ := io.ReadAll(io.LimitReader(resp.Body, 4096))
-		return fmt.Errorf("Docker API HTTP %d: %s", resp.StatusCode, extractDockerError(errBody))
+		errText := extractDockerError(errBody)
+		logLines = append(logLines, fmt.Sprintf("✗ Docker API HTTP %d: %s", resp.StatusCode, errText))
+		return OperationResult{
+			OK:      false,
+			Action:  "pull",
+			Target:  fullRef,
+			Output:  strings.Join(logLines, "\n"),
+			Message: errText,
+		}, fmt.Errorf("Docker API HTTP %d: %s", resp.StatusCode, errText)
 	}
-	// Drain NDJSON pull progress stream and inspect for embedded error message.
+
+	// Drain NDJSON pull progress stream, keeping concise meaningful lines and catching errors.
 	scanner := bufio.NewScanner(resp.Body)
 	scanner.Buffer(make([]byte, 0, 64*1024), 1024*1024)
+	lastLine := ""
 	for scanner.Scan() {
 		var evt struct {
-			Error string `json:"error"`
+			Status      string `json:"status"`
+			ID          string `json:"id"`
+			Progress    string `json:"progress"`
+			Error       string `json:"error"`
+			ErrorDetail struct {
+				Message string `json:"message"`
+			} `json:"errorDetail"`
 		}
-		if json.Unmarshal(scanner.Bytes(), &evt) == nil && evt.Error != "" {
-			return errors.New(evt.Error)
+		if json.Unmarshal(scanner.Bytes(), &evt) != nil {
+			continue
+		}
+		errMsg := strings.TrimSpace(evt.Error)
+		if errMsg == "" {
+			errMsg = strings.TrimSpace(evt.ErrorDetail.Message)
+		}
+		if errMsg != "" {
+			logLines = append(logLines, "✗ "+errMsg)
+			return OperationResult{
+				OK:      false,
+				Action:  "pull",
+				Target:  fullRef,
+				Output:  strings.Join(logLines, "\n"),
+				Message: errMsg,
+			}, errors.New(errMsg)
+		}
+		// Skip noisy byte-by-byte Downloading/Extracting ticks, keep state transitions.
+		st := strings.TrimSpace(evt.Status)
+		if st == "" || st == "Downloading" || st == "Extracting" || st == "Waiting" {
+			continue
+		}
+		line := st
+		if evt.ID != "" {
+			line = evt.ID + ": " + st
+		}
+		if line != lastLine && len(logLines) < 200 {
+			logLines = append(logLines, line)
+			lastLine = line
 		}
 	}
+	if scanErr := scanner.Err(); scanErr != nil {
+		logLines = append(logLines, "✗ 读取拉取响应流中断: "+scanErr.Error())
+		return OperationResult{
+			OK:      false,
+			Action:  "pull",
+			Target:  fullRef,
+			Output:  strings.Join(logLines, "\n"),
+			Message: scanErr.Error(),
+		}, scanErr
+	}
+
+	elapsedMs := time.Since(startAt).Milliseconds()
+	logLines = append(logLines, fmt.Sprintf("✓ 拉取完成 (%dms)", elapsedMs))
 	if m.logger != nil {
-		m.logger.Info("docker", "pulled image %s", imageRef)
+		m.logger.Info("docker", "pulled image %s (%dms)", fullRef, elapsedMs)
 	}
-	return nil
+	return OperationResult{
+		OK:      true,
+		Action:  "pull",
+		Target:  fullRef,
+		Output:  strings.Join(logLines, "\n"),
+		Message: fmt.Sprintf("镜像 %s 拉取完成", fullRef),
+	}, nil
 }
 
 // RetagImage applies a new repo:tag to an image and optionally untags the old reference.
@@ -1945,11 +2172,12 @@ func (m *Manager) ServeHTTP(w http.ResponseWriter, r *http.Request) {
 			writeJSON(w, http.StatusBadRequest, map[string]any{"error": err.Error()})
 			return
 		}
-		if err := m.PullImage(r.Context(), body.Image); err != nil {
-			writeJSON(w, http.StatusBadGateway, map[string]any{"error": err.Error()})
+		res, err := m.PullImageWithOutput(r.Context(), body.Image)
+		if err != nil {
+			writeJSON(w, http.StatusBadGateway, map[string]any{"error": err.Error(), "output": res.Output})
 			return
 		}
-		writeJSON(w, http.StatusOK, map[string]any{"ok": true})
+		writeJSON(w, http.StatusOK, res)
 		return
 
 	case path == "images/prune" && r.Method == http.MethodPost:
@@ -2106,11 +2334,12 @@ func (m *Manager) handleContainerSubroute(w http.ResponseWriter, r *http.Request
 			writeJSON(w, http.StatusBadRequest, map[string]any{"error": err.Error()})
 			return
 		}
-		if err := m.ContainerAction(r.Context(), id, body.Action, body.Force); err != nil {
-			writeJSON(w, http.StatusBadGateway, map[string]any{"error": err.Error()})
+		res, err := m.ContainerActionWithOutput(r.Context(), id, body.Action, body.Force)
+		if err != nil {
+			writeJSON(w, http.StatusBadGateway, map[string]any{"error": err.Error(), "output": res.Output})
 			return
 		}
-		writeJSON(w, http.StatusOK, map[string]any{"ok": true})
+		writeJSON(w, http.StatusOK, res)
 
 	default:
 		writeJSON(w, http.StatusNotFound, map[string]any{"error": "unknown container action: " + sub})

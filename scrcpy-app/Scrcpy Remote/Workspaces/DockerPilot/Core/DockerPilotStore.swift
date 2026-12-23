@@ -34,6 +34,9 @@ final class DockerPilotStore: ObservableObject {
     @Published var errorMessage: String? = nil
     @Published var actionNotice: String? = nil
     @Published var lastUpdated: Date? = nil
+    @Published var operationLogs: [DockerOperationLogEntry] = []
+    @Published var showOperationLogsSheet: Bool = false
+    @Published var selectedOperationLogId: UUID? = nil
 
     private var hasBootstrapped: Bool = false
     private var tsSyncCancellable: AnyCancellable?
@@ -382,34 +385,54 @@ final class DockerPilotStore: ObservableObject {
             let action: String
             let force: Bool
         }
+        let targetName = containers.first(where: { $0.id == id })?.name ?? String(id.prefix(12))
+        let opTitle = "\(actionDisplayName(action)) · \(targetName)"
         do {
             let escaped = id.addingPercentEncoding(withAllowedCharacters: .urlPathAllowed) ?? id
-            let _: [String: Bool] = try await BridgeClient.shared.requestEncodableJSON(
+            let res: DockerOperationResult = try await BridgeClient.shared.requestEncodableJSON(
                 method: "POST",
                 path: "/_bridge/docker/containers/\(escaped)/action",
                 body: ActionBody(action: action, force: force)
             )
-            flashNotice("已执行 \(actionDisplayName(action))")
+            let logText = res.output.isEmpty ? (res.message.isEmpty ? "操作成功" : res.message) : res.output
+            recordOperationLog(title: opTitle, success: true, output: logText)
+            flashNotice("已执行 \(actionDisplayName(action))（\(targetName)）")
             await refreshOverview()
         } catch {
             AppLogger.shared.error("docker", "Container \(action) failed: \(error.localizedDescription)")
+            recordOperationLog(title: opTitle, success: false, output: error.localizedDescription)
             self.errorMessage = error.localizedDescription
         }
     }
 
     func createContainer(_ req: DockerCreateContainerRequest) async throws -> DockerCreateContainerResponse {
         try BridgeClient.shared.ensureRunning()
-        let resp: DockerCreateContainerResponse = try await BridgeClient.shared.requestEncodableJSON(
-            method: "POST",
-            path: "/_bridge/docker/containers/create",
-            body: req,
-            timeoutSeconds: 300
-        )
-        let suffix = resp.started ? "并已启动" : "（未启动）"
-        let pullNote = resp.pulled ? "（已自动拉取镜像）" : ""
-        flashNotice("容器已创建\(suffix)\(pullNote)")
-        await refreshOverview()
-        return resp
+        let opTitle = "创建容器 · \(req.name.isEmpty ? req.image : req.name)"
+        do {
+            let resp: DockerCreateContainerResponse = try await BridgeClient.shared.requestEncodableJSON(
+                method: "POST",
+                path: "/_bridge/docker/containers/create",
+                body: req,
+                timeoutSeconds: 300
+            )
+            let suffix = resp.started ? "并已启动" : "（未启动）"
+            let pullNote = resp.pulled ? "（已自动拉取镜像）" : ""
+            var lines = [
+                "容器 ID: \(resp.id)",
+                "镜像: \(req.image)",
+                "自动拉取: \(resp.pulled ? "是" : "否") · 立即启动: \(resp.started ? "是" : "否")"
+            ]
+            if !resp.warnings.isEmpty {
+                lines.append("警告:\n" + resp.warnings.joined(separator: "\n"))
+            }
+            recordOperationLog(title: opTitle, success: true, output: lines.joined(separator: "\n"))
+            flashNotice("容器已创建\(suffix)\(pullNote)")
+            await refreshOverview()
+            return resp
+        } catch {
+            recordOperationLog(title: opTitle, success: false, output: error.localizedDescription)
+            throw error
+        }
     }
 
     func runComposeAction(
@@ -418,6 +441,7 @@ final class DockerPilotStore: ObservableObject {
         service: String = ""
     ) async {
         let key = service.isEmpty ? project.projectName : "\(project.projectName)/\(service)"
+        let opTitle = "Compose \(composeActionDisplayName(action)) · \(key)"
         busyComposeKey = key
         defer { busyComposeKey = nil }
 
@@ -436,10 +460,13 @@ final class DockerPilotStore: ObservableObject {
                 body: req,
                 timeoutSeconds: (action == "pull_up" || action == "pull") ? 320 : 180
             )
+            let logText = res.output.isEmpty ? (res.message.isEmpty ? "执行完成" : res.message) : res.output
+            recordOperationLog(title: opTitle, success: true, output: logText)
             flashNotice(res.message.isEmpty ? "Compose \(action) 执行完成" : res.message)
             await refreshOverview()
         } catch {
             AppLogger.shared.error("docker", "Compose \(action) failed: \(error.localizedDescription)")
+            recordOperationLog(title: opTitle, success: false, output: error.localizedDescription)
             errorMessage = error.localizedDescription
         }
     }
@@ -526,6 +553,7 @@ final class DockerPilotStore: ObservableObject {
     func runDaemonAction(_ action: String) async {
         isDaemonBusy = true
         defer { isDaemonBusy = false }
+        let opTitle = "Docker 服务 \(action)"
 
         do {
             try BridgeClient.shared.ensureRunning()
@@ -535,6 +563,8 @@ final class DockerPilotStore: ObservableObject {
                 body: DockerDaemonActionRequest(action: action),
                 timeoutSeconds: 95
             )
+            let logText = res.output.isEmpty ? (res.message.isEmpty ? "执行完成" : res.message) : res.output
+            recordOperationLog(title: opTitle, success: true, output: logText)
             flashNotice(res.message.isEmpty ? "Docker 服务 \(action) 完成" : res.message)
             switch action {
             case "restart", "start":
@@ -548,6 +578,7 @@ final class DockerPilotStore: ObservableObject {
             }
         } catch {
             AppLogger.shared.error("docker", "Daemon \(action) failed: \(error.localizedDescription)")
+            recordOperationLog(title: opTitle, success: false, output: error.localizedDescription)
             errorMessage = error.localizedDescription
         }
     }
@@ -674,16 +705,27 @@ final class DockerPilotStore: ObservableObject {
         }
     }
 
-    func pullImage(_ reference: String) async throws {
+    @discardableResult
+    func pullImage(_ reference: String) async throws -> DockerOperationResult {
         struct PullBody: Encodable { let image: String }
-        let _: [String: Bool] = try await BridgeClient.shared.requestEncodableJSON(
-            method: "POST",
-            path: "/_bridge/docker/images/pull",
-            body: PullBody(image: reference),
-            timeoutSeconds: 300
-        )
-        flashNotice("镜像 \(reference) 拉取完成")
-        await refreshResources()
+        let trimmed = reference.trimmingCharacters(in: .whitespacesAndNewlines)
+        let opTitle = "拉取镜像 · \(trimmed)"
+        do {
+            let res: DockerOperationResult = try await BridgeClient.shared.requestEncodableJSON(
+                method: "POST",
+                path: "/_bridge/docker/images/pull",
+                body: PullBody(image: trimmed),
+                timeoutSeconds: 320
+            )
+            let logText = res.output.isEmpty ? (res.message.isEmpty ? "镜像 \(trimmed) 拉取完成" : res.message) : res.output
+            recordOperationLog(title: opTitle, success: true, output: logText)
+            flashNotice(res.message.isEmpty ? "镜像 \(trimmed) 拉取完成" : res.message)
+            await refreshResources()
+            return res
+        } catch {
+            recordOperationLog(title: opTitle, success: false, output: error.localizedDescription)
+            throw error
+        }
     }
 
     func retagImage(
@@ -718,6 +760,8 @@ final class DockerPilotStore: ObservableObject {
     }
 
     func removeImage(id: String, force: Bool = false) async {
+        let imgTag = images.first(where: { $0.id == id })?.primaryTag ?? String(id.prefix(12))
+        let opTitle = "删除镜像 · \(imgTag)"
         do {
             let escaped = id.addingPercentEncoding(withAllowedCharacters: .urlPathAllowed) ?? id
             let q = force ? "?force=1" : ""
@@ -725,28 +769,34 @@ final class DockerPilotStore: ObservableObject {
                 method: "DELETE",
                 path: "/_bridge/docker/images/\(escaped)\(q)"
             )
+            recordOperationLog(title: opTitle, success: true, output: "已删除镜像 \(imgTag) (\(id))")
             flashNotice("已删除镜像")
             await refreshResources()
         } catch {
+            recordOperationLog(title: opTitle, success: false, output: error.localizedDescription)
             errorMessage = error.localizedDescription
         }
     }
 
     func pruneImages() async {
+        let opTitle = "清理悬空镜像"
         do {
             let res: DockerPruneResult = try await BridgeClient.shared.requestRawJSON(
                 method: "POST",
                 path: "/_bridge/docker/images/prune"
             )
             let saved = ByteCountFormatter.string(fromByteCount: Int64(res.spaceReclaimed), countStyle: .file)
+            recordOperationLog(title: opTitle, success: true, output: "\(res.message)，释放空间 \(saved)")
             flashNotice("\(res.message)，释放 \(saved)")
             await refreshResources()
         } catch {
+            recordOperationLog(title: opTitle, success: false, output: error.localizedDescription)
             errorMessage = error.localizedDescription
         }
     }
 
     func removeVolume(name: String, force: Bool = false) async {
+        let opTitle = "删除数据卷 · \(name)"
         do {
             let escaped = name.addingPercentEncoding(withAllowedCharacters: .urlPathAllowed) ?? name
             let q = force ? "?force=1" : ""
@@ -754,55 +804,110 @@ final class DockerPilotStore: ObservableObject {
                 method: "DELETE",
                 path: "/_bridge/docker/volumes/\(escaped)\(q)"
             )
+            recordOperationLog(title: opTitle, success: true, output: "已删除数据卷 \(name)")
             flashNotice("已删除数据卷 \(name)")
             await refreshResources()
         } catch {
+            recordOperationLog(title: opTitle, success: false, output: error.localizedDescription)
             errorMessage = error.localizedDescription
         }
     }
 
     func pruneVolumes() async {
+        let opTitle = "清理未使用数据卷"
         do {
             let res: DockerPruneResult = try await BridgeClient.shared.requestRawJSON(
                 method: "POST",
                 path: "/_bridge/docker/volumes/prune"
             )
             let saved = ByteCountFormatter.string(fromByteCount: Int64(res.spaceReclaimed), countStyle: .file)
+            recordOperationLog(title: opTitle, success: true, output: "\(res.message)，释放空间 \(saved)")
             flashNotice("\(res.message)，释放 \(saved)")
             await refreshResources()
         } catch {
+            recordOperationLog(title: opTitle, success: false, output: error.localizedDescription)
             errorMessage = error.localizedDescription
         }
     }
 
     func removeNetwork(id: String, name: String) async {
+        let opTitle = "删除网络 · \(name)"
         do {
             let escaped = id.addingPercentEncoding(withAllowedCharacters: .urlPathAllowed) ?? id
             let _: [String: Bool] = try await BridgeClient.shared.requestRawJSON(
                 method: "DELETE",
                 path: "/_bridge/docker/networks/\(escaped)"
             )
+            recordOperationLog(title: opTitle, success: true, output: "已删除网络 \(name) (\(id))")
             flashNotice("已删除网络 \(name)")
             await refreshResources()
         } catch {
+            recordOperationLog(title: opTitle, success: false, output: error.localizedDescription)
             errorMessage = error.localizedDescription
         }
     }
 
     func pruneNetworks() async {
+        let opTitle = "清理未使用网络"
         do {
             let res: DockerPruneResult = try await BridgeClient.shared.requestRawJSON(
                 method: "POST",
                 path: "/_bridge/docker/networks/prune"
             )
+            recordOperationLog(title: opTitle, success: true, output: res.message)
             flashNotice(res.message)
             await refreshResources()
         } catch {
+            recordOperationLog(title: opTitle, success: false, output: error.localizedDescription)
             errorMessage = error.localizedDescription
         }
     }
 
-    // MARK: - Helpers
+    // MARK: - Operation Logs & Helpers
+
+    func recordOperationLog(title: String, success: Bool, output: String) {
+        let entry = DockerOperationLogEntry(
+            timestamp: Date(),
+            title: title,
+            success: success,
+            output: output.trimmingCharacters(in: .whitespacesAndNewlines)
+        )
+        operationLogs.insert(entry, at: 0)
+        if operationLogs.count > 60 {
+            operationLogs = Array(operationLogs.prefix(60))
+        }
+        selectedOperationLogId = entry.id
+        if success {
+            AppLogger.shared.info("docker", "[\(title)] OK\n\(entry.output)")
+        } else {
+            AppLogger.shared.error("docker", "[\(title)] FAILED\n\(entry.output)")
+        }
+    }
+
+    func openOperationLogs(entry: DockerOperationLogEntry? = nil) {
+        if let entry {
+            selectedOperationLogId = entry.id
+        } else if selectedOperationLogId == nil {
+            selectedOperationLogId = operationLogs.first?.id
+        }
+        showOperationLogsSheet = true
+    }
+
+    func clearOperationLogs() {
+        operationLogs = []
+        selectedOperationLogId = nil
+    }
+
+    private func composeActionDisplayName(_ action: String) -> String {
+        switch action.lowercased() {
+        case "up": return "up -d"
+        case "down": return "down"
+        case "restart": return "restart"
+        case "pull": return "pull"
+        case "pull_up": return "pull + up -d"
+        default: return action
+        }
+    }
 
     private func actionDisplayName(_ action: String) -> String {
         switch action {

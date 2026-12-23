@@ -1149,3 +1149,99 @@ func TestComposeReadValidateSaveAndUpdate(t *testing.T) {
 		t.Fatalf("expected valid service name to pass, got %q err=%v", got, err)
 	}
 }
+
+func TestNormalizeImagePullRefAndPullWithOutput(t *testing.T) {
+	cases := []struct {
+		raw      string
+		wantFull string
+		wantRepo string
+		wantTag  string
+		digest   bool
+		wantErr  bool
+	}{
+		{"dockerimages.isong.fun/calciumion/new-api", "dockerimages.isong.fun/calciumion/new-api:latest", "dockerimages.isong.fun/calciumion/new-api", "latest", false, false},
+		{"docker pull dockerimages.isong.fun/calciumion/new-api:v1.2", "dockerimages.isong.fun/calciumion/new-api:v1.2", "dockerimages.isong.fun/calciumion/new-api", "v1.2", false, false},
+		{"192.168.1.5:5000/team/app", "192.168.1.5:5000/team/app:latest", "192.168.1.5:5000/team/app", "latest", false, false},
+		{"192.168.1.5:5000/team/app:2.0", "192.168.1.5:5000/team/app:2.0", "192.168.1.5:5000/team/app", "2.0", false, false},
+		{"nginx", "nginx:latest", "nginx", "latest", false, false},
+		{"dockerimages.isong.fun/calciumion/new-api@sha256:abcdef1234", "dockerimages.isong.fun/calciumion/new-api@sha256:abcdef1234", "dockerimages.isong.fun/calciumion/new-api@sha256:abcdef1234", "", true, false},
+		{"nginx; rm -rf /", "", "", "", false, true},
+		{"--all-tags", "", "", "", false, true},
+	}
+
+	for _, tc := range cases {
+		full, repo, tag, isDigest, err := normalizeImagePullRef(tc.raw)
+		if tc.wantErr {
+			if err == nil {
+				t.Fatalf("normalizeImagePullRef(%q) expected error, got %q", tc.raw, full)
+			}
+			continue
+		}
+		if err != nil {
+			t.Fatalf("normalizeImagePullRef(%q) unexpected error: %v", tc.raw, err)
+		}
+		if full != tc.wantFull || repo != tc.wantRepo || tag != tc.wantTag || isDigest != tc.digest {
+			t.Fatalf("normalizeImagePullRef(%q) = (%q,%q,%q,%v), want (%q,%q,%q,%v)",
+				tc.raw, full, repo, tag, isDigest, tc.wantFull, tc.wantRepo, tc.wantTag, tc.digest)
+		}
+	}
+
+	// Verify Remote API mode sends both fromImage & tag=latest and returns NDJSON log output.
+	var gotFromImage, gotTag string
+	mux := http.NewServeMux()
+	mux.HandleFunc("/version", func(w http.ResponseWriter, r *http.Request) {
+		_ = json.NewEncoder(w).Encode(map[string]any{"Version": "27.3.1", "ApiVersion": "1.47"})
+	})
+	mux.HandleFunc("/images/create", func(w http.ResponseWriter, r *http.Request) {
+		gotFromImage = r.URL.Query().Get("fromImage")
+		gotTag = r.URL.Query().Get("tag")
+		_, _ = w.Write([]byte("{\"status\":\"Pulling from calciumion/new-api\",\"id\":\"latest\"}\n"))
+		_, _ = w.Write([]byte("{\"status\":\"Digest: sha256:123456\"}\n"))
+		_, _ = w.Write([]byte("{\"status\":\"Status: Downloaded newer image for dockerimages.isong.fun/calciumion/new-api:latest\"}\n"))
+	})
+	mux.HandleFunc("/containers/c123/restart", func(w http.ResponseWriter, r *http.Request) {
+		w.WriteHeader(http.StatusNoContent)
+	})
+	mux.HandleFunc("/containers/c123/json", func(w http.ResponseWriter, r *http.Request) {
+		_ = json.NewEncoder(w).Encode(map[string]any{
+			"Id":     "c1234567890ab",
+			"Name":   "/new-api",
+			"Config": map[string]any{"Image": "dockerimages.isong.fun/calciumion/new-api:latest"},
+			"State":  map[string]any{"Status": "running", "Running": true},
+		})
+	})
+
+	srv := httptest.NewServer(mux)
+	defer srv.Close()
+	host, portStr, _ := net.SplitHostPort(strings.TrimPrefix(srv.URL, "http://"))
+	port, _ := strconv.Atoi(portStr)
+
+	mgr := NewManager(nil, nil)
+	mgr.Configure(context.Background(), HostConfig{
+		ID:        "remote-1",
+		Name:      "Remote",
+		Mode:      "remote_api",
+		RouteMode: "lan",
+		LANHost:   host,
+		Port:      port,
+	})
+
+	pullRes, err := mgr.PullImageWithOutput(context.Background(), "dockerimages.isong.fun/calciumion/new-api")
+	if err != nil {
+		t.Fatalf("PullImageWithOutput failed: %v", err)
+	}
+	if gotFromImage != "dockerimages.isong.fun/calciumion/new-api" || gotTag != "latest" {
+		t.Fatalf("expected fromImage=dockerimages.isong.fun/calciumion/new-api & tag=latest, got %q & %q", gotFromImage, gotTag)
+	}
+	if !pullRes.OK || !strings.Contains(pullRes.Output, "Digest: sha256:123456") {
+		t.Fatalf("expected pull log output, got %+v", pullRes)
+	}
+
+	actRes, err := mgr.ContainerActionWithOutput(context.Background(), "c123", "restart", false)
+	if err != nil {
+		t.Fatalf("ContainerActionWithOutput failed: %v", err)
+	}
+	if !actRes.OK || !strings.Contains(actRes.Output, "new-api") || !strings.Contains(actRes.Output, "restart") {
+		t.Fatalf("expected container action log output, got %+v", actRes)
+	}
+}

@@ -97,17 +97,7 @@ struct DockerContainerDetailView: View {
         ScrollView {
             LazyVStack(spacing: 14) {
                 if let notice = store.actionNotice {
-                    HStack(spacing: 8) {
-                        Image(systemName: "checkmark.circle.fill")
-                            .foregroundStyle(Color.green)
-                        Text(notice)
-                            .font(.caption.weight(.medium))
-                            .foregroundStyle(Color.primary)
-                        Spacer()
-                    }
-                    .padding(.horizontal, 14)
-                    .padding(.vertical, 10)
-                    .background(Color.green.opacity(0.12), in: RoundedRectangle(cornerRadius: 12, style: .continuous))
+                    DockerOperationNoticeBanner(message: notice)
                 }
 
                 if let storeErr = store.errorMessage, !storeErr.isEmpty {
@@ -117,7 +107,16 @@ struct DockerContainerDetailView: View {
                         Text(storeErr)
                             .font(.caption)
                             .foregroundStyle(Color.secondary)
+                            .lineLimit(3)
                         Spacer()
+                        if let latest = store.operationLogs.first {
+                            Button("日志") {
+                                store.openOperationLogs(entry: latest)
+                            }
+                            .font(.caption2.weight(.semibold))
+                            .buttonStyle(.bordered)
+                            .controlSize(.mini)
+                        }
                     }
                     .padding(.horizontal, 14)
                     .padding(.vertical, 10)
