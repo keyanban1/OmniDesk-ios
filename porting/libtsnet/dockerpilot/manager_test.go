@@ -765,6 +765,23 @@ services:
 		t.Fatalf("unexpected compose command: %q", gotCmd)
 	}
 
+	pullUpRes, err := mgr.RunComposeAction(context.Background(), ComposeActionRequest{
+		ProjectName: "edge-stack",
+		WorkingDir:  "/opt/docker/edge-stack",
+		ComposeFile: "/opt/docker/edge-stack/docker-compose.yml",
+		Action:      "pull_up",
+		Service:     "worker",
+	})
+	if err != nil || !pullUpRes.OK {
+		t.Fatalf("RunComposeAction pull_up failed: %+v err=%v", pullUpRes, err)
+	}
+	cmdMu.Lock()
+	gotPullUp := lastExecCmd
+	cmdMu.Unlock()
+	if !strings.Contains(gotPullUp, "pull -- 'worker'") || !strings.Contains(gotPullUp, "up -d -- 'worker'") {
+		t.Fatalf("unexpected compose pull_up command: %q", gotPullUp)
+	}
+
 	// Verify daemon reload (systemctl daemon-reload), start, stop, restart commands over SSH
 	reloadRes, err := mgr.RunDaemonAction(context.Background(), "reload")
 	if err != nil || !reloadRes.OK {

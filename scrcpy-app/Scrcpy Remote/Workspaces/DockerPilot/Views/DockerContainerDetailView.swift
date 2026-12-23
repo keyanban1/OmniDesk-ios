@@ -380,8 +380,8 @@ struct DockerContainerDetailView: View {
                             actionButton("restart", icon: "arrow.clockwise", tint: .cyan) {
                                 await runComposeOperation(project: project, action: "restart", service: serviceName)
                             }
-                            actionButton("pull", icon: "arrow.down.circle", tint: .blue) {
-                                await runComposeOperation(project: project, action: "pull", service: serviceName)
+                            actionButton("拉取更新", icon: "arrow.down.circle", tint: .blue) {
+                                await runComposeOperation(project: project, action: "pull_up", service: serviceName)
                             }
                         }
                     }

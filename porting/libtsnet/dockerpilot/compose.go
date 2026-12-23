@@ -563,40 +563,49 @@ func (m *Manager) RunComposeAction(ctx context.Context, req ComposeActionRequest
 		return ComposeActionResult{}, err
 	}
 
-	var subCmd string
-	switch action {
-	case "up":
-		subCmd = "up -d"
-		if svc != "" {
-			subCmd += " -- " + shellQuote(svc)
-		}
-	case "down":
-		subCmd = "down"
-	case "restart":
-		subCmd = "restart"
-		if svc != "" {
-			subCmd += " -- " + shellQuote(svc)
-		}
-	case "pull":
-		subCmd = "pull"
-		if svc != "" {
-			subCmd += " -- " + shellQuote(svc)
-		}
-	default:
-		return ComposeActionResult{}, fmt.Errorf("不支持的 Compose 操作: %s", req.Action)
-	}
-
 	fileFlag := ""
 	if composeFile != "" {
 		fileFlag = "-f " + shellQuote(composeFile) + " "
 	}
 
+	svcSuffix := ""
+	if svc != "" {
+		svcSuffix = " -- " + shellQuote(svc)
+	}
+
+	buildBinCmd := func(bin string) (string, error) {
+		switch action {
+		case "up":
+			return fmt.Sprintf("%s %sup -d%s", bin, fileFlag, svcSuffix), nil
+		case "down":
+			return fmt.Sprintf("%s %sdown", bin, fileFlag), nil
+		case "restart":
+			return fmt.Sprintf("%s %srestart%s", bin, fileFlag, svcSuffix), nil
+		case "pull":
+			return fmt.Sprintf("%s %spull%s", bin, fileFlag, svcSuffix), nil
+		case "pull_up":
+			return fmt.Sprintf("%s %spull%s && %s %sup -d%s", bin, fileFlag, svcSuffix, bin, fileFlag, svcSuffix), nil
+		default:
+			return "", fmt.Errorf("不支持的 Compose 操作: %s", req.Action)
+		}
+	}
+
+	v2Cmd, err := buildBinCmd("docker compose")
+	if err != nil {
+		return ComposeActionResult{}, err
+	}
+	v1Cmd, _ := buildBinCmd("docker-compose")
+
 	fullCmd := fmt.Sprintf(
-		`cd -- %s && if docker compose version >/dev/null 2>&1; then docker compose %s%s; elif command -v docker-compose >/dev/null 2>&1; then docker-compose %s%s; else echo "未找到 docker compose 或 docker-compose 命令" >&2; exit 127; fi`,
-		shellQuote(workDir), fileFlag, subCmd, fileFlag, subCmd,
+		`cd -- %s && if docker compose version >/dev/null 2>&1; then %s; elif command -v docker-compose >/dev/null 2>&1; then %s; else echo "未找到 docker compose 或 docker-compose 命令" >&2; exit 127; fi`,
+		shellQuote(workDir), v2Cmd, v1Cmd,
 	)
 
-	execCtx, cancel := context.WithTimeout(ctx, 3*time.Minute)
+	timeout := 3 * time.Minute
+	if action == "pull_up" || action == "pull" {
+		timeout = 5 * time.Minute
+	}
+	execCtx, cancel := context.WithTimeout(ctx, timeout)
 	defer cancel()
 
 	output, runErr := m.runSSHCommand(execCtx, tr, fullCmd)

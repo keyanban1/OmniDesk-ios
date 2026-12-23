@@ -434,7 +434,7 @@ final class DockerPilotStore: ObservableObject {
                 method: "POST",
                 path: "/_bridge/docker/compose/action",
                 body: req,
-                timeoutSeconds: 180
+                timeoutSeconds: (action == "pull_up" || action == "pull") ? 320 : 180
             )
             flashNotice(res.message.isEmpty ? "Compose \(action) 执行完成" : res.message)
             await refreshOverview()

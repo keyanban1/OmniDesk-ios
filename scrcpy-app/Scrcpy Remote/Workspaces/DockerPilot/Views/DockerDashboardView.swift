@@ -412,8 +412,11 @@ struct DockerDashboardView: View {
                                         Task { await store.runComposeAction(project: stack, action: "up") }
                                     } label: { Label("整栈启动 (up -d)", systemImage: "play.fill") }
                                     Button {
+                                        Task { await store.runComposeAction(project: stack, action: "pull_up") }
+                                    } label: { Label("拉取并更新 (pull + up -d)", systemImage: "arrow.down.circle.fill") }
+                                    Button {
                                         Task { await store.runComposeAction(project: stack, action: "pull") }
-                                    } label: { Label("拉取更新 (pull)", systemImage: "arrow.down.circle") }
+                                    } label: { Label("仅拉取镜像 (pull)", systemImage: "arrow.down.circle") }
                                     Button {
                                         Task { await store.runComposeAction(project: stack, action: "restart") }
                                     } label: { Label("重启整栈 (restart)", systemImage: "arrow.clockwise") }
@@ -439,6 +442,27 @@ struct DockerDashboardView: View {
                                             }
                                         } label: {
                                             Label("单实例启动 (up -d)", systemImage: "play.square")
+                                        }
+
+                                        Menu {
+                                            ForEach(stackServices) { svc in
+                                                Button {
+                                                    Task {
+                                                        await store.runComposeAction(
+                                                            project: stack,
+                                                            action: "pull_up",
+                                                            service: svc.serviceName
+                                                        )
+                                                    }
+                                                } label: {
+                                                    Label(
+                                                        composeServiceMenuLabel(svc),
+                                                        systemImage: "arrow.down.circle"
+                                                    )
+                                                }
+                                            }
+                                        } label: {
+                                            Label("单实例拉取更新 (pull + up -d)", systemImage: "arrow.down.square")
                                         }
 
                                         Menu {
