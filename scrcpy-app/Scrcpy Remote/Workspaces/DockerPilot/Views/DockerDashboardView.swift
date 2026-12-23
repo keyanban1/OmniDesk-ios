@@ -104,6 +104,7 @@ struct DockerDashboardView: View {
                 }
                 ToolbarItemGroup(placement: .topBarTrailing) {
                     DockerHostPickerButton { showAddHostSheet = true }
+                    DockerLogsToolbarButton()
                     Button {
                         Task { await store.refreshOverview() }
                     } label: {

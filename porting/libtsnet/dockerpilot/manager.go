@@ -2110,6 +2110,42 @@ func (m *Manager) ServeHTTP(w http.ResponseWriter, r *http.Request) {
 		writeJSON(w, http.StatusOK, map[string]any{"projects": projects})
 		return
 
+	case path == "compose/action-stream" && r.Method == http.MethodPost:
+		var body ComposeActionRequest
+		if err := json.NewDecoder(io.LimitReader(r.Body, 64*1024)).Decode(&body); err != nil {
+			writeJSON(w, http.StatusBadRequest, map[string]any{"error": err.Error()})
+			return
+		}
+		w.Header().Set("Content-Type", "application/x-ndjson; charset=utf-8")
+		w.Header().Set("Cache-Control", "no-cache")
+		w.Header().Set("X-Accel-Buffering", "no")
+		w.WriteHeader(http.StatusOK)
+		flusher, _ := w.(http.Flusher)
+
+		var writeMu sync.Mutex
+		sendEvt := func(evt map[string]any) {
+			data, err := json.Marshal(evt)
+			if err != nil {
+				return
+			}
+			writeMu.Lock()
+			_, _ = w.Write(append(data, '\n'))
+			if flusher != nil {
+				flusher.Flush()
+			}
+			writeMu.Unlock()
+		}
+
+		res, err := m.RunComposeActionStream(r.Context(), body, func(line string) {
+			sendEvt(map[string]any{"type": "line", "text": line})
+		})
+		if err != nil {
+			sendEvt(map[string]any{"type": "error", "ok": false, "error": err.Error(), "message": err.Error()})
+			return
+		}
+		sendEvt(map[string]any{"type": "done", "ok": true, "message": res.Message})
+		return
+
 	case path == "compose/action" && r.Method == http.MethodPost:
 		var body ComposeActionRequest
 		if err := json.NewDecoder(io.LimitReader(r.Body, 64*1024)).Decode(&body); err != nil {

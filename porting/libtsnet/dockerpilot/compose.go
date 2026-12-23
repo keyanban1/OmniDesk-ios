@@ -625,6 +625,11 @@ func parseScannedComposeOutput(out string) map[string]string {
 
 // RunComposeAction runs `docker compose` (or `docker-compose` v1 fallback) over SSH for a stack or single service.
 func (m *Manager) RunComposeAction(ctx context.Context, req ComposeActionRequest) (ComposeActionResult, error) {
+	return m.RunComposeActionStream(ctx, req, nil)
+}
+
+// RunComposeActionStream executes a Compose action over SSH and streams stdout/stderr lines in real time.
+func (m *Manager) RunComposeActionStream(ctx context.Context, req ComposeActionRequest, onLine func(string)) (ComposeActionResult, error) {
 	tr, err := m.getActiveTransport()
 	if err != nil {
 		return ComposeActionResult{}, err
@@ -700,13 +705,48 @@ func (m *Manager) RunComposeAction(ctx context.Context, req ComposeActionRequest
 	execCtx, cancel := context.WithTimeout(ctx, timeout)
 	defer cancel()
 
-	output, runErr := m.runSSHCommand(execCtx, tr, fullCmd)
-	trimmedOut := strings.TrimSpace(output)
-	if len(trimmedOut) > 4096 {
-		trimmedOut = trimmedOut[len(trimmedOut)-4096:]
+	var linesMu sync.Mutex
+	var lines []string
+	appendLine := func(line string) {
+		trimmed := strings.TrimSpace(line)
+		if trimmed == "" {
+			return
+		}
+		linesMu.Lock()
+		if len(lines) < 500 {
+			lines = append(lines, trimmed)
+		}
+		linesMu.Unlock()
+		if onLine != nil {
+			onLine(trimmed)
+		}
+	}
+
+	startAt := time.Now()
+	appendLine(fmt.Sprintf("[%s] cd %s && %s", startAt.Format("15:04:05"), workDir, v2Cmd))
+
+	var runErr error
+	if onLine != nil {
+		runErr = m.runSSHCommandStream(execCtx, tr, fullCmd, func(line string) {
+			appendLine(line)
+		})
+	} else {
+		var out string
+		out, runErr = m.runSSHCommand(execCtx, tr, fullCmd)
+		for _, ln := range strings.Split(strings.ReplaceAll(out, "\r\n", "\n"), "\n") {
+			appendLine(ln)
+		}
+	}
+
+	elapsedMs := time.Since(startAt).Milliseconds()
+	trimmedOut := strings.TrimSpace(strings.Join(lines, "\n"))
+	if len(trimmedOut) > 8192 {
+		trimmedOut = trimmedOut[len(trimmedOut)-8192:]
 	}
 
 	if runErr != nil {
+		appendLine(fmt.Sprintf("✗ 执行失败 (%dms): %v", elapsedMs, runErr))
+		trimmedOut = strings.TrimSpace(strings.Join(lines, "\n"))
 		if m.logger != nil {
 			m.logger.Warn("docker", "compose action=%s project=%s svc=%s failed: %v", action, req.ProjectName, svc, runErr)
 		}
@@ -715,6 +755,9 @@ func (m *Manager) RunComposeAction(ctx context.Context, req ComposeActionRequest
 		}
 		return ComposeActionResult{OK: false, Message: runErr.Error()}, fmt.Errorf("Compose %s 失败: %w", action, runErr)
 	}
+
+	appendLine(fmt.Sprintf("✓ 执行完成 (%dms)", elapsedMs))
+	trimmedOut = strings.TrimSpace(strings.Join(lines, "\n"))
 
 	if m.logger != nil {
 		m.logger.Info("docker", "compose action=%s project=%s svc=%s ok", action, req.ProjectName, svc)

@@ -72,7 +72,7 @@ final class AppLogger: @unchecked Sendable {
 
     private init() {
         let saved = UserDefaults.standard.object(forKey: Self.enabledKey) as? Bool
-        self._isEnabled = saved ?? true
+        self._isEnabled = saved ?? false
 
         let fmt = ISO8601DateFormatter()
         fmt.formatOptions = [.withInternetDateTime, .withFractionalSeconds]

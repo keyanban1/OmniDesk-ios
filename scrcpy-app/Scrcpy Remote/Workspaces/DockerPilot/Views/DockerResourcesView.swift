@@ -135,6 +135,7 @@ struct DockerResourcesView: View {
                 }
                 ToolbarItemGroup(placement: .topBarTrailing) {
                     DockerHostPickerButton { showAddHostSheet = true }
+                    DockerLogsToolbarButton()
                     Button {
                         Task { await store.refreshResources() }
                     } label: {
@@ -579,6 +580,13 @@ struct DockerResourcesView: View {
                                 }
                                 .font(.caption2.weight(.semibold))
                             }
+                            Button("日志中心") {
+                                showPullSheet = false
+                                DispatchQueue.main.asyncAfter(deadline: .now() + 0.25) {
+                                    store.openOperationLogs()
+                                }
+                            }
+                            .font(.caption2.weight(.semibold))
                         }
                     }
                 }

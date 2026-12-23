@@ -2,12 +2,43 @@
 //  DockerOperationLogView.swift
 //  OmniDesk
 //
-//  Shared operation-log banner and full dark-console sheet for DockerPilot actions
-//  (image pull, container start/stop/restart/remove, Compose up/down/pull_up, daemon control).
+//  Dedicated in-memory DockerPilot Log Center: records all Docker operations and
+//  live console outputs (image pull, container actions, Compose streaming, daemon control)
+//  independently of the manual Global Log Center, and clears automatically when the app closes.
 //
 
 import SwiftUI
 import UIKit
+
+struct DockerLogsToolbarButton: View {
+    @EnvironmentObject var store: DockerPilotStore
+
+    private var hasRunningTask: Bool {
+        store.operationLogs.contains(where: \.isRunning)
+    }
+
+    var body: some View {
+        Button {
+            store.openOperationLogs()
+        } label: {
+            ZStack(alignment: .topTrailing) {
+                Image(systemName: "terminal")
+                if hasRunningTask {
+                    Circle()
+                        .fill(Color.green)
+                        .frame(width: 7, height: 7)
+                        .offset(x: 3, y: -3)
+                } else if !store.operationLogs.isEmpty {
+                    Circle()
+                        .fill(Color.cyan)
+                        .frame(width: 6, height: 6)
+                        .offset(x: 3, y: -2)
+                }
+            }
+        }
+        .accessibilityLabel("Docker 日志中心")
+    }
+}
 
 struct DockerOperationNoticeBanner: View {
     @EnvironmentObject var store: DockerPilotStore
@@ -26,7 +57,7 @@ struct DockerOperationNoticeBanner: View {
                 Button {
                     store.openOperationLogs(entry: latest)
                 } label: {
-                    Label("日志", systemImage: "terminal")
+                    Label("日志中心", systemImage: "terminal")
                         .font(.caption2.weight(.semibold))
                         .foregroundStyle(Color.cyan)
                         .padding(.horizontal, 8)
@@ -46,27 +77,64 @@ struct DockerOperationLogsSheet: View {
     @EnvironmentObject var store: DockerPilotStore
     @Environment(\.dismiss) private var dismiss
 
-    @State private var copiedToast: Bool = false
+    @State private var searchText: String = ""
+    @State private var copiedToast: String? = nil
+
+    private var filteredLogs: [DockerOperationLogEntry] {
+        let q = searchText.trimmingCharacters(in: .whitespacesAndNewlines).lowercased()
+        if q.isEmpty { return store.operationLogs }
+        return store.operationLogs.filter {
+            $0.title.lowercased().contains(q) || $0.output.lowercased().contains(q)
+        }
+    }
 
     private var selectedEntry: DockerOperationLogEntry? {
         if let selId = store.selectedOperationLogId,
-           let match = store.operationLogs.first(where: { $0.id == selId }) {
+           let match = filteredLogs.first(where: { $0.id == selId }) {
             return match
         }
-        return store.operationLogs.first
+        return filteredLogs.first
     }
 
     var body: some View {
         NavigationStack {
             VStack(spacing: 0) {
+                // Session lifecycle notice bar
+                HStack(spacing: 6) {
+                    Image(systemName: "memorychip")
+                        .font(.caption2)
+                        .foregroundStyle(Color.cyan)
+                    Text("仅本次运行内存记录全部 Docker 操作与控制台输出 · 关闭应用后自动清空")
+                        .font(.caption2)
+                        .foregroundStyle(Color.secondary)
+                        .lineLimit(1)
+                    Spacer()
+                }
+                .padding(.horizontal, 14)
+                .padding(.vertical, 7)
+                .background(AppTheme.cardElevated)
+
+                if let toast = copiedToast {
+                    HStack(spacing: 6) {
+                        Image(systemName: "checkmark.circle.fill")
+                            .foregroundStyle(Color.green)
+                        Text(toast)
+                            .font(.caption2.weight(.medium))
+                        Spacer()
+                    }
+                    .padding(.horizontal, 14)
+                    .padding(.vertical, 6)
+                    .background(Color.green.opacity(0.12))
+                }
+
                 if store.operationLogs.isEmpty {
                     VStack(spacing: 12) {
                         Image(systemName: "terminal")
-                            .font(.system(size: 36))
+                            .font(.system(size: 38))
                             .foregroundStyle(Color.secondary)
-                        Text("暂无 Docker 操作日志")
+                        Text("暂无 Docker 操作与控制台记录")
                             .font(.subheadline.bold())
-                        Text("执行镜像拉取、容器启停/重启、Compose 编排或服务控制后，详细输出会自动记录在这里。")
+                        Text("执行镜像拉取、容器启动/停止/重启、Compose 编排或服务控制后，完整控制台输出会实时记录在此处，退出软件后自动清空。")
                             .font(.caption)
                             .foregroundStyle(Color.secondary)
                             .multilineTextAlignment(.center)
@@ -77,7 +145,7 @@ struct DockerOperationLogsSheet: View {
                     // Horizontal strip of recent operations
                     ScrollView(.horizontal, showsIndicators: false) {
                         HStack(spacing: 8) {
-                            ForEach(store.operationLogs) { item in
+                            ForEach(filteredLogs) { item in
                                 let isSelected = item.id == selectedEntry?.id
                                 Button {
                                     store.selectedOperationLogId = item.id
@@ -137,12 +205,9 @@ struct DockerOperationLogsSheet: View {
                                 Spacer()
                                 Button {
                                     UIPasteboard.general.string = entry.output
-                                    copiedToast = true
-                                    DispatchQueue.main.asyncAfter(deadline: .now() + 1.6) {
-                                        copiedToast = false
-                                    }
+                                    showCopied("已复制当前操作日志")
                                 } label: {
-                                    Label(copiedToast ? "已复制" : "复制", systemImage: copiedToast ? "checkmark" : "doc.on.doc")
+                                    Label("复制", systemImage: "doc.on.doc")
                                         .font(.caption.weight(.semibold))
                                 }
                                 .buttonStyle(.bordered)
@@ -154,7 +219,7 @@ struct DockerOperationLogsSheet: View {
                             ScrollViewReader { proxy in
                                 ScrollView {
                                     VStack(alignment: .leading, spacing: 0) {
-                                        Text(entry.output.isEmpty ? (entry.isRunning ? "等待输出…" : "（无额外终端输出）") : entry.output)
+                                        Text(entry.output.isEmpty ? (entry.isRunning ? "正在等待控制台输出…" : "（无额外终端输出）") : entry.output)
                                             .font(.system(size: 11.5, design: .monospaced))
                                             .foregroundStyle(Color(red: 0.88, green: 0.93, blue: 0.96))
                                             .frame(maxWidth: .infinity, alignment: .leading)
@@ -181,17 +246,39 @@ struct DockerOperationLogsSheet: View {
                             .padding(.horizontal, 14)
                             .padding(.bottom, 16)
                         }
+                    } else {
+                        Text("没有匹配「\(searchText)」的操作日志")
+                            .font(.caption)
+                            .foregroundStyle(Color.secondary)
+                            .frame(maxWidth: .infinity, maxHeight: .infinity)
                     }
                 }
             }
             .background(AppTheme.canvas.ignoresSafeArea())
-            .navigationTitle("Docker 操作日志")
+            .navigationTitle("Docker 日志中心")
             .navigationBarTitleDisplayMode(.inline)
+            .searchable(text: $searchText, prompt: "搜索操作名或控制台输出")
             .toolbar {
                 ToolbarItem(placement: .topBarLeading) {
                     if !store.operationLogs.isEmpty {
-                        Button("清空", role: .destructive) {
-                            store.clearOperationLogs()
+                        Menu {
+                            Button {
+                                let merged = store.operationLogs.map { item in
+                                    "=== [\(item.formattedTime)] \(item.title) (\(item.isRunning ? "RUNNING" : (item.success ? "OK" : "FAILED"))) ===\n\(item.output)"
+                                }.joined(separator: "\n\n")
+                                UIPasteboard.general.string = merged
+                                showCopied("已复制全部 \(store.operationLogs.count) 条日志")
+                            } label: {
+                                Label("复制全部日志", systemImage: "doc.on.doc")
+                            }
+                            Divider()
+                            Button(role: .destructive) {
+                                store.clearOperationLogs()
+                            } label: {
+                                Label("清空当前记录", systemImage: "trash")
+                            }
+                        } label: {
+                            Image(systemName: "ellipsis.circle")
                         }
                     }
                 }
@@ -199,6 +286,15 @@ struct DockerOperationLogsSheet: View {
                     Button("关闭") { dismiss() }
                         .fontWeight(.semibold)
                 }
+            }
+        }
+    }
+
+    private func showCopied(_ text: String) {
+        copiedToast = text
+        DispatchQueue.main.asyncAfter(deadline: .now() + 1.8) {
+            if copiedToast == text {
+                copiedToast = nil
             }
         }
     }

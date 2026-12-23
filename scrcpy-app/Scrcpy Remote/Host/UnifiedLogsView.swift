@@ -67,8 +67,8 @@ final class OmniDeskLogStore: ObservableObject {
         } else if let savedLegacyLinkDesk = ud.object(forKey: Keys.legacyLinkDeskEnabled) as? Bool {
             resolvedEnabled = savedLegacyLinkDesk
         } else {
-            // Default ON so full app runtime diagnostics are captured from launch.
-            resolvedEnabled = true
+            // Default OFF: Global Log Center is strictly manual for on-demand debugging.
+            resolvedEnabled = false
         }
         self.isLoggingEnabled = resolvedEnabled
         ud.set(resolvedEnabled, forKey: Keys.unifiedEnabled)
@@ -328,20 +328,17 @@ struct UnifiedLogsView: View {
 
     @Environment(\.dismiss) private var dismiss
     @ObservedObject private var store = OmniDeskLogStore.shared
-    @ObservedObject private var dockerStore = DockerPilotStore.shared
 
     private enum LogTab: String, CaseIterable, Identifiable {
         case structured = "structured"
-        case dockerOps = "dockerOps"
         case console = "console"
         case files = "files"
 
         var id: String { rawValue }
         var title: String {
             switch self {
-            case .structured: return "结构化"
-            case .dockerOps: return "Docker 操作"
-            case .console: return "控制台"
+            case .structured: return "结构化日志"
+            case .console: return "控制台流"
             case .files: return "日志文件"
             }
         }
@@ -388,14 +385,6 @@ struct UnifiedLogsView: View {
         )
     }
 
-    private var filteredDockerOps: [DockerOperationLogEntry] {
-        let query = searchText.trimmingCharacters(in: .whitespacesAndNewlines).lowercased()
-        if query.isEmpty { return dockerStore.operationLogs }
-        return dockerStore.operationLogs.filter { entry in
-            entry.title.lowercased().contains(query) || entry.output.lowercased().contains(query)
-        }
-    }
-
     private var filteredFiles: [LogFileInfo] {
         let query = searchText.trimmingCharacters(in: .whitespacesAndNewlines).lowercased()
         if query.isEmpty { return store.logFiles }
@@ -433,8 +422,6 @@ struct UnifiedLogsView: View {
                 case .structured:
                     structuredFilterCard
                     structuredListSection
-                case .dockerOps:
-                    dockerOpsSection
                 case .console:
                     consoleFilterCard
                     consoleListSection
@@ -505,89 +492,6 @@ struct UnifiedLogsView: View {
                 }
             }
             Button("取消", role: .cancel) {}
-        }
-    }
-
-    // MARK: - Docker Operations Log Section
-
-    private var dockerOpsSection: some View {
-        VStack(alignment: .leading, spacing: 12) {
-            HStack {
-                Label("Docker 操作与镜像拉取日志 (\(filteredDockerOps.count))", systemImage: "shippingbox.fill")
-                    .font(.subheadline.bold())
-                    .foregroundStyle(Color.cyan)
-                Spacer()
-                if !dockerStore.operationLogs.isEmpty {
-                    Button("清空", role: .destructive) {
-                        dockerStore.clearOperationLogs()
-                        flashBanner("已清空 Docker 操作日志")
-                    }
-                    .font(.caption.weight(.semibold))
-                }
-            }
-            .pveCard()
-
-            if filteredDockerOps.isEmpty {
-                VStack(spacing: 10) {
-                    Image(systemName: "terminal")
-                        .font(.system(size: 32))
-                        .foregroundStyle(Color.secondary)
-                    Text("暂无 Docker 操作记录")
-                        .font(.subheadline.bold())
-                    Text("在 DockerPilot 中拉取镜像、启停/重启容器或执行 Compose 编排后，实时输出日志会同步归档在此处。")
-                        .font(.caption)
-                        .foregroundStyle(Color.secondary)
-                        .multilineTextAlignment(.center)
-                }
-                .frame(maxWidth: .infinity)
-                .padding(.vertical, 32)
-                .pveCard()
-            } else {
-                ForEach(filteredDockerOps) { entry in
-                    VStack(alignment: .leading, spacing: 8) {
-                        HStack(spacing: 8) {
-                            if entry.isRunning {
-                                ProgressView().controlSize(.small)
-                            } else {
-                                Image(systemName: entry.success ? "checkmark.circle.fill" : "xmark.circle.fill")
-                                    .foregroundStyle(entry.success ? Color.green : Color.red)
-                            }
-                            VStack(alignment: .leading, spacing: 2) {
-                                Text(entry.title)
-                                    .font(.subheadline.weight(.semibold))
-                                    .foregroundStyle(Color.primary)
-                                Text("\(entry.isRunning ? "实时输出中…" : (entry.success ? "执行成功" : "执行失败")) · \(entry.formattedTime)")
-                                    .font(.caption2.monospaced())
-                                    .foregroundStyle(entry.isRunning ? Color.cyan : Color.secondary)
-                            }
-                            Spacer()
-                            Button {
-                                UIPasteboard.general.string = entry.output
-                                flashBanner("已复制操作日志")
-                            } label: {
-                                Image(systemName: "doc.on.doc")
-                                    .font(.caption.weight(.semibold))
-                                    .foregroundStyle(Color.cyan)
-                                    .padding(7)
-                                    .background(Color.cyan.opacity(0.14), in: Circle())
-                            }
-                            .buttonStyle(.plain)
-                        }
-
-                        ScrollView {
-                            Text(entry.output.isEmpty ? (entry.isRunning ? "等待输出…" : "（无终端输出）") : entry.output)
-                                .font(.system(size: 11, design: .monospaced))
-                                .foregroundStyle(Color(red: 0.88, green: 0.93, blue: 0.96))
-                                .frame(maxWidth: .infinity, alignment: .leading)
-                                .textSelection(.enabled)
-                                .padding(10)
-                        }
-                        .frame(maxHeight: 220)
-                        .background(Color(red: 0.06, green: 0.08, blue: 0.11), in: RoundedRectangle(cornerRadius: 10, style: .continuous))
-                    }
-                    .pveCard()
-                }
-            }
         }
     }
 

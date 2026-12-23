@@ -284,6 +284,8 @@ struct DockerContainersView: View {
                     }
                     .accessibilityLabel("切换 Compose 分组视图")
 
+                    DockerLogsToolbarButton()
+
                     DockerHostPickerButton { showAddHostSheet = true }
                 }
             }

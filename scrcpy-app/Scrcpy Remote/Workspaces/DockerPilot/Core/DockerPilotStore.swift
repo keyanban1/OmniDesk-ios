@@ -8,6 +8,7 @@
 import Combine
 import Foundation
 import SwiftUI
+import UIKit
 
 @MainActor
 final class DockerPilotStore: ObservableObject {
@@ -78,6 +79,17 @@ final class DockerPilotStore: ObservableObject {
                     await self?.handleTailscaleStatusUpdate(newStatus)
                 }
             }
+
+        // Docker Log Center is strictly in-memory per session; explicitly wipe on app termination.
+        NotificationCenter.default.addObserver(
+            forName: UIApplication.willTerminateNotification,
+            object: nil,
+            queue: .main
+        ) { [weak self] _ in
+            Task { @MainActor [weak self] in
+                self?.clearOperationLogs()
+            }
+        }
     }
 
     private func handleTailscaleStatusUpdate(_ newStatus: TsStatus) async {
@@ -440,11 +452,20 @@ final class DockerPilotStore: ObservableObject {
         action: String,
         service: String = ""
     ) async {
+        struct StreamEvent: Decodable {
+            let type: String
+            let ok: Bool?
+            let text: String?
+            let message: String?
+            let error: String?
+        }
+
         let key = service.isEmpty ? project.projectName : "\(project.projectName)/\(service)"
         let opTitle = "Compose \(composeActionDisplayName(action)) · \(key)"
         busyComposeKey = key
         defer { busyComposeKey = nil }
 
+        let logId = beginStreamingOperationLog(title: opTitle)
         let req = DockerComposeActionRequest(
             projectName: project.projectName,
             workingDir: project.workingDir,
@@ -452,21 +473,48 @@ final class DockerPilotStore: ObservableObject {
             action: action,
             service: service
         )
+
+        var finalMessage = "Compose \(composeActionDisplayName(action)) 执行完成 (\(key))"
+        var streamError: String? = nil
+
         do {
             try BridgeClient.shared.ensureRunning()
-            let res: DockerComposeActionResult = try await BridgeClient.shared.requestEncodableJSON(
-                method: "POST",
-                path: "/_bridge/docker/compose/action",
+            try await BridgeClient.shared.streamNDJSONLines(
+                path: "/_bridge/docker/compose/action-stream",
                 body: req,
                 timeoutSeconds: (action == "pull_up" || action == "pull") ? 320 : 180
-            )
-            let logText = res.output.isEmpty ? (res.message.isEmpty ? "执行完成" : res.message) : res.output
-            recordOperationLog(title: opTitle, success: true, output: logText)
-            flashNotice(res.message.isEmpty ? "Compose \(action) 执行完成" : res.message)
+            ) { [weak self] rawLine in
+                guard let self, let data = rawLine.data(using: .utf8),
+                      let evt = try? JSONDecoder().decode(StreamEvent.self, from: data) else {
+                    return
+                }
+                switch evt.type {
+                case "line":
+                    if let text = evt.text, !text.isEmpty {
+                        self.appendStreamingOperationLog(id: logId, line: text)
+                    }
+                case "done":
+                    if let m = evt.message, !m.isEmpty { finalMessage = m }
+                case "error":
+                    streamError = evt.error ?? evt.message ?? "Compose \(action) 执行失败"
+                default:
+                    break
+                }
+            }
+
+            if let errMsg = streamError {
+                finishStreamingOperationLog(id: logId, success: false, finalLine: nil)
+                AppLogger.shared.error("docker", "Compose \(action) failed: \(errMsg)")
+                errorMessage = errMsg
+                return
+            }
+
+            finishStreamingOperationLog(id: logId, success: true, finalLine: nil)
+            flashNotice(finalMessage)
             await refreshOverview()
         } catch {
             AppLogger.shared.error("docker", "Compose \(action) failed: \(error.localizedDescription)")
-            recordOperationLog(title: opTitle, success: false, output: error.localizedDescription)
+            finishStreamingOperationLog(id: logId, success: false, finalLine: "✗ \(error.localizedDescription)")
             errorMessage = error.localizedDescription
         }
     }
@@ -499,12 +547,15 @@ final class DockerPilotStore: ObservableObject {
             envContent: envContent,
             includeEnv: includeEnv
         )
-        return try await BridgeClient.shared.requestEncodableJSON(
+        let res: DockerComposeValidateResult = try await BridgeClient.shared.requestEncodableJSON(
             method: "POST",
             path: "/_bridge/docker/compose/validate",
             body: req,
             timeoutSeconds: 30
         )
+        let logText = res.output.isEmpty ? res.message : res.output
+        recordOperationLog(title: "校验 Compose · \(project.projectName)", success: res.valid, output: logText)
+        return res
     }
 
     func saveComposeFile(
@@ -534,6 +585,9 @@ final class DockerPilotStore: ObservableObject {
             body: req,
             timeoutSeconds: 260
         )
+        let opTitle = applyUpdate ? "保存并更新 Compose · \(project.projectName)" : "保存 Compose · \(project.projectName)"
+        let logText = res.output.isEmpty ? res.message : res.output
+        recordOperationLog(title: opTitle, success: res.ok, output: logText)
         flashNotice(res.message)
         if res.saved || res.applied {
             await refreshOverview()
@@ -806,6 +860,8 @@ final class DockerPilotStore: ObservableObject {
             path: "/_bridge/docker/images/\(escaped)/retag",
             body: body
         )
+        let retagLog = "原 Tag: \(oldRef.isEmpty ? id : oldRef)\n新 Tag: \(res.newRef)\n删除原 Tag: \(res.deletedOld ? "是" : "否")" + (res.warning.isEmpty ? "" : "\n警告: \(res.warning)")
+        recordOperationLog(title: "修改镜像 Tag · \(res.newRef)", success: res.ok, output: retagLog)
         if !res.warning.isEmpty {
             flashNotice(res.warning)
         } else if res.deletedOld {
