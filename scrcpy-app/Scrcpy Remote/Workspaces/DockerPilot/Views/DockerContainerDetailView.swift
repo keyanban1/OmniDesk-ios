@@ -21,7 +21,18 @@ struct DockerContainerDetailView: View {
     @State private var revealSecrets: Bool = false
     @State private var showExecSheet: Bool = false
     @State private var showDeleteConfirm: Bool = false
+    @State private var showComposeDownConfirm: Bool = false
+    @State private var editingComposeProject: DockerComposeProjectSummary? = nil
+    @State private var activeContainerId: String? = nil
     @State private var isActing: Bool = false
+
+    private var effectiveContainerId: String {
+        activeContainerId ?? container.id
+    }
+
+    private var effectiveContainer: DockerContainerSummary {
+        store.containers.first(where: { $0.id == effectiveContainerId }) ?? container
+    }
 
     private var currentState: String {
         detail?.state ?? container.state
@@ -35,10 +46,89 @@ struct DockerContainerDetailView: View {
         detail?.paused ?? container.isPaused
     }
 
+    private var resolvedComposeProjectName: String {
+        let fromSummary = container.composeProject.trimmingCharacters(in: .whitespacesAndNewlines)
+        if !fromSummary.isEmpty { return fromSummary }
+        return (detail?.labels["com.docker.compose.project"] ?? "").trimmingCharacters(in: .whitespacesAndNewlines)
+    }
+
+    private var resolvedComposeServiceName: String {
+        let fromSummary = container.composeService.trimmingCharacters(in: .whitespacesAndNewlines)
+        if !fromSummary.isEmpty { return fromSummary }
+        return (detail?.labels["com.docker.compose.service"] ?? "").trimmingCharacters(in: .whitespacesAndNewlines)
+    }
+
+    private var resolvedComposeProject: DockerComposeProjectSummary? {
+        let projectName = resolvedComposeProjectName
+        guard !projectName.isEmpty else { return nil }
+
+        if let matched = store.composeProjects.first(where: {
+            $0.projectName.caseInsensitiveCompare(projectName) == .orderedSame
+        }) {
+            if matched.canControl || (!matched.workingDir.isEmpty || !matched.composeFile.isEmpty) {
+                return matched
+            }
+        }
+
+        let labels = detail?.labels ?? [:]
+        let workingDir = (labels["com.docker.compose.project.working_dir"] ?? "")
+            .trimmingCharacters(in: .whitespacesAndNewlines)
+        let rawConfigFiles = (labels["com.docker.compose.project.config_files"] ?? "")
+            .trimmingCharacters(in: .whitespacesAndNewlines)
+        let composeFile = rawConfigFiles
+            .split(separator: ",")
+            .map { $0.trimmingCharacters(in: .whitespacesAndNewlines) }
+            .first(where: { !$0.isEmpty }) ?? ""
+        let canControl = (store.activeHost?.mode == .sshSocket) && (!workingDir.isEmpty || !composeFile.isEmpty)
+        return DockerComposeProjectSummary(
+            projectName: projectName,
+            workingDir: workingDir,
+            composeFile: composeFile,
+            canControl: canControl
+        )
+    }
+
+    private var isComposeBusy: Bool {
+        guard let key = store.busyComposeKey, !resolvedComposeProjectName.isEmpty else { return false }
+        return key == resolvedComposeProjectName || key.hasPrefix("\(resolvedComposeProjectName)/")
+    }
+
     var body: some View {
         ScrollView {
             LazyVStack(spacing: 14) {
+                if let notice = store.actionNotice {
+                    HStack(spacing: 8) {
+                        Image(systemName: "checkmark.circle.fill")
+                            .foregroundStyle(Color.green)
+                        Text(notice)
+                            .font(.caption.weight(.medium))
+                            .foregroundStyle(Color.primary)
+                        Spacer()
+                    }
+                    .padding(.horizontal, 14)
+                    .padding(.vertical, 10)
+                    .background(Color.green.opacity(0.12), in: RoundedRectangle(cornerRadius: 12, style: .continuous))
+                }
+
+                if let storeErr = store.errorMessage, !storeErr.isEmpty {
+                    HStack(spacing: 8) {
+                        Image(systemName: "exclamationmark.triangle.fill")
+                            .foregroundStyle(Color.red)
+                        Text(storeErr)
+                            .font(.caption)
+                            .foregroundStyle(Color.secondary)
+                        Spacer()
+                    }
+                    .padding(.horizontal, 14)
+                    .padding(.vertical, 10)
+                    .background(Color.red.opacity(0.1), in: RoundedRectangle(cornerRadius: 12, style: .continuous))
+                }
+
                 headerAndActionsCard
+
+                if let composeProj = resolvedComposeProject {
+                    composeControlCard(project: composeProj, serviceName: resolvedComposeServiceName)
+                }
 
                 if isRunning {
                     liveStatsCard
@@ -99,7 +189,7 @@ struct DockerContainerDetailView: View {
                 try? await Task.sleep(nanoseconds: 3_000_000_000)
                 if Task.isCancelled { break }
                 if isRunning {
-                    if let fresh = try? await store.fetchContainerStats(id: container.id) {
+                    if let fresh = try? await store.fetchContainerStats(id: effectiveContainerId) {
                         stats = fresh
                     }
                 }
@@ -107,17 +197,35 @@ struct DockerContainerDetailView: View {
         }
         .sheet(isPresented: $showExecSheet) {
             NavigationStack {
-                DockerExecTerminalView(container: container)
+                DockerExecTerminalView(container: effectiveContainer)
             }
+        }
+        .sheet(item: $editingComposeProject) { proj in
+            DockerComposeEditorView(project: proj)
+                .environmentObject(store)
         }
         .confirmationDialog("永久删除容器 \(container.name)？", isPresented: $showDeleteConfirm, titleVisibility: .visible) {
             Button("强制删除", role: .destructive) {
                 Task {
-                    await store.performContainerAction(id: container.id, action: "remove", force: true)
+                    await store.performContainerAction(id: effectiveContainerId, action: "remove", force: true)
                     dismiss()
                 }
             }
             Button("取消", role: .cancel) {}
+        }
+        .confirmationDialog(
+            "确认对项目栈「\(resolvedComposeProjectName)」执行 docker compose down？",
+            isPresented: $showComposeDownConfirm,
+            titleVisibility: .visible
+        ) {
+            Button("执行 docker compose down", role: .destructive) {
+                if let proj = resolvedComposeProject {
+                    Task { await runComposeOperation(project: proj, action: "down", service: "") }
+                }
+            }
+            Button("取消", role: .cancel) {}
+        } message: {
+            Text("该操作会停止并移除该项目栈下的全部容器与默认网络（不会删除命名数据卷）。")
         }
     }
 
@@ -135,7 +243,7 @@ struct DockerContainerDetailView: View {
                     Text(detail?.image ?? container.image)
                         .font(.caption.monospaced())
                         .foregroundStyle(Color.secondary)
-                    Text("ID: \(container.shortId)")
+                    Text("ID: \(detail?.shortId ?? effectiveContainer.shortId)")
                         .font(.caption2.monospaced())
                         .foregroundStyle(Color.secondary)
                 }
@@ -167,7 +275,7 @@ struct DockerContainerDetailView: View {
             // Logs & Exec Terminal Launchers
             HStack(spacing: 10) {
                 NavigationLink {
-                    DockerContainerLogsView(container: container, isModal: false)
+                    DockerContainerLogsView(container: effectiveContainer, isModal: false)
                 } label: {
                     Label("实时日志", systemImage: "doc.text.magnifyingglass")
                         .font(.subheadline.weight(.semibold))
@@ -208,7 +316,104 @@ struct DockerContainerDetailView: View {
             .background(tint.opacity(0.12), in: RoundedRectangle(cornerRadius: 10, style: .continuous))
         }
         .buttonStyle(.plain)
-        .disabled(isActing)
+        .disabled(isActing || isComposeBusy)
+    }
+
+    // MARK: - Docker Compose Controls
+
+    private func composeControlCard(project: DockerComposeProjectSummary, serviceName: String) -> some View {
+        VStack(alignment: .leading, spacing: 11) {
+            HStack(spacing: 8) {
+                Label("Docker Compose 编排", systemImage: "square.stack.3d.down.right.fill")
+                    .font(.subheadline.bold())
+                    .foregroundStyle(Color.cyan)
+                Spacer()
+                if isComposeBusy {
+                    ProgressView().controlSize(.small)
+                } else if project.canControl && !project.composeFile.isEmpty {
+                    Button {
+                        editingComposeProject = project
+                    } label: {
+                        Label("编辑文件", systemImage: "pencil.and.outline")
+                            .font(.caption2.weight(.semibold))
+                    }
+                    .buttonStyle(.bordered)
+                    .controlSize(.mini)
+                }
+            }
+
+            HStack(spacing: 8) {
+                Text("项目: \(project.projectName)")
+                    .font(.caption2.weight(.semibold).monospaced())
+                    .foregroundStyle(Color.cyan)
+                    .padding(.horizontal, 8)
+                    .padding(.vertical, 3)
+                    .background(Color.cyan.opacity(0.14), in: Capsule())
+
+                if !serviceName.isEmpty {
+                    Text("服务: \(serviceName)")
+                        .font(.caption2.weight(.semibold).monospaced())
+                        .foregroundStyle(Color.primary)
+                        .padding(.horizontal, 8)
+                        .padding(.vertical, 3)
+                        .background(AppTheme.cardElevated, in: Capsule())
+                }
+            }
+
+            if !project.workingDir.isEmpty {
+                Text(project.workingDir)
+                    .font(.caption2.monospaced())
+                    .foregroundStyle(Color.secondary)
+                    .lineLimit(1)
+            }
+
+            if project.canControl {
+                if !serviceName.isEmpty {
+                    VStack(alignment: .leading, spacing: 6) {
+                        Text("当前服务 (\(serviceName))")
+                            .font(.caption2.weight(.semibold))
+                            .foregroundStyle(Color.secondary)
+                        HStack(spacing: 8) {
+                            actionButton("up -d", icon: "play.fill", tint: .green) {
+                                await runComposeOperation(project: project, action: "up", service: serviceName)
+                            }
+                            actionButton("restart", icon: "arrow.clockwise", tint: .cyan) {
+                                await runComposeOperation(project: project, action: "restart", service: serviceName)
+                            }
+                            actionButton("pull", icon: "arrow.down.circle", tint: .blue) {
+                                await runComposeOperation(project: project, action: "pull", service: serviceName)
+                            }
+                        }
+                    }
+                }
+
+                VStack(alignment: .leading, spacing: 6) {
+                    Text("整栈操作 (\(project.projectName))")
+                        .font(.caption2.weight(.semibold))
+                        .foregroundStyle(Color.secondary)
+                    HStack(spacing: 8) {
+                        actionButton("整栈 up -d", icon: "play.rectangle.on.rectangle.fill", tint: .green) {
+                            await runComposeOperation(project: project, action: "up", service: "")
+                        }
+                        actionButton("整栈 restart", icon: "arrow.triangle.2.circlepath", tint: .cyan) {
+                            await runComposeOperation(project: project, action: "restart", service: "")
+                        }
+                        actionButton("整栈 down", icon: "stop.circle.fill", tint: .red) {
+                            showComposeDownConfirm = true
+                        }
+                    }
+                }
+            } else {
+                Text(
+                    store.activeHost?.mode != .sshSocket
+                        ? "当前为远程 API 模式，Compose 编排命令需要宿主机使用「SSH 隧道 (docker.sock)」模式。"
+                        : "未读取到该容器的 Compose 工作目录标签，无法直接执行 compose 命令。"
+                )
+                .font(.caption2)
+                .foregroundStyle(Color.secondary)
+            }
+        }
+        .pveCard()
     }
 
     // MARK: - Live Resource Stats
@@ -495,24 +700,56 @@ struct DockerContainerDetailView: View {
 
     private func runAction(_ action: String) async {
         isActing = true
-        await store.performContainerAction(id: container.id, action: action)
+        await store.performContainerAction(id: effectiveContainerId, action: action)
         await reloadAll()
         isActing = false
+    }
+
+    private func runComposeOperation(project: DockerComposeProjectSummary, action: String, service: String) async {
+        isActing = true
+        defer { isActing = false }
+        await store.runComposeAction(project: project, action: action, service: service)
+
+        if action == "down" {
+            let stillExists = store.containers.contains {
+                $0.id == effectiveContainerId ||
+                (!resolvedComposeServiceName.isEmpty
+                    && $0.composeProject.caseInsensitiveCompare(project.projectName) == .orderedSame
+                    && $0.composeService.caseInsensitiveCompare(resolvedComposeServiceName) == .orderedSame)
+            }
+            if !stillExists {
+                dismiss()
+                return
+            }
+        }
+
+        // `compose up -d` may recreate the container with a new container ID; re-bind by (project, service).
+        if !store.containers.contains(where: { $0.id == effectiveContainerId }),
+           !resolvedComposeServiceName.isEmpty,
+           let recreated = store.containers.first(where: {
+               $0.composeProject.caseInsensitiveCompare(project.projectName) == .orderedSame
+                   && $0.composeService.caseInsensitiveCompare(resolvedComposeServiceName) == .orderedSame
+           }) {
+            activeContainerId = recreated.id
+        }
+        await reloadAll()
     }
 
     private func reloadAll() async {
         isLoading = true
         defer { isLoading = false }
         do {
-            let d = try await store.inspectContainer(id: container.id)
+            let targetId = effectiveContainerId
+            let d = try await store.inspectContainer(id: targetId)
             detail = d
             detailError = nil
             if d.running {
-                stats = try? await store.fetchContainerStats(id: container.id)
+                stats = try? await store.fetchContainerStats(id: targetId)
             } else {
                 stats = nil
             }
         } catch {
+            if DockerPilotStore.isCancellationError(error) { return }
             detailError = error.localizedDescription
         }
     }

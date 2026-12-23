@@ -354,6 +354,8 @@ struct DockerDashboardView: View {
                     if idx > 0 { Divider() }
                     let allRunning = stack.runningCount == stack.totalCount && stack.totalCount > 0
                     let isBusy = store.busyComposeKey == stack.projectName
+                        || (store.busyComposeKey?.hasPrefix("\(stack.projectName)/") == true)
+                    let stackServices = resolvedServices(for: stack)
                     HStack(spacing: 10) {
                         Button {
                             store.composeFilter = .project(stack.projectName)
@@ -415,6 +417,52 @@ struct DockerDashboardView: View {
                                     Button {
                                         Task { await store.runComposeAction(project: stack, action: "restart") }
                                     } label: { Label("重启整栈 (restart)", systemImage: "arrow.clockwise") }
+
+                                    if !stackServices.isEmpty {
+                                        Divider()
+                                        Menu {
+                                            ForEach(stackServices) { svc in
+                                                Button {
+                                                    Task {
+                                                        await store.runComposeAction(
+                                                            project: stack,
+                                                            action: "up",
+                                                            service: svc.serviceName
+                                                        )
+                                                    }
+                                                } label: {
+                                                    Label(
+                                                        composeServiceMenuLabel(svc),
+                                                        systemImage: svc.isRunning ? "checkmark.circle.fill" : (svc.isNotCreated ? "plus.circle" : "play.circle")
+                                                    )
+                                                }
+                                            }
+                                        } label: {
+                                            Label("单实例启动 (up -d)", systemImage: "play.square")
+                                        }
+
+                                        Menu {
+                                            ForEach(stackServices) { svc in
+                                                Button {
+                                                    Task {
+                                                        await store.runComposeAction(
+                                                            project: stack,
+                                                            action: "restart",
+                                                            service: svc.serviceName
+                                                        )
+                                                    }
+                                                } label: {
+                                                    Label(
+                                                        composeServiceMenuLabel(svc),
+                                                        systemImage: "arrow.clockwise.circle"
+                                                    )
+                                                }
+                                            }
+                                        } label: {
+                                            Label("单实例重启 (restart)", systemImage: "arrow.clockwise.square")
+                                        }
+                                    }
+
                                     Divider()
                                     Button(role: .destructive) {
                                         Task { await store.runComposeAction(project: stack, action: "down") }
@@ -433,5 +481,43 @@ struct DockerDashboardView: View {
             }
         }
         .pveCard()
+    }
+
+    private func resolvedServices(for stack: DockerComposeProjectSummary) -> [DockerComposeServiceSummary] {
+        var result = stack.services.filter { !$0.serviceName.trimmingCharacters(in: .whitespacesAndNewlines).isEmpty }
+        var seen = Set(result.map { $0.serviceName.lowercased() })
+        for c in store.containers where c.composeProject.caseInsensitiveCompare(stack.projectName) == .orderedSame {
+            let svcName = c.composeService.trimmingCharacters(in: .whitespacesAndNewlines)
+            guard !svcName.isEmpty, !seen.contains(svcName.lowercased()) else { continue }
+            seen.insert(svcName.lowercased())
+            result.append(
+                DockerComposeServiceSummary(
+                    serviceName: svcName,
+                    image: c.image,
+                    containerName: c.name,
+                    containerId: c.id,
+                    state: c.state,
+                    status: c.status,
+                    health: c.health
+                )
+            )
+        }
+        return result.sorted { $0.serviceName.localizedCaseInsensitiveCompare($1.serviceName) == .orderedAscending }
+    }
+
+    private func composeServiceMenuLabel(_ svc: DockerComposeServiceSummary) -> String {
+        let stateText: String
+        if svc.isRunning {
+            stateText = "运行中"
+        } else if svc.isNotCreated {
+            stateText = "未创建"
+        } else {
+            stateText = "已停止"
+        }
+        let cname = svc.containerName.trimmingCharacters(in: .whitespacesAndNewlines)
+        if !cname.isEmpty && cname.caseInsensitiveCompare(svc.serviceName) != .orderedSame {
+            return "\(svc.serviceName) (\(cname)) · \(stateText)"
+        }
+        return "\(svc.serviceName) · \(stateText)"
     }
 }

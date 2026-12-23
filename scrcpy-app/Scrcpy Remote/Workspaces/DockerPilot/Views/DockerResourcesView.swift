@@ -280,6 +280,16 @@ struct DockerResourcesView: View {
                             }
                             .font(.caption2.monospaced())
                             .foregroundStyle(Color.secondary)
+
+                            if !img.formattedCreated.isEmpty {
+                                HStack(spacing: 4) {
+                                    Image(systemName: "clock")
+                                        .font(.system(size: 9.5))
+                                    Text("创建于 \(img.formattedCreated)")
+                                }
+                                .font(.caption2.monospacedDigit())
+                                .foregroundStyle(Color.secondary)
+                            }
                         }
                         Spacer()
                         Menu {

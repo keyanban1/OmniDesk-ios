@@ -390,9 +390,25 @@ struct DockerComposeServiceSummary: Codable, Identifiable, Equatable {
         case serviceName, image, containerName, containerId, state, status, health
     }
 
+    init(
+        serviceName: String,
+        image: String = "",
+        containerName: String = "",
+        containerId: String = "",
+        state: String = "not_created",
+        status: String = "",
+        health: String = "none"
+    ) {
+        self.serviceName = serviceName
+        self.image = image
+        self.containerName = containerName
+        self.containerId = containerId
+        self.state = state
+        self.status = status
+        self.health = health
+    }
+
     init(from decoder: Decoder) throws {
-        let c = try decoder.container(keyedBy: CodingKeys.self)
-        serviceName = try c.decodeIfPresent(String.self, forKey: .serviceName) ?? ""
         image = try c.decodeIfPresent(String.self, forKey: .image) ?? ""
         containerName = try c.decodeIfPresent(String.self, forKey: .containerName) ?? ""
         containerId = try c.decodeIfPresent(String.self, forKey: .containerId) ?? ""
@@ -420,6 +436,28 @@ struct DockerComposeProjectSummary: Codable, Identifiable, Equatable {
     enum CodingKeys: String, CodingKey {
         case projectName, workingDir, composeFile, canControl
         case totalCount, runningCount, stoppedCount, missingCount, services
+    }
+
+    init(
+        projectName: String,
+        workingDir: String = "",
+        composeFile: String = "",
+        canControl: Bool = false,
+        totalCount: Int = 0,
+        runningCount: Int = 0,
+        stoppedCount: Int = 0,
+        missingCount: Int = 0,
+        services: [DockerComposeServiceSummary] = []
+    ) {
+        self.projectName = projectName
+        self.workingDir = workingDir
+        self.composeFile = composeFile
+        self.canControl = canControl
+        self.totalCount = totalCount
+        self.runningCount = runningCount
+        self.stoppedCount = stoppedCount
+        self.missingCount = missingCount
+        self.services = services
     }
 
     init(from decoder: Decoder) throws {
@@ -969,6 +1007,18 @@ struct DockerImageSummary: Codable, Identifiable, Equatable {
 
     var primaryTag: String {
         repoTags.first ?? "<none>:<none>"
+    }
+
+    private static let createdDateFormatter: DateFormatter = {
+        let fmt = DateFormatter()
+        fmt.dateFormat = "yyyy-MM-dd HH:mm"
+        return fmt
+    }()
+
+    var formattedCreated: String {
+        guard created > 0 else { return "" }
+        let date = Date(timeIntervalSince1970: TimeInterval(created))
+        return Self.createdDateFormatter.string(from: date)
     }
 }
 
