@@ -334,27 +334,134 @@ struct DockerContainersView: View {
         }
     }
 
+    private var scopeMatchedContainers: [DockerContainerSummary] {
+        store.containers.filter { c in
+            switch store.composeFilter {
+            case .all:
+                return true
+            case .composeOnly:
+                return !c.composeProject.isEmpty
+            case .excludeCompose:
+                return c.composeProject.isEmpty
+            case .project(let targetName):
+                return c.composeProject.lowercased() == targetName.lowercased()
+            }
+        }
+    }
+
+    private func count(for statusFilter: StatusFilter) -> Int {
+        switch statusFilter {
+        case .all: return scopeMatchedContainers.count
+        case .running: return scopeMatchedContainers.filter(\.isRunning).count
+        case .stopped: return scopeMatchedContainers.filter { !$0.isRunning }.count
+        case .issue: return scopeMatchedContainers.filter(\.isProblematic).count
+        }
+    }
+
+    private func color(for statusFilter: StatusFilter) -> Color {
+        switch statusFilter {
+        case .all: return .cyan
+        case .running: return .green
+        case .stopped: return .secondary
+        case .issue: return .red
+        }
+    }
+
+    private func icon(for statusFilter: StatusFilter) -> String {
+        switch statusFilter {
+        case .all: return "shippingbox.fill"
+        case .running: return "play.circle.fill"
+        case .stopped: return "stop.circle.fill"
+        case .issue: return "exclamationmark.octagon.fill"
+        }
+    }
+
+    private func splitImageDisplay(_ raw: String) -> (repo: String, tag: String) {
+        let trimmed = raw.trimmingCharacters(in: .whitespacesAndNewlines)
+        guard !trimmed.isEmpty else { return ("<none>", "") }
+        if trimmed.hasPrefix("sha256:") {
+            return (String(trimmed.prefix(19)), "digest")
+        }
+        let lastSlash = trimmed.lastIndex(of: "/")
+        let lastColon = trimmed.lastIndex(of: ":")
+        if let colon = lastColon, lastSlash == nil || colon > lastSlash! {
+            let repo = String(trimmed[..<colon])
+            let tag = String(trimmed[trimmed.index(after: colon)...])
+            return (repo, tag)
+        }
+        return (trimmed, "")
+    }
+
+    private func accentColor(for c: DockerContainerSummary) -> Color {
+        if c.isProblematic { return .red }
+        if c.isRunning { return .green }
+        if c.isPaused { return .orange }
+        return .secondary
+    }
+
+    private func statusIcon(for c: DockerContainerSummary) -> String {
+        if c.isProblematic { return "exclamationmark.triangle.fill" }
+        if c.isRunning { return "shippingbox.fill" }
+        if c.isPaused { return "pause.circle.fill" }
+        return "shippingbox"
+    }
+
     private func composeSectionHeader(_ block: ComposeGroupBlock) -> some View {
         let total = block.containers.count + block.unstartedServices.count
+        let running = block.containers.filter(\.isRunning).count
+        let isComposeBlock = block.project != nil || block.title.hasPrefix("Compose ·")
+
         return HStack(spacing: 8) {
-            Text(block.title)
-                .font(.caption.weight(.bold))
-                .foregroundStyle(Color.secondary)
-            if !block.unstartedServices.isEmpty {
-                Text("\(block.unstartedServices.count) 未创建")
-                    .font(.system(size: 9.5, weight: .bold))
-                    .foregroundStyle(Color.secondary)
-                    .padding(.horizontal, 6)
-                    .padding(.vertical, 1.5)
-                    .background(Color.secondary.opacity(0.14), in: Capsule())
+            ZStack {
+                RoundedRectangle(cornerRadius: 8, style: .continuous)
+                    .fill((isComposeBlock ? Color.cyan : Color.indigo).opacity(0.16))
+                    .frame(width: 26, height: 26)
+                Image(systemName: isComposeBlock ? "square.stack.3d.down.right.fill" : "cube.fill")
+                    .font(.system(size: 12, weight: .semibold))
+                    .foregroundStyle(isComposeBlock ? Color.cyan : Color.indigo)
             }
+
+            VStack(alignment: .leading, spacing: 1) {
+                HStack(spacing: 6) {
+                    Text(block.title)
+                        .font(.caption.weight(.bold))
+                        .foregroundStyle(Color.primary)
+                        .lineLimit(1)
+
+                    Text("\(running)/\(total)")
+                        .font(.system(size: 10, weight: .bold, design: .rounded).monospacedDigit())
+                        .foregroundStyle(running == total && total > 0 ? Color.green : Color.secondary)
+                        .padding(.horizontal, 6)
+                        .padding(.vertical, 1.5)
+                        .background(
+                            (running == total && total > 0 ? Color.green : Color.secondary).opacity(0.14),
+                            in: Capsule()
+                        )
+
+                    if !block.unstartedServices.isEmpty {
+                        Text("\(block.unstartedServices.count) 未创建")
+                            .font(.system(size: 9.5, weight: .bold))
+                            .foregroundStyle(Color.orange)
+                            .padding(.horizontal, 6)
+                            .padding(.vertical, 1.5)
+                            .background(Color.orange.opacity(0.14), in: Capsule())
+                    }
+                }
+
+                if let dir = block.project?.workingDir, !dir.isEmpty {
+                    Text(dir)
+                        .font(.system(size: 10, design: .monospaced))
+                        .foregroundStyle(Color.secondary)
+                        .lineLimit(1)
+                }
+            }
+
             Spacer()
-            Text("\(total) 项")
-                .font(.caption2)
-                .foregroundStyle(Color.secondary)
 
             if let proj = block.project, proj.canControl {
-                if store.busyComposeKey == proj.projectName {
+                let busy = store.busyComposeKey == proj.projectName
+                    || (store.busyComposeKey?.hasPrefix("\(proj.projectName)/") == true)
+                if busy {
                     ProgressView().controlSize(.mini)
                 } else {
                     Menu {
@@ -368,8 +475,8 @@ struct DockerContainersView: View {
                             Task { await store.runComposeAction(project: proj, action: "up") }
                         } label: { Label("整栈启动 (up -d)", systemImage: "play.fill") }
                         Button {
-                            Task { await store.runComposeAction(project: proj, action: "pull") }
-                        } label: { Label("拉取更新 (pull)", systemImage: "arrow.down.circle") }
+                            Task { await store.runComposeAction(project: proj, action: "pull_up") }
+                        } label: { Label("拉取并更新 (pull + up -d)", systemImage: "arrow.down.circle.fill") }
                         Button {
                             Task { await store.runComposeAction(project: proj, action: "restart") }
                         } label: { Label("重启整栈 (restart)", systemImage: "arrow.clockwise") }
@@ -378,40 +485,62 @@ struct DockerContainersView: View {
                             Task { await store.runComposeAction(project: proj, action: "down") }
                         } label: { Label("停止并清理 (down)", systemImage: "stop.circle") }
                     } label: {
-                        Label("整栈操作", systemImage: "ellipsis.circle")
-                            .font(.caption2.weight(.semibold))
-                            .foregroundStyle(Color.cyan)
+                        HStack(spacing: 4) {
+                            Image(systemName: "ellipsis.circle.fill")
+                            Text("整栈")
+                        }
+                        .font(.caption2.weight(.semibold))
+                        .foregroundStyle(Color.cyan)
+                        .padding(.horizontal, 9)
+                        .padding(.vertical, 4.5)
+                        .background(Color.cyan.opacity(0.14), in: Capsule())
                     }
                 }
             }
         }
         .padding(.horizontal, 4)
+        .padding(.top, 4)
     }
 
     private var filterHeaderCard: some View {
-        VStack(alignment: .leading, spacing: 10) {
-            HStack(spacing: 6) {
+        VStack(alignment: .leading, spacing: 12) {
+            // 4-column interactive status stat tiles
+            HStack(spacing: 8) {
                 ForEach(StatusFilter.allCases) { item in
                     let active = filter == item
+                    let tint = color(for: item)
+                    let cnt = count(for: item)
                     Button {
-                        filter = item
+                        withAnimation(.easeInOut(duration: 0.16)) {
+                            filter = item
+                        }
                     } label: {
-                        Text(item.rawValue)
-                            .font(.caption.weight(.semibold))
-                            .foregroundStyle(active ? Color.white : Color.primary)
-                            .padding(.horizontal, 11)
-                            .padding(.vertical, 6)
-                            .background(active ? Color.cyan : AppTheme.cardElevated, in: Capsule())
+                        VStack(spacing: 4) {
+                            Image(systemName: icon(for: item))
+                                .font(.system(size: 14, weight: .semibold))
+                                .foregroundStyle(active ? Color.white : tint)
+                            Text("\(cnt)")
+                                .font(.system(size: 16, weight: .bold, design: .rounded).monospacedDigit())
+                                .foregroundStyle(active ? Color.white : Color.primary)
+                            Text(item.rawValue)
+                                .font(.system(size: 10, weight: .semibold))
+                                .foregroundStyle(active ? Color.white.opacity(0.92) : Color.secondary)
+                        }
+                        .frame(maxWidth: .infinity)
+                        .padding(.vertical, 9)
+                        .background(
+                            RoundedRectangle(cornerRadius: 14, style: .continuous)
+                                .fill(active ? tint : AppTheme.cardElevated)
+                        )
+                        .overlay(
+                            RoundedRectangle(cornerRadius: 14, style: .continuous)
+                                .stroke(active ? tint.opacity(0.6) : AppTheme.border, lineWidth: 1)
+                        )
+                        .shadow(color: active ? tint.opacity(0.26) : Color.clear, radius: 6, y: 3)
                     }
                     .buttonStyle(.plain)
                 }
-                Spacer()
-                Text("\(totalVisibleItemsCount)")
-                    .font(.caption.bold().monospacedDigit())
-                    .foregroundStyle(Color.secondary)
             }
-
-            Divider()
 
             // Compose scope filter bar
             HStack(spacing: 8) {
@@ -470,11 +599,15 @@ struct DockerContainersView: View {
                             .font(.system(size: 9, weight: .bold))
                             .foregroundStyle(Color.secondary)
                     }
-                    .padding(.horizontal, 10)
-                    .padding(.vertical, 5.5)
+                    .padding(.horizontal, 11)
+                    .padding(.vertical, 6)
                     .background(
                         store.composeFilter == .all ? AppTheme.cardElevated : Color.cyan.opacity(0.14),
                         in: Capsule()
+                    )
+                    .overlay(
+                        Capsule()
+                            .stroke(store.composeFilter == .all ? AppTheme.border : Color.cyan.opacity(0.35), lineWidth: 1)
                     )
                 }
 
@@ -482,17 +615,23 @@ struct DockerContainersView: View {
 
                 if store.composeFilter != .all {
                     Button {
-                        store.composeFilter = .all
+                        withAnimation(.easeInOut(duration: 0.16)) {
+                            store.composeFilter = .all
+                        }
                     } label: {
-                        Label("显示全部", systemImage: "xmark.circle.fill")
+                        Label("重置", systemImage: "xmark.circle.fill")
                             .font(.caption2.weight(.semibold))
                             .foregroundStyle(Color.secondary)
                     }
                     .buttonStyle(.plain)
                 }
+
+                Text("显示 \(totalVisibleItemsCount) 项")
+                    .font(.caption2.weight(.semibold).monospacedDigit())
+                    .foregroundStyle(Color.secondary)
             }
         }
-        .pveCard()
+        .pveCard(padding: 13, cornerRadius: 20)
     }
 
     private func unstartedComposeServiceCard(
@@ -501,8 +640,19 @@ struct DockerContainersView: View {
     ) -> some View {
         let busyKey = "\(project.projectName)/\(service.serviceName)"
         let isBusy = store.busyComposeKey == busyKey || store.busyComposeKey == project.projectName
-        return HStack(spacing: 10) {
-            VStack(alignment: .leading, spacing: 3) {
+        let imgParts = splitImageDisplay(service.image)
+
+        return HStack(spacing: 12) {
+            ZStack {
+                RoundedRectangle(cornerRadius: 12, style: .continuous)
+                    .fill(Color.secondary.opacity(0.12))
+                    .frame(width: 40, height: 40)
+                Image(systemName: "cube.transparent")
+                    .font(.system(size: 17, weight: .semibold))
+                    .foregroundStyle(Color.secondary)
+            }
+
+            VStack(alignment: .leading, spacing: 4) {
                 HStack(spacing: 6) {
                     Text(service.containerName.isEmpty ? service.serviceName : service.containerName)
                         .font(.subheadline.bold())
@@ -510,29 +660,41 @@ struct DockerContainersView: View {
                         .lineLimit(1)
                     HStack(spacing: 4) {
                         Circle()
-                            .fill(Color.secondary)
-                            .frame(width: 6, height: 6)
+                            .fill(Color.orange)
+                            .frame(width: 5.5, height: 5.5)
                         Text("未创建")
-                            .font(.caption2.bold())
-                            .foregroundStyle(Color.secondary)
+                            .font(.system(size: 10, weight: .bold))
+                            .foregroundStyle(Color.orange)
                     }
                     .padding(.horizontal, 7)
-                    .padding(.vertical, 2.5)
-                    .background(Color.secondary.opacity(0.14), in: Capsule())
+                    .padding(.vertical, 2)
+                    .background(Color.orange.opacity(0.14), in: Capsule())
                 }
+
                 if !service.image.isEmpty {
-                    Text(service.image)
-                        .font(.caption.monospaced())
-                        .foregroundStyle(Color.secondary)
-                        .lineLimit(1)
+                    HStack(spacing: 5) {
+                        Text(imgParts.repo)
+                            .font(.caption2.monospaced())
+                            .foregroundStyle(Color.secondary)
+                            .lineLimit(1)
+                        if !imgParts.tag.isEmpty {
+                            Text(":\(imgParts.tag)")
+                                .font(.system(size: 9.5, weight: .semibold, design: .monospaced))
+                                .foregroundStyle(Color.cyan)
+                                .padding(.horizontal, 5)
+                                .padding(.vertical, 1)
+                                .background(Color.cyan.opacity(0.12), in: Capsule())
+                        }
+                    }
                 }
-                Text("Compose 服务：\(service.serviceName) · \(project.workingDir)")
+
+                Text("服务 \(service.serviceName) · \(project.projectName)")
                     .font(.caption2)
                     .foregroundStyle(Color.secondary)
                     .lineLimit(1)
             }
 
-            Spacer()
+            Spacer(minLength: 6)
 
             if project.canControl {
                 Button {
@@ -557,100 +719,213 @@ struct DockerContainersView: View {
                 .disabled(isBusy)
             }
         }
-        .pveCard()
-        .opacity(0.92)
+        .padding(14)
+        .background(AppTheme.card.opacity(0.85), in: RoundedRectangle(cornerRadius: 18, style: .continuous))
+        .overlay(
+            RoundedRectangle(cornerRadius: 18, style: .continuous)
+                .stroke(Color.secondary.opacity(0.28), style: StrokeStyle(lineWidth: 1, dash: [5, 4]))
+        )
     }
 
     private func containerCard(_ c: DockerContainerSummary) -> some View {
-        VStack(alignment: .leading, spacing: 10) {
-            HStack(alignment: .top, spacing: 10) {
-                NavigationLink {
-                    DockerContainerDetailView(container: c)
-                } label: {
-                    HStack(alignment: .top, spacing: 10) {
-                        VStack(alignment: .leading, spacing: 3) {
-                            HStack(spacing: 6) {
-                                Text(c.name)
-                                    .font(.subheadline.bold())
-                                    .foregroundStyle(Color.primary)
-                                    .lineLimit(1)
-                                DockerContainerStateBadge(state: c.state, health: c.health)
+        let accent = accentColor(for: c)
+        let imgParts = splitImageDisplay(c.image)
+        let uniquePorts = Array(Set(c.ports.map(\.displayLabel))).sorted()
+
+        return HStack(spacing: 0) {
+            // Left vertical semantic status accent bar
+            Capsule()
+                .fill(accent)
+                .frame(width: 3.5)
+                .padding(.vertical, 12)
+                .padding(.leading, 7)
+
+            VStack(alignment: .leading, spacing: 10) {
+                HStack(alignment: .top, spacing: 10) {
+                    NavigationLink {
+                        DockerContainerDetailView(container: c)
+                    } label: {
+                        HStack(alignment: .top, spacing: 11) {
+                            // Leading status icon tile
+                            ZStack {
+                                RoundedRectangle(cornerRadius: 12, style: .continuous)
+                                    .fill(accent.opacity(0.15))
+                                    .frame(width: 42, height: 42)
+                                Image(systemName: statusIcon(for: c))
+                                    .font(.system(size: 18, weight: .semibold))
+                                    .foregroundStyle(accent)
                             }
-                            Text(c.image)
-                                .font(.caption.monospaced())
-                                .foregroundStyle(Color.secondary)
-                                .lineLimit(1)
-                            Text(c.status)
-                                .font(.caption2)
-                                .foregroundStyle(Color.secondary)
-                                .lineLimit(1)
+
+                            VStack(alignment: .leading, spacing: 4) {
+                                HStack(spacing: 6) {
+                                    Text(c.name)
+                                        .font(.subheadline.bold())
+                                        .foregroundStyle(Color.primary)
+                                        .lineLimit(1)
+                                    DockerContainerStateBadge(state: c.state, health: c.health)
+                                }
+
+                                // Split repo + tag pill
+                                HStack(spacing: 5) {
+                                    Text(imgParts.repo)
+                                        .font(.caption.monospaced())
+                                        .foregroundStyle(Color.secondary)
+                                        .lineLimit(1)
+                                    if !imgParts.tag.isEmpty {
+                                        Text(":\(imgParts.tag)")
+                                            .font(.system(size: 9.5, weight: .bold, design: .monospaced))
+                                            .foregroundStyle(Color.cyan)
+                                            .padding(.horizontal, 5.5)
+                                            .padding(.vertical, 1.5)
+                                            .background(Color.cyan.opacity(0.14), in: Capsule())
+                                            .lineLimit(1)
+                                    }
+                                }
+
+                                HStack(spacing: 6) {
+                                    Image(systemName: "clock")
+                                        .font(.system(size: 9.5))
+                                        .foregroundStyle(c.isRunning ? Color.green : Color.secondary)
+                                    Text(c.status)
+                                        .font(.caption2)
+                                        .foregroundStyle(Color.secondary)
+                                        .lineLimit(1)
+                                }
+                            }
+                            Spacer(minLength: 4)
                         }
-                        Spacer()
+                        .contentShape(Rectangle())
                     }
-                    .contentShape(Rectangle())
+                    .buttonStyle(.plain)
+
+                    Menu {
+                        if c.isRunning {
+                            Button {
+                                Task { await store.performContainerAction(id: c.id, action: "restart") }
+                            } label: { Label("重启", systemImage: "arrow.clockwise") }
+                            Button {
+                                Task { await store.performContainerAction(id: c.id, action: "stop") }
+                            } label: { Label("停止", systemImage: "stop.fill") }
+                            Button {
+                                Task { await store.performContainerAction(id: c.id, action: "pause") }
+                            } label: { Label("暂停", systemImage: "pause.fill") }
+                        } else if c.isPaused {
+                            Button {
+                                Task { await store.performContainerAction(id: c.id, action: "unpause") }
+                            } label: { Label("恢复运行", systemImage: "play.fill") }
+                        } else {
+                            Button {
+                                Task { await store.performContainerAction(id: c.id, action: "start") }
+                            } label: { Label("启动", systemImage: "play.fill") }
+                        }
+
+                        Divider()
+
+                        Button {
+                            logsSheetContainer = c
+                        } label: { Label("实时日志", systemImage: "doc.text.magnifyingglass") }
+
+                        if c.isRunning {
+                            Button {
+                                execSheetContainer = c
+                            } label: { Label("交互终端 (exec)", systemImage: "terminal.fill") }
+                        }
+
+                        Divider()
+
+                        Button(role: .destructive) {
+                            containerToDelete = c
+                        } label: { Label("删除容器", systemImage: "trash") }
+                    } label: {
+                        Image(systemName: "ellipsis.circle.fill")
+                            .font(.title3)
+                            .foregroundStyle(Color.secondary.opacity(0.85))
+                            .padding(.top, 2)
+                    }
                 }
-                .buttonStyle(.plain)
 
-                Menu {
-                    if c.isRunning {
-                        Button {
-                            Task { await store.performContainerAction(id: c.id, action: "restart") }
-                        } label: { Label("重启", systemImage: "arrow.clockwise") }
-                        Button {
-                            Task { await store.performContainerAction(id: c.id, action: "stop") }
-                        } label: { Label("停止", systemImage: "stop.fill") }
-                        Button {
-                            Task { await store.performContainerAction(id: c.id, action: "pause") }
-                        } label: { Label("暂停", systemImage: "pause.fill") }
-                    } else if c.isPaused {
-                        Button {
-                            Task { await store.performContainerAction(id: c.id, action: "unpause") }
-                        } label: { Label("恢复运行", systemImage: "play.fill") }
-                    } else {
-                        Button {
-                            Task { await store.performContainerAction(id: c.id, action: "start") }
-                        } label: { Label("启动", systemImage: "play.fill") }
-                    }
+                // Bottom metadata strip: ports, networks & quick action pills
+                HStack(spacing: 6) {
+                    ScrollView(.horizontal, showsIndicators: false) {
+                        HStack(spacing: 5) {
+                            if !groupByCompose && !c.composeProject.isEmpty {
+                                HStack(spacing: 3) {
+                                    Image(systemName: "square.stack.3d.down.right.fill")
+                                        .font(.system(size: 8.5))
+                                    Text(c.composeProject)
+                                }
+                                .font(.system(size: 10, weight: .semibold))
+                                .foregroundStyle(Color.indigo)
+                                .padding(.horizontal, 7)
+                                .padding(.vertical, 3)
+                                .background(Color.indigo.opacity(0.13), in: Capsule())
+                            }
 
-                    Divider()
-
-                    Button {
-                        logsSheetContainer = c
-                    } label: { Label("实时日志", systemImage: "doc.text.magnifyingglass") }
-
-                    if c.isRunning {
-                        Button {
-                            execSheetContainer = c
-                        } label: { Label("交互终端 (exec)", systemImage: "terminal.fill") }
-                    }
-
-                    Divider()
-
-                    Button(role: .destructive) {
-                        containerToDelete = c
-                    } label: { Label("删除容器", systemImage: "trash") }
-                } label: {
-                    Image(systemName: "ellipsis.circle.fill")
-                        .font(.title3)
-                        .foregroundStyle(Color.secondary)
-                }
-            }
-
-            if !c.ports.isEmpty {
-                ScrollView(.horizontal, showsIndicators: false) {
-                    HStack(spacing: 6) {
-                        ForEach(Array(Set(c.ports.map(\.displayLabel))).sorted().prefix(5), id: \.self) { portText in
-                            Text(portText)
-                                .font(.system(size: 10, weight: .medium, design: .monospaced))
+                            ForEach(uniquePorts.prefix(4), id: \.self) { portText in
+                                HStack(spacing: 3) {
+                                    Image(systemName: "arrow.left.arrow.right")
+                                        .font(.system(size: 8))
+                                    Text(portText)
+                                }
+                                .font(.system(size: 10, weight: .semibold, design: .monospaced))
                                 .foregroundStyle(Color.cyan)
                                 .padding(.horizontal, 7)
-                                .padding(.vertical, 2.5)
-                                .background(Color.cyan.opacity(0.12), in: Capsule())
+                                .padding(.vertical, 3)
+                                .background(Color.cyan.opacity(0.13), in: Capsule())
+                            }
+
+                            if let net = c.networks.first, !net.isEmpty {
+                                HStack(spacing: 3) {
+                                    Image(systemName: "network")
+                                        .font(.system(size: 8.5))
+                                    Text(c.networks.count > 1 ? "\(net) +\(c.networks.count - 1)" : net)
+                                }
+                                .font(.system(size: 10, weight: .medium))
+                                .foregroundStyle(Color.secondary)
+                                .padding(.horizontal, 7)
+                                .padding(.vertical, 3)
+                                .background(AppTheme.cardElevated, in: Capsule())
+                            }
+                        }
+                    }
+
+                    // Compact quick logs / exec buttons
+                    HStack(spacing: 6) {
+                        Button {
+                            logsSheetContainer = c
+                        } label: {
+                            Image(systemName: "doc.text.magnifyingglass")
+                                .font(.system(size: 11.5, weight: .semibold))
+                                .foregroundStyle(Color.cyan)
+                                .frame(width: 28, height: 26)
+                                .background(Color.cyan.opacity(0.12), in: RoundedRectangle(cornerRadius: 8, style: .continuous))
+                        }
+                        .buttonStyle(.plain)
+                        .accessibilityLabel("查看容器日志")
+
+                        if c.isRunning {
+                            Button {
+                                execSheetContainer = c
+                            } label: {
+                                Image(systemName: "terminal.fill")
+                                    .font(.system(size: 11, weight: .semibold))
+                                    .foregroundStyle(Color.mint)
+                                    .frame(width: 28, height: 26)
+                                    .background(Color.mint.opacity(0.14), in: RoundedRectangle(cornerRadius: 8, style: .continuous))
+                            }
+                            .buttonStyle(.plain)
+                            .accessibilityLabel("打开交互终端")
                         }
                     }
                 }
             }
+            .padding(.horizontal, 12)
+            .padding(.vertical, 13)
         }
-        .pveCard()
+        .background(AppTheme.card, in: RoundedRectangle(cornerRadius: 18, style: .continuous))
+        .overlay(
+            RoundedRectangle(cornerRadius: 18, style: .continuous)
+                .stroke(c.isProblematic ? Color.red.opacity(0.4) : AppTheme.border, lineWidth: 1)
+        )
     }
 }
