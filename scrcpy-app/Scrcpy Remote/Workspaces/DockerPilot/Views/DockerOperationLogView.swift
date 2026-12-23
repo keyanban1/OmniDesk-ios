@@ -22,7 +22,7 @@ struct DockerLogsToolbarButton: View {
             store.openOperationLogs()
         } label: {
             ZStack(alignment: .topTrailing) {
-                Image(systemName: "terminal")
+                Image(systemName: "doc.plaintext")
                 if hasRunningTask {
                     Circle()
                         .fill(Color.green)
@@ -57,7 +57,7 @@ struct DockerOperationNoticeBanner: View {
                 Button {
                     store.openOperationLogs(entry: latest)
                 } label: {
-                    Label("日志中心", systemImage: "terminal")
+                    Label("日志中心", systemImage: "doc.plaintext")
                         .font(.caption2.weight(.semibold))
                         .foregroundStyle(Color.cyan)
                         .padding(.horizontal, 8)
@@ -129,7 +129,7 @@ struct DockerOperationLogsSheet: View {
 
                 if store.operationLogs.isEmpty {
                     VStack(spacing: 12) {
-                        Image(systemName: "terminal")
+                        Image(systemName: "doc.plaintext")
                             .font(.system(size: 38))
                             .foregroundStyle(Color.secondary)
                         Text("暂无 Docker 操作与控制台记录")

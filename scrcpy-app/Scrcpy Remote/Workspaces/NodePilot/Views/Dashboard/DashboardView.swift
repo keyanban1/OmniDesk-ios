@@ -31,16 +31,6 @@ struct DashboardView: View {
             .toolbar {
                 ToolbarItem(placement: .topBarTrailing) {
                     HStack(spacing: 8) {
-                        if !appState.isDemoMode, let server = appState.activeServer {
-                            Button {
-                                openServerInShellPilot(server)
-                            } label: {
-                                Image(systemName: "terminal.fill")
-                                    .font(.subheadline.weight(.semibold))
-                                    .foregroundStyle(Color.mint)
-                            }
-                            .accessibilityLabel("在 ShellPilot 中打开节点 SSH")
-                        }
                         RoutePillButton()
                         Button {
                             Task { await appState.refreshCluster() }
@@ -74,56 +64,6 @@ struct DashboardView: View {
             } message: {
                 Text("请输入 \(appState.pendingTfaUsername ?? "") 的 TOTP 验证码")
             }
-        }
-    }
-
-    private func extractHostOnly(from rawURL: String) -> String {
-        let trimmed = rawURL.trimmingCharacters(in: .whitespacesAndNewlines)
-        guard !trimmed.isEmpty else { return "" }
-        if let url = URL(string: trimmed), let host = url.host, !host.isEmpty {
-            return host
-        }
-        if let url = URL(string: "https://\(trimmed)"), let host = url.host, !host.isEmpty {
-            return host
-        }
-        return trimmed
-    }
-
-    private func openServerInShellPilot(_ server: ServerProfile) {
-        let lanHost = extractHostOnly(from: server.lanUrl)
-        let tsHost = extractHostOnly(from: server.tailscaleUrl)
-        let route: ShellRouteMode
-        switch server.routeMode {
-        case .lan: route = .lan
-        case .tailscale: route = .tailscale
-        default: route = .auto
-        }
-
-        let shellStore = ShellPilotStore.shared
-        let existedBefore = shellStore.hosts.contains { h in
-            (!lanHost.isEmpty && (h.lanHost == lanHost || h.tailscaleHost == lanHost))
-                || (!tsHost.isEmpty && (h.tailscaleHost == tsHost || h.lanHost == tsHost))
-        }
-        let host = shellStore.findOrCreateHost(
-            name: server.name,
-            groupName: "Proxmox 节点",
-            routeMode: route,
-            lanHost: lanHost,
-            tailscaleHost: tsHost,
-            port: 22,
-            username: "root",
-            osVendorId: "proxmox"
-        )
-        WorkspaceManager.shared.switchTo(.shellPilot)
-        let savedSecrets = shellStore.loadHostSecrets(for: host.id)
-        let hasCreds = !savedSecrets.password.isEmpty
-            || !savedSecrets.inlinePrivateKey.isEmpty
-            || (host.authMode == .keychainKey && host.keyId != nil)
-        if existedBefore || hasCreds {
-            shellStore.openTerminal(for: host, forceNewTab: false)
-        } else {
-            shellStore.selectedTab = .hosts
-            shellStore.showNotice("已导入 PVE 节点「\(host.displayName)」，长按编辑填入 SSH 密码或密钥即可连接")
         }
     }
 
@@ -546,8 +486,8 @@ struct NodeDetailView: View {
                 .pveCard()
 
                 VStack(spacing: 10) {
-                    NavigationLink {
-                        XtermConsoleView(title: "Shell · \(node.node)", node: node.node, guestType: nil, vmid: nil)
+                    Button {
+                        openNodeInShellPilot()
                     } label: {
                         Label("打开节点 Shell 终端", systemImage: "terminal.fill")
                             .font(.headline)
@@ -616,6 +556,86 @@ struct NodeDetailView: View {
             Button("好", role: .cancel) {}
         } message: {
             Text(alertMessage ?? "")
+        }
+    }
+
+    private func extractHostOnly(from rawURL: String) -> String {
+        let trimmed = rawURL.trimmingCharacters(in: .whitespacesAndNewlines)
+        guard !trimmed.isEmpty else { return "" }
+        if let url = URL(string: trimmed), let host = url.host, !host.isEmpty {
+            return host
+        }
+        if let url = URL(string: "https://\(trimmed)"), let host = url.host, !host.isEmpty {
+            return host
+        }
+        return trimmed
+    }
+
+    private func openNodeInShellPilot() {
+        guard !appState.isDemoMode else {
+            alertMessage = "演示模式下无法通过 ShellPilot 建立真实 SSH 连接。"
+            return
+        }
+        guard let server = appState.activeServer else {
+            alertMessage = "未找到当前 Proxmox 服务器配置。"
+            return
+        }
+
+        let shellStore = ShellPilotStore.shared
+        let nodeTitle = node.node.trimmingCharacters(in: .whitespacesAndNewlines)
+
+        // 1. Prefer an existing ShellPilot host matching this specific cluster node name.
+        if !nodeTitle.isEmpty,
+           let byName = shellStore.hosts.first(where: { $0.name.caseInsensitiveCompare(nodeTitle) == .orderedSame }) {
+            WorkspaceManager.shared.switchTo(.shellPilot)
+            let savedSecrets = shellStore.loadHostSecrets(for: byName.id)
+            let hasCreds = !savedSecrets.password.isEmpty
+                || !savedSecrets.inlinePrivateKey.isEmpty
+                || (byName.authMode == .keychainKey && byName.keyId != nil)
+            if hasCreds {
+                shellStore.openTerminal(for: byName, forceNewTab: false)
+            } else {
+                shellStore.selectedTab = .hosts
+                shellStore.showNotice("已定位 PVE 节点「\(byName.displayName)」，请先配置 SSH 密码或密钥")
+            }
+            return
+        }
+
+        // 2. Otherwise match or create from active server's LAN / Tailscale endpoint.
+        let lanHost = extractHostOnly(from: server.lanUrl)
+        let tsHost = extractHostOnly(from: server.tailscaleUrl)
+        let route: ShellRouteMode
+        switch server.routeMode {
+        case .lan: route = .lan
+        case .tailscale: route = .tailscale
+        default: route = .auto
+        }
+
+        let existedBefore = shellStore.hosts.contains { h in
+            (!lanHost.isEmpty && (h.lanHost == lanHost || h.tailscaleHost == lanHost))
+                || (!tsHost.isEmpty && (h.tailscaleHost == tsHost || h.lanHost == tsHost))
+        }
+        let host = shellStore.findOrCreateHost(
+            name: nodeTitle.isEmpty ? server.name : nodeTitle,
+            groupName: "Proxmox 节点",
+            routeMode: route,
+            lanHost: lanHost,
+            tailscaleHost: tsHost,
+            port: 22,
+            username: "root",
+            osVendorId: "proxmox"
+        )
+
+        WorkspaceManager.shared.switchTo(.shellPilot)
+        let savedSecrets = shellStore.loadHostSecrets(for: host.id)
+        let hasCreds = !savedSecrets.password.isEmpty
+            || !savedSecrets.inlinePrivateKey.isEmpty
+            || (host.authMode == .keychainKey && host.keyId != nil)
+        if existedBefore || hasCreds {
+            shellStore.openTerminal(for: host, forceNewTab: false)
+        } else {
+            shellStore.selectedTab = .hosts
+            shellStore.showNotice("已导入 PVE 节点「\(host.displayName)」，长按编辑填入 SSH 密码或密钥即可连接")
         }
     }
 

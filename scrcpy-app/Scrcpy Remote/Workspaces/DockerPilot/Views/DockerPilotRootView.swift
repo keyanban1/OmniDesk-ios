@@ -81,7 +81,7 @@ struct DockerHostPickerButton: View {
             } label: {
                 Label(
                     store.operationLogs.isEmpty ? "Docker 日志中心" : "Docker 日志中心 (\(store.operationLogs.count))",
-                    systemImage: "terminal"
+                    systemImage: "doc.plaintext"
                 )
             }
         } label: {
