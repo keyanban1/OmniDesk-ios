@@ -1,14 +1,17 @@
 package dockerpilot
 
 import (
+	"bufio"
 	"context"
 	"encoding/base64"
 	"errors"
 	"fmt"
+	"io"
 	"path"
 	"regexp"
 	"sort"
 	"strings"
+	"sync"
 	"time"
 )
 
@@ -263,6 +266,95 @@ func (m *Manager) runSSHCommand(ctx context.Context, tr *sessionTransport, cmd s
 		return "", ctx.Err()
 	case res := <-done:
 		return string(res.out), res.err
+	}
+}
+
+// runSSHCommandStream executes a command over SSH and streams stdout/stderr lines in real time.
+func (m *Manager) runSSHCommandStream(ctx context.Context, tr *sessionTransport, cmd string, onLine func(string)) error {
+	client, err := tr.ensureSSHClient(ctx)
+	if err != nil {
+		return err
+	}
+	session, err := client.NewSession()
+	if err != nil {
+		tr.invalidateSSHClient(client)
+		client, err = tr.ensureSSHClient(ctx)
+		if err != nil {
+			return err
+		}
+		session, err = client.NewSession()
+		if err != nil {
+			return err
+		}
+	}
+	defer session.Close()
+
+	stdout, err := session.StdoutPipe()
+	if err != nil {
+		return err
+	}
+	stderr, err := session.StderrPipe()
+	if err != nil {
+		return err
+	}
+
+	if err := session.Start(cmd); err != nil {
+		return err
+	}
+
+	var emitMu sync.Mutex
+	emit := func(raw string) {
+		if onLine == nil {
+			return
+		}
+		clean := strings.TrimSpace(raw)
+		if clean == "" {
+			return
+		}
+		emitMu.Lock()
+		onLine(clean)
+		emitMu.Unlock()
+	}
+
+	scanPipe := func(r io.Reader) {
+		scanner := bufio.NewScanner(r)
+		scanner.Buffer(make([]byte, 0, 32*1024), 256*1024)
+		scanner.Split(func(data []byte, atEOF bool) (advance int, token []byte, err error) {
+			if atEOF && len(data) == 0 {
+				return 0, nil, nil
+			}
+			for i, b := range data {
+				if b == '\n' || b == '\r' {
+					return i + 1, data[:i], nil
+				}
+			}
+			if atEOF {
+				return len(data), data, nil
+			}
+			return 0, nil, nil
+		})
+		for scanner.Scan() {
+			emit(scanner.Text())
+		}
+	}
+
+	var wg sync.WaitGroup
+	wg.Add(2)
+	go func() { defer wg.Done(); scanPipe(stdout) }()
+	go func() { defer wg.Done(); scanPipe(stderr) }()
+
+	waitCh := make(chan error, 1)
+	go func() {
+		wg.Wait()
+		waitCh <- session.Wait()
+	}()
+
+	select {
+	case <-ctx.Done():
+		_ = session.Close()
+		return ctx.Err()
+	case waitErr := <-waitCh:
+		return waitErr
 	}
 }
 

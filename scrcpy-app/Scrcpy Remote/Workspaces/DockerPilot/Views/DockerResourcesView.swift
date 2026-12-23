@@ -536,27 +536,49 @@ struct DockerResourcesView: View {
                     }
                 }
 
-                if !pullOutputLog.isEmpty {
+                if isPulling || !pullOutputLog.isEmpty {
                     Section {
-                        ScrollView {
-                            Text(pullOutputLog)
-                                .font(.system(size: 11, design: .monospaced))
-                                .foregroundStyle(Color(red: 0.88, green: 0.93, blue: 0.96))
-                                .frame(maxWidth: .infinity, alignment: .leading)
-                                .textSelection(.enabled)
-                                .padding(10)
+                        ScrollViewReader { proxy in
+                            ScrollView {
+                                VStack(alignment: .leading, spacing: 0) {
+                                    Text(pullOutputLog.isEmpty ? "正在连接宿主机并启动拉取…" : pullOutputLog)
+                                        .font(.system(size: 11, design: .monospaced))
+                                        .foregroundStyle(Color(red: 0.88, green: 0.93, blue: 0.96))
+                                        .frame(maxWidth: .infinity, alignment: .leading)
+                                        .textSelection(.enabled)
+                                        .padding(10)
+                                    Color.clear
+                                        .frame(height: 1)
+                                        .id("pull-log-end")
+                                }
+                            }
+                            .onChange(of: pullOutputLog) { _ in
+                                withAnimation(.easeOut(duration: 0.12)) {
+                                    proxy.scrollTo("pull-log-end", anchor: .bottom)
+                                }
+                            }
                         }
-                        .frame(minHeight: 140, maxHeight: 280)
+                        .frame(minHeight: 160, maxHeight: 300)
                         .background(Color(red: 0.06, green: 0.08, blue: 0.11), in: RoundedRectangle(cornerRadius: 10, style: .continuous))
                         .listRowInsets(EdgeInsets(top: 8, leading: 10, bottom: 8, trailing: 10))
                     } header: {
-                        HStack {
-                            Text("拉取日志输出")
-                            Spacer()
-                            Button("复制") {
-                                UIPasteboard.general.string = pullOutputLog
+                        HStack(spacing: 6) {
+                            Text("实时拉取日志")
+                            if isPulling {
+                                Circle()
+                                    .fill(Color.green)
+                                    .frame(width: 6, height: 6)
+                                Text("实时刷新中")
+                                    .font(.caption2)
+                                    .foregroundStyle(Color.green)
                             }
-                            .font(.caption2.weight(.semibold))
+                            Spacer()
+                            if !pullOutputLog.isEmpty {
+                                Button("复制") {
+                                    UIPasteboard.general.string = pullOutputLog
+                                }
+                                .font(.caption2.weight(.semibold))
+                            }
                         }
                     }
                 }
@@ -576,12 +598,22 @@ struct DockerResourcesView: View {
                             pullSucceeded = false
                             pullOutputLog = ""
                             do {
-                                let res = try await store.pullImage(pullImageName)
-                                pullOutputLog = res.output.isEmpty ? res.message : res.output
+                                let res = try await store.pullImage(pullImageName) { line in
+                                    if pullOutputLog.isEmpty {
+                                        pullOutputLog = line
+                                    } else {
+                                        pullOutputLog += "\n" + line
+                                    }
+                                }
+                                if pullOutputLog.isEmpty {
+                                    pullOutputLog = res.output.isEmpty ? res.message : res.output
+                                }
                                 pullSucceeded = true
                             } catch {
                                 pullError = error.localizedDescription
-                                pullOutputLog = store.operationLogs.first?.output ?? error.localizedDescription
+                                if pullOutputLog.isEmpty {
+                                    pullOutputLog = store.operationLogs.first?.output ?? error.localizedDescription
+                                }
                             }
                             isPulling = false
                         }

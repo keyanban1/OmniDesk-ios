@@ -83,9 +83,13 @@ struct DockerOperationLogsSheet: View {
                                     store.selectedOperationLogId = item.id
                                 } label: {
                                     HStack(spacing: 5) {
-                                        Image(systemName: item.success ? "checkmark.circle.fill" : "xmark.circle.fill")
-                                            .font(.caption2)
-                                            .foregroundStyle(item.success ? Color.green : Color.red)
+                                        if item.isRunning {
+                                            ProgressView().controlSize(.mini)
+                                        } else {
+                                            Image(systemName: item.success ? "checkmark.circle.fill" : "xmark.circle.fill")
+                                                .font(.caption2)
+                                                .foregroundStyle(item.success ? Color.green : Color.red)
+                                        }
                                         Text(item.title)
                                             .font(.caption2.weight(.semibold))
                                             .lineLimit(1)
@@ -116,15 +120,19 @@ struct DockerOperationLogsSheet: View {
                     if let entry = selectedEntry {
                         VStack(alignment: .leading, spacing: 8) {
                             HStack(spacing: 8) {
-                                Image(systemName: entry.success ? "checkmark.seal.fill" : "exclamationmark.triangle.fill")
-                                    .foregroundStyle(entry.success ? Color.green : Color.red)
+                                if entry.isRunning {
+                                    ProgressView().controlSize(.small)
+                                } else {
+                                    Image(systemName: entry.success ? "checkmark.seal.fill" : "exclamationmark.triangle.fill")
+                                        .foregroundStyle(entry.success ? Color.green : Color.red)
+                                }
                                 VStack(alignment: .leading, spacing: 2) {
                                     Text(entry.title)
                                         .font(.subheadline.bold())
                                         .foregroundStyle(Color.primary)
-                                    Text("\(entry.success ? "执行成功" : "执行失败") · \(entry.formattedTime)")
+                                    Text("\(entry.isRunning ? "实时输出中…" : (entry.success ? "执行成功" : "执行失败")) · \(entry.formattedTime)")
                                         .font(.caption2.monospaced())
-                                        .foregroundStyle(Color.secondary)
+                                        .foregroundStyle(entry.isRunning ? Color.cyan : Color.secondary)
                                 }
                                 Spacer()
                                 Button {
@@ -143,13 +151,27 @@ struct DockerOperationLogsSheet: View {
                             .padding(.horizontal, 16)
                             .padding(.top, 12)
 
-                            ScrollView {
-                                Text(entry.output.isEmpty ? "（无额外终端输出）" : entry.output)
-                                    .font(.system(size: 11.5, design: .monospaced))
-                                    .foregroundStyle(Color(red: 0.88, green: 0.93, blue: 0.96))
-                                    .frame(maxWidth: .infinity, alignment: .leading)
-                                    .textSelection(.enabled)
-                                    .padding(14)
+                            ScrollViewReader { proxy in
+                                ScrollView {
+                                    VStack(alignment: .leading, spacing: 0) {
+                                        Text(entry.output.isEmpty ? (entry.isRunning ? "等待输出…" : "（无额外终端输出）") : entry.output)
+                                            .font(.system(size: 11.5, design: .monospaced))
+                                            .foregroundStyle(Color(red: 0.88, green: 0.93, blue: 0.96))
+                                            .frame(maxWidth: .infinity, alignment: .leading)
+                                            .textSelection(.enabled)
+                                            .padding(14)
+                                        Color.clear
+                                            .frame(height: 1)
+                                            .id("op-log-bottom")
+                                    }
+                                }
+                                .onChange(of: entry.output) { _ in
+                                    if entry.isRunning {
+                                        withAnimation(.easeOut(duration: 0.15)) {
+                                            proxy.scrollTo("op-log-bottom", anchor: .bottom)
+                                        }
+                                    }
+                                }
                             }
                             .background(Color(red: 0.06, green: 0.08, blue: 0.11), in: RoundedRectangle(cornerRadius: 14, style: .continuous))
                             .overlay(

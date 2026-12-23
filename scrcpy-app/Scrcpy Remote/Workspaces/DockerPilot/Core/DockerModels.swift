@@ -1127,8 +1127,9 @@ struct DockerOperationLogEntry: Identifiable, Equatable {
     let id = UUID()
     let timestamp: Date
     let title: String
-    let success: Bool
-    let output: String
+    var success: Bool
+    var isRunning: Bool = false
+    var output: String
 
     private static let timeFormatter: DateFormatter = {
         let fmt = DateFormatter()

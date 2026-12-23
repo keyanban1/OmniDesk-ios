@@ -1244,4 +1244,16 @@ func TestNormalizeImagePullRefAndPullWithOutput(t *testing.T) {
 	if !actRes.OK || !strings.Contains(actRes.Output, "new-api") || !strings.Contains(actRes.Output, "restart") {
 		t.Fatalf("expected container action log output, got %+v", actRes)
 	}
+
+	// Verify /images/pull-stream emits NDJSON line events + done event in real time.
+	req := httptest.NewRequest(http.MethodPost, "/images/pull-stream", strings.NewReader(`{"image":"dockerimages.isong.fun/calciumion/new-api"}`))
+	rec := httptest.NewRecorder()
+	mgr.ServeHTTP(rec, req)
+	if rec.Code != http.StatusOK {
+		t.Fatalf("expected 200 from pull-stream, got %d: %s", rec.Code, rec.Body.String())
+	}
+	streamBody := rec.Body.String()
+	if !strings.Contains(streamBody, `"type":"line"`) || !strings.Contains(streamBody, `"type":"done"`) || !strings.Contains(streamBody, "Digest: sha256:123456") {
+		t.Fatalf("unexpected pull-stream NDJSON body: %s", streamBody)
+	}
 }

@@ -706,24 +706,82 @@ final class DockerPilotStore: ObservableObject {
     }
 
     @discardableResult
-    func pullImage(_ reference: String) async throws -> DockerOperationResult {
+    func pullImage(_ reference: String, onLine: ((String) -> Void)? = nil) async throws -> DockerOperationResult {
         struct PullBody: Encodable { let image: String }
+        struct StreamEvent: Decodable {
+            let type: String
+            let ok: Bool?
+            let target: String?
+            let text: String?
+            let message: String?
+            let error: String?
+        }
+
         let trimmed = reference.trimmingCharacters(in: .whitespacesAndNewlines)
         let opTitle = "拉取镜像 · \(trimmed)"
+        let logId = beginStreamingOperationLog(title: opTitle)
+        AppLogger.shared.info("docker", "[\(opTitle)] 开始拉取")
+
+        var accumulatedLines: [String] = []
+        var finalTarget = trimmed
+        var finalMessage = "镜像 \(trimmed) 拉取完成"
+        var streamError: String? = nil
+
         do {
-            let res: DockerOperationResult = try await BridgeClient.shared.requestEncodableJSON(
-                method: "POST",
-                path: "/_bridge/docker/images/pull",
+            try BridgeClient.shared.ensureRunning()
+            try await BridgeClient.shared.streamNDJSONLines(
+                path: "/_bridge/docker/images/pull-stream",
                 body: PullBody(image: trimmed),
                 timeoutSeconds: 320
-            )
-            let logText = res.output.isEmpty ? (res.message.isEmpty ? "镜像 \(trimmed) 拉取完成" : res.message) : res.output
-            recordOperationLog(title: opTitle, success: true, output: logText)
-            flashNotice(res.message.isEmpty ? "镜像 \(trimmed) 拉取完成" : res.message)
+            ) { [weak self] rawLine in
+                guard let self, let data = rawLine.data(using: .utf8),
+                      let evt = try? JSONDecoder().decode(StreamEvent.self, from: data) else {
+                    return
+                }
+                switch evt.type {
+                case "line":
+                    if let text = evt.text, !text.isEmpty {
+                        accumulatedLines.append(text)
+                        self.appendStreamingOperationLog(id: logId, line: text)
+                        onLine?(text)
+                        let lower = text.lowercased()
+                        if lower.contains("digest:") || lower.contains("status:") || lower.contains("pull complete") || lower.contains("pulling from") || text.hasPrefix("[") || text.hasPrefix("✓") || text.hasPrefix("✗") {
+                            AppLogger.shared.info("docker", "[\(opTitle)] \(text)")
+                        }
+                    }
+                case "done":
+                    if let t = evt.target, !t.isEmpty { finalTarget = t }
+                    if let m = evt.message, !m.isEmpty { finalMessage = m }
+                case "error":
+                    if let t = evt.target, !t.isEmpty { finalTarget = t }
+                    let errMsg = evt.error ?? evt.message ?? "拉取镜像失败"
+                    streamError = errMsg
+                default:
+                    break
+                }
+            }
+
+            if let errMsg = streamError {
+                finishStreamingOperationLog(id: logId, success: false, finalLine: nil)
+                AppLogger.shared.error("docker", "[\(opTitle)] FAILED: \(errMsg)")
+                throw NSError(domain: "DockerPilot", code: 502, userInfo: [NSLocalizedDescriptionKey: errMsg])
+            }
+
+            finishStreamingOperationLog(id: logId, success: true, finalLine: nil)
+            flashNotice(finalMessage)
             await refreshResources()
-            return res
+            return DockerOperationResult(
+                ok: true,
+                action: "pull",
+                target: finalTarget,
+                output: accumulatedLines.joined(separator: "\n"),
+                message: finalMessage
+            )
         } catch {
-            recordOperationLog(title: opTitle, success: false, output: error.localizedDescription)
+            if streamError == nil {
+                finishStreamingOperationLog(id: logId, success: false, finalLine: "✗ \(error.localizedDescription)")
+                AppLogger.shared.error("docker", "[\(opTitle)] FAILED: \(error.localizedDescription)")
+            }
             throw error
         }
     }
@@ -865,11 +923,50 @@ final class DockerPilotStore: ObservableObject {
 
     // MARK: - Operation Logs & Helpers
 
+    func beginStreamingOperationLog(title: String) -> UUID {
+        let entry = DockerOperationLogEntry(
+            timestamp: Date(),
+            title: title,
+            success: true,
+            isRunning: true,
+            output: ""
+        )
+        operationLogs.insert(entry, at: 0)
+        if operationLogs.count > 60 {
+            operationLogs = Array(operationLogs.prefix(60))
+        }
+        selectedOperationLogId = entry.id
+        return entry.id
+    }
+
+    func appendStreamingOperationLog(id: UUID, line: String) {
+        guard let idx = operationLogs.firstIndex(where: { $0.id == id }) else { return }
+        if operationLogs[idx].output.isEmpty {
+            operationLogs[idx].output = line
+        } else {
+            operationLogs[idx].output += "\n" + line
+        }
+    }
+
+    func finishStreamingOperationLog(id: UUID, success: Bool, finalLine: String?) {
+        guard let idx = operationLogs.firstIndex(where: { $0.id == id }) else { return }
+        if let finalLine, !finalLine.isEmpty {
+            if operationLogs[idx].output.isEmpty {
+                operationLogs[idx].output = finalLine
+            } else {
+                operationLogs[idx].output += "\n" + finalLine
+            }
+        }
+        operationLogs[idx].success = success
+        operationLogs[idx].isRunning = false
+    }
+
     func recordOperationLog(title: String, success: Bool, output: String) {
         let entry = DockerOperationLogEntry(
             timestamp: Date(),
             title: title,
             success: success,
+            isRunning: false,
             output: output.trimmingCharacters(in: .whitespacesAndNewlines)
         )
         operationLogs.insert(entry, at: 0)

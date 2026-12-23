@@ -500,6 +500,76 @@ final class BridgeClient {
         )
     }
 
+    func streamNDJSONLines<B: Encodable>(
+        path: String,
+        body: B,
+        timeoutSeconds: TimeInterval = 320,
+        allowRecoveryRetry: Bool = true,
+        onLine: @escaping @MainActor (String) -> Void
+    ) async throws {
+        guard isStarted, let url = URL(string: "\(baseURLString)\(path)") else {
+            throw BridgeError.notStarted
+        }
+        let payloadData = try JSONEncoder().encode(body)
+        var req = URLRequest(url: url)
+        req.httpMethod = "POST"
+        req.timeoutInterval = timeoutSeconds
+        req.setValue(currentToken, forHTTPHeaderField: "X-Bridge-Token")
+        req.setValue("application/json", forHTTPHeaderField: "Content-Type")
+        req.httpBody = payloadData
+
+        // Use a dedicated session with an extended resource timeout so multi-minute image pulls
+        // are never cut off by the default 60s resource timeout.
+        let streamCfg = URLSessionConfiguration.ephemeral
+        streamCfg.timeoutIntervalForRequest = timeoutSeconds
+        streamCfg.timeoutIntervalForResource = max(timeoutSeconds, 360)
+        let streamSession = URLSession(configuration: streamCfg)
+        defer { streamSession.finishTasksAndInvalidate() }
+
+        let bytes: URLSession.AsyncBytes
+        let response: URLResponse
+        do {
+            (bytes, response) = try await streamSession.bytes(for: req)
+        } catch {
+            if allowRecoveryRetry && isLocalBridgeDisconnectError(error) {
+                AppLogger.shared.warn("bridge", "Loopback socket disconnected on stream POST \(path); recovering and retrying")
+                try ensureRunning()
+                try await streamNDJSONLines(
+                    path: path,
+                    body: body,
+                    timeoutSeconds: timeoutSeconds,
+                    allowRecoveryRetry: false,
+                    onLine: onLine
+                )
+                return
+            }
+            throw error
+        }
+
+        let status = (response as? HTTPURLResponse)?.statusCode ?? 0
+        guard (200..<300).contains(status) else {
+            var errData = Data()
+            for try await byte in bytes {
+                errData.append(byte)
+                if errData.count >= 8192 { break }
+            }
+            if let obj = try? JSONSerialization.jsonObject(with: errData) as? [String: Any],
+               let errMsg = obj["error"] as? String,
+               !errMsg.isEmpty {
+                throw BridgeError.httpError(status, errMsg)
+            }
+            let msg = String(data: errData, encoding: .utf8) ?? "Unknown error"
+            throw BridgeError.httpError(status, msg)
+        }
+
+        for try await line in bytes.lines {
+            let trimmed = line.trimmingCharacters(in: .whitespacesAndNewlines)
+            if !trimmed.isEmpty {
+                await onLine(trimmed)
+            }
+        }
+    }
+
     func requestRawJSON<T: Decodable>(
         method: String,
         path: String,

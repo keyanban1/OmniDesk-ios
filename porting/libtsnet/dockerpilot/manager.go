@@ -1468,6 +1468,10 @@ func (m *Manager) PullImage(ctx context.Context, imageRef string) error {
 }
 
 func (m *Manager) PullImageWithOutput(ctx context.Context, imageRef string) (OperationResult, error) {
+	return m.PullImageStream(ctx, imageRef, nil)
+}
+
+func (m *Manager) PullImageStream(ctx context.Context, imageRef string, onLine func(string)) (OperationResult, error) {
 	tr, err := m.getActiveTransport()
 	if err != nil {
 		return OperationResult{}, err
@@ -1477,27 +1481,50 @@ func (m *Manager) PullImageWithOutput(ctx context.Context, imageRef string) (Ope
 		return OperationResult{}, err
 	}
 
+	var logMu sync.Mutex
+	var logLines []string
+	lastLine := ""
+	appendLine := func(line string) {
+		trimmed := strings.TrimSpace(line)
+		if trimmed == "" {
+			return
+		}
+		logMu.Lock()
+		if trimmed == lastLine {
+			logMu.Unlock()
+			return
+		}
+		lastLine = trimmed
+		if len(logLines) < 400 {
+			logLines = append(logLines, trimmed)
+		}
+		logMu.Unlock()
+		if onLine != nil {
+			onLine(trimmed)
+		}
+	}
+
 	// In SSH mode, prefer running `docker pull -- <fullRef>` on the host first so custom/private
 	// registries automatically inherit host ~/.docker/config.json auth, credential helpers,
-	// daemon mirrors, and return rich human-readable progress logs.
+	// daemon mirrors, and stream real-time progress logs.
 	if tr.cfg.Mode == "ssh_socket" {
 		pullCtx, cancel := context.WithTimeout(ctx, 5*time.Minute)
 		defer cancel()
 
 		startAt := time.Now()
+		appendLine(fmt.Sprintf("[%s] $ docker pull %s", startAt.Format("15:04:05"), fullRef))
 		cmd := fmt.Sprintf("docker pull -- %s", shellQuote(fullRef))
-		out, sshErr := m.runSSHCommand(pullCtx, tr, cmd)
-		elapsedMs := time.Since(startAt).Milliseconds()
-		trimmedOut := strings.TrimSpace(out)
-		if len(trimmedOut) > 8192 {
-			trimmedOut = trimmedOut[len(trimmedOut)-8192:]
-		}
 
-		// Only fall back to direct Engine HTTP API if the docker CLI binary is missing on host.
+		var capturedLines []string
+		sshErr := m.runSSHCommandStream(pullCtx, tr, cmd, func(line string) {
+			capturedLines = append(capturedLines, line)
+			appendLine(line)
+		})
+		elapsedMs := time.Since(startAt).Milliseconds()
+		trimmedOut := strings.TrimSpace(strings.Join(capturedLines, "\n"))
+
 		if sshErr == nil {
-			header := fmt.Sprintf("[%s] $ docker pull %s\n", time.Now().Format("15:04:05"), fullRef)
-			footer := fmt.Sprintf("\n✓ 拉取完成 (%dms)", elapsedMs)
-			fullLog := header + trimmedOut + footer
+			appendLine(fmt.Sprintf("✓ 拉取完成 (%dms)", elapsedMs))
 			if m.logger != nil {
 				m.logger.Info("docker", "pulled image via ssh cli %s (%dms)", fullRef, elapsedMs)
 			}
@@ -1505,34 +1532,31 @@ func (m *Manager) PullImageWithOutput(ctx context.Context, imageRef string) (Ope
 				OK:      true,
 				Action:  "pull",
 				Target:  fullRef,
-				Output:  fullLog,
+				Output:  strings.Join(logLines, "\n"),
 				Message: fmt.Sprintf("镜像 %s 拉取完成", fullRef),
 			}, nil
 		}
 
 		lowerOut := strings.ToLower(trimmedOut)
-		cliMissing := strings.Contains(lowerOut, "command not found") || strings.Contains(lowerOut, "not found") && strings.Contains(lowerOut, "docker")
+		cliMissing := strings.Contains(lowerOut, "command not found") || (strings.Contains(lowerOut, "not found") && strings.Contains(lowerOut, "docker"))
 		if !cliMissing {
-			header := fmt.Sprintf("[%s] $ docker pull %s\n", time.Now().Format("15:04:05"), fullRef)
-			fullLog := header + trimmedOut
-			if trimmedOut == "" {
-				fullLog = header + sshErr.Error()
-			}
-			if m.logger != nil {
-				m.logger.Warn("docker", "ssh docker pull %s failed: %v", fullRef, sshErr)
-			}
 			errMsg := sshErr.Error()
 			if trimmedOut != "" {
 				errMsg = trimmedOut
+			}
+			appendLine(fmt.Sprintf("✗ 拉取失败 (%dms): %s", elapsedMs, errMsg))
+			if m.logger != nil {
+				m.logger.Warn("docker", "ssh docker pull %s failed: %v", fullRef, sshErr)
 			}
 			return OperationResult{
 				OK:      false,
 				Action:  "pull",
 				Target:  fullRef,
-				Output:  fullLog,
+				Output:  strings.Join(logLines, "\n"),
 				Message: errMsg,
 			}, fmt.Errorf("拉取镜像 %s 失败: %s", fullRef, errMsg)
 		}
+		appendLine("未检测到宿主机 docker CLI，自动切换至 Docker Engine HTTP API 拉取…")
 	}
 
 	// Remote API mode (or SSH fallback when docker CLI is unavailable):
@@ -1543,6 +1567,8 @@ func (m *Manager) PullImageWithOutput(ctx context.Context, imageRef string) (Ope
 	}
 
 	startAt := time.Now()
+	appendLine(fmt.Sprintf("[%s] POST /images/create (%s)", startAt.Format("15:04:05"), fullRef))
+
 	pullClient := &http.Client{
 		Transport: tr.getHTTPClient().Transport,
 		Timeout:   5 * time.Minute,
@@ -1554,17 +1580,21 @@ func (m *Manager) PullImageWithOutput(ctx context.Context, imageRef string) (Ope
 	tr.applyAuthHeaders(req)
 	resp, err := pullClient.Do(req)
 	if err != nil {
-		return OperationResult{}, err
+		appendLine("✗ 请求失败: " + err.Error())
+		return OperationResult{
+			OK:      false,
+			Action:  "pull",
+			Target:  fullRef,
+			Output:  strings.Join(logLines, "\n"),
+			Message: err.Error(),
+		}, err
 	}
 	defer resp.Body.Close()
-
-	var logLines []string
-	logLines = append(logLines, fmt.Sprintf("[%s] POST /images/create (%s)", time.Now().Format("15:04:05"), fullRef))
 
 	if resp.StatusCode >= 400 {
 		errBody, _ := io.ReadAll(io.LimitReader(resp.Body, 4096))
 		errText := extractDockerError(errBody)
-		logLines = append(logLines, fmt.Sprintf("✗ Docker API HTTP %d: %s", resp.StatusCode, errText))
+		appendLine(fmt.Sprintf("✗ Docker API HTTP %d: %s", resp.StatusCode, errText))
 		return OperationResult{
 			OK:      false,
 			Action:  "pull",
@@ -1574,10 +1604,10 @@ func (m *Manager) PullImageWithOutput(ctx context.Context, imageRef string) (Ope
 		}, fmt.Errorf("Docker API HTTP %d: %s", resp.StatusCode, errText)
 	}
 
-	// Drain NDJSON pull progress stream, keeping concise meaningful lines and catching errors.
+	// Stream NDJSON pull progress events line-by-line in real time.
 	scanner := bufio.NewScanner(resp.Body)
 	scanner.Buffer(make([]byte, 0, 64*1024), 1024*1024)
-	lastLine := ""
+	lastProgressEmit := make(map[string]time.Time)
 	for scanner.Scan() {
 		var evt struct {
 			Status      string `json:"status"`
@@ -1596,7 +1626,7 @@ func (m *Manager) PullImageWithOutput(ctx context.Context, imageRef string) (Ope
 			errMsg = strings.TrimSpace(evt.ErrorDetail.Message)
 		}
 		if errMsg != "" {
-			logLines = append(logLines, "✗ "+errMsg)
+			appendLine("✗ " + errMsg)
 			return OperationResult{
 				OK:      false,
 				Action:  "pull",
@@ -1605,22 +1635,30 @@ func (m *Manager) PullImageWithOutput(ctx context.Context, imageRef string) (Ope
 				Message: errMsg,
 			}, errors.New(errMsg)
 		}
-		// Skip noisy byte-by-byte Downloading/Extracting ticks, keep state transitions.
 		st := strings.TrimSpace(evt.Status)
-		if st == "" || st == "Downloading" || st == "Extracting" || st == "Waiting" {
+		if st == "" {
 			continue
+		}
+		// Throttle noisy byte-by-byte Downloading/Extracting ticks per layer to ~1/sec so live UI stays smooth.
+		if st == "Downloading" || st == "Extracting" {
+			key := evt.ID + "|" + st
+			now := time.Now()
+			if prev, ok := lastProgressEmit[key]; ok && now.Sub(prev) < 900*time.Millisecond {
+				continue
+			}
+			lastProgressEmit[key] = now
 		}
 		line := st
 		if evt.ID != "" {
 			line = evt.ID + ": " + st
 		}
-		if line != lastLine && len(logLines) < 200 {
-			logLines = append(logLines, line)
-			lastLine = line
+		if prog := strings.TrimSpace(evt.Progress); prog != "" {
+			line += " " + prog
 		}
+		appendLine(line)
 	}
 	if scanErr := scanner.Err(); scanErr != nil {
-		logLines = append(logLines, "✗ 读取拉取响应流中断: "+scanErr.Error())
+		appendLine("✗ 读取拉取响应流中断: " + scanErr.Error())
 		return OperationResult{
 			OK:      false,
 			Action:  "pull",
@@ -1631,7 +1669,7 @@ func (m *Manager) PullImageWithOutput(ctx context.Context, imageRef string) (Ope
 	}
 
 	elapsedMs := time.Since(startAt).Milliseconds()
-	logLines = append(logLines, fmt.Sprintf("✓ 拉取完成 (%dms)", elapsedMs))
+	appendLine(fmt.Sprintf("✓ 拉取完成 (%dms)", elapsedMs))
 	if m.logger != nil {
 		m.logger.Info("docker", "pulled image %s (%dms)", fullRef, elapsedMs)
 	}
@@ -2162,6 +2200,58 @@ func (m *Manager) ServeHTTP(w http.ResponseWriter, r *http.Request) {
 			return
 		}
 		writeJSON(w, http.StatusOK, map[string]any{"images": list})
+		return
+
+	case path == "images/pull-stream" && r.Method == http.MethodPost:
+		var body struct {
+			Image string `json:"image"`
+		}
+		if err := json.NewDecoder(io.LimitReader(r.Body, 64*1024)).Decode(&body); err != nil {
+			writeJSON(w, http.StatusBadRequest, map[string]any{"error": err.Error()})
+			return
+		}
+		w.Header().Set("Content-Type", "application/x-ndjson; charset=utf-8")
+		w.Header().Set("Cache-Control", "no-cache")
+		w.Header().Set("X-Accel-Buffering", "no")
+		w.WriteHeader(http.StatusOK)
+		flusher, _ := w.(http.Flusher)
+
+		var writeMu sync.Mutex
+		sendEvt := func(evt map[string]any) {
+			data, err := json.Marshal(evt)
+			if err != nil {
+				return
+			}
+			writeMu.Lock()
+			_, _ = w.Write(append(data, '\n'))
+			if flusher != nil {
+				flusher.Flush()
+			}
+			writeMu.Unlock()
+		}
+
+		res, err := m.PullImageStream(r.Context(), body.Image, func(line string) {
+			sendEvt(map[string]any{
+				"type": "line",
+				"text": line,
+			})
+		})
+		if err != nil {
+			sendEvt(map[string]any{
+				"type":    "error",
+				"ok":      false,
+				"target":  res.Target,
+				"error":   err.Error(),
+				"message": err.Error(),
+			})
+			return
+		}
+		sendEvt(map[string]any{
+			"type":    "done",
+			"ok":      true,
+			"target":  res.Target,
+			"message": res.Message,
+		})
 		return
 
 	case path == "images/pull" && r.Method == http.MethodPost:
