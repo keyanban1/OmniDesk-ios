@@ -21,7 +21,6 @@ struct DockerContainerDetailView: View {
     @State private var revealSecrets: Bool = false
     @State private var showExecSheet: Bool = false
     @State private var showDeleteConfirm: Bool = false
-    @State private var showComposeDownConfirm: Bool = false
     @State private var editingComposeProject: DockerComposeProjectSummary? = nil
     @State private var activeContainerId: String? = nil
     @State private var isActing: Bool = false
@@ -212,20 +211,6 @@ struct DockerContainerDetailView: View {
             }
             Button("取消", role: .cancel) {}
         }
-        .confirmationDialog(
-            "确认对项目栈「\(resolvedComposeProjectName)」执行 docker compose down？",
-            isPresented: $showComposeDownConfirm,
-            titleVisibility: .visible
-        ) {
-            Button("执行 docker compose down", role: .destructive) {
-                if let proj = resolvedComposeProject {
-                    Task { await runComposeOperation(project: proj, action: "down", service: "") }
-                }
-            }
-            Button("取消", role: .cancel) {}
-        } message: {
-            Text("该操作会停止并移除该项目栈下的全部容器与默认网络（不会删除命名数据卷）。")
-        }
     }
 
     // MARK: - Header & Controls
@@ -384,23 +369,10 @@ struct DockerContainerDetailView: View {
                             }
                         }
                     }
-                }
-
-                VStack(alignment: .leading, spacing: 6) {
-                    Text("整栈操作 (\(project.projectName))")
-                        .font(.caption2.weight(.semibold))
+                } else {
+                    Text("未读取到该容器的 Compose 服务名标签，请在总览页项目栈菜单中操作。")
+                        .font(.caption2)
                         .foregroundStyle(Color.secondary)
-                    HStack(spacing: 8) {
-                        actionButton("整栈 up -d", icon: "play.rectangle.on.rectangle.fill", tint: .green) {
-                            await runComposeOperation(project: project, action: "up", service: "")
-                        }
-                        actionButton("整栈 restart", icon: "arrow.triangle.2.circlepath", tint: .cyan) {
-                            await runComposeOperation(project: project, action: "restart", service: "")
-                        }
-                        actionButton("整栈 down", icon: "stop.circle.fill", tint: .red) {
-                            showComposeDownConfirm = true
-                        }
-                    }
                 }
             } else {
                 Text(
