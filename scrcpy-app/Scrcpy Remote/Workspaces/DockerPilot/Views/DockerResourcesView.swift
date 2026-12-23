@@ -306,6 +306,13 @@ struct DockerResourcesView: View {
                                 }
                             }
                             Button {
+                                let copyText = img.dangling ? img.shortId : img.primaryTag
+                                UIPasteboard.general.string = copyText
+                                store.flashNotice("已复制镜像名称：\(copyText)")
+                            } label: {
+                                Label(img.dangling ? "复制镜像 ID" : "复制镜像名称", systemImage: "doc.on.doc")
+                            }
+                            Button {
                                 openRetagSheet(for: img)
                             } label: {
                                 Label("修改 Tag", systemImage: "tag")
