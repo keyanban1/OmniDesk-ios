@@ -254,7 +254,10 @@ struct GuestDetailView: View {
     @State private var launchedTask: (node: String, upid: String, title: String)?
     @State private var errorAlert: String?
     @State private var guestIP: String? = nil
+    @State private var isManualIP: Bool = false
     @State private var isResolvingIP: Bool = false
+    @State private var showManualIPAlert: Bool = false
+    @State private var manualIPInput: String = ""
 
     // Safe Delete VM state
     @State private var showDeleteSheet = false
@@ -284,12 +287,24 @@ struct GuestDetailView: View {
                             .font(.caption.weight(.semibold))
                             .foregroundStyle(.secondary)
                         if let ip = guestIP, !ip.isEmpty {
-                            Text(ip)
+                            Button {
+                                manualIPInput = ip
+                                showManualIPAlert = true
+                            } label: {
+                                HStack(spacing: 4) {
+                                    Text(ip)
+                                    if isManualIP {
+                                        Image(systemName: "pencil")
+                                            .font(.system(size: 8.5, weight: .bold))
+                                    }
+                                }
                                 .font(.caption2.weight(.semibold).monospaced())
                                 .foregroundStyle(Color.mint)
                                 .padding(.horizontal, 8)
                                 .padding(.vertical, 3)
                                 .background(Color.mint.opacity(0.14), in: Capsule())
+                            }
+                            .buttonStyle(.plain)
                         }
                         Spacer()
                         if g.uptime > 0 {
@@ -651,6 +666,31 @@ struct GuestDetailView: View {
         } message: {
             Text(errorAlert ?? "")
         }
+        .alert("输入实例 IP 地址", isPresented: $showManualIPAlert) {
+            TextField("例如：192.168.129.88 或 100.x.x.x", text: $manualIPInput)
+                .keyboardType(.URL)
+                .textInputAutocapitalization(.never)
+                .autocorrectionDisabled()
+            Button("保存并连接") {
+                let cleaned = manualIPInput.trimmingCharacters(in: .whitespacesAndNewlines)
+                guard !cleaned.isEmpty else { return }
+                saveManualIP(cleaned, for: currentGuest)
+                guestIP = cleaned
+                isManualIP = true
+                connectShellPilot(guest: currentGuest, targetIP: cleaned)
+            }
+            if isManualIP {
+                Button("清除手动 IP", role: .destructive) {
+                    clearManualIP(for: currentGuest)
+                    isManualIP = false
+                    guestIP = nil
+                    Task { await resolveGuestIPIfNeeded() }
+                }
+            }
+            Button("取消", role: .cancel) {}
+        } message: {
+            Text("未能从 Proxmox 自动读取「\(currentGuest.name)」的 IP（如未安装 qemu-guest-agent）。手动输入一次即可按 VMID 记住并直连 ShellPilot。")
+        }
     }
 
     private func powerBtn(_ title: String, icon: String, tint: Color, disabled: Bool, action: @escaping () -> Void) -> some View {
@@ -668,10 +708,48 @@ struct GuestDetailView: View {
         .disabled(disabled)
     }
 
+    private func manualIPStorageKey(for g: PveGuest) -> String {
+        let srvId = appState.activeServer?.id ?? "default"
+        return "omnidesk.nodepilot.guest_manual_ip_v1_\(srvId)_\(g.node)_\(g.vmid)"
+    }
+
+    private func loadManualIP(for g: PveGuest) -> String? {
+        let val = UserDefaults.standard.string(forKey: manualIPStorageKey(for: g))?
+            .trimmingCharacters(in: .whitespacesAndNewlines) ?? ""
+        return val.isEmpty ? nil : val
+    }
+
+    private func saveManualIP(_ ip: String, for g: PveGuest) {
+        UserDefaults.standard.set(ip.trimmingCharacters(in: .whitespacesAndNewlines), forKey: manualIPStorageKey(for: g))
+    }
+
+    private func clearManualIP(for g: PveGuest) {
+        UserDefaults.standard.removeObject(forKey: manualIPStorageKey(for: g))
+    }
+
+    private func matchedShellHostByName(for g: PveGuest) -> ShellHostProfile? {
+        let targetName = g.name.trimmingCharacters(in: .whitespacesAndNewlines)
+        guard !targetName.isEmpty else { return nil }
+        return ShellPilotStore.shared.hosts.first { h in
+            h.name.caseInsensitiveCompare(targetName) == .orderedSame && !h.primaryAddress.isEmpty
+        }
+    }
+
     private func resolveGuestIPIfNeeded() async {
         guard !appState.isDemoMode else { return }
-        if let ip = await appState.pveAPI.fetchGuestPrimaryIP(node: guest.node, type: guest.type, vmid: guest.vmid) {
-            guestIP = ip
+        if let autoIP = await appState.pveAPI.fetchGuestPrimaryIP(node: guest.node, type: guest.type, vmid: guest.vmid) {
+            guestIP = autoIP
+            isManualIP = false
+            return
+        }
+        if let saved = loadManualIP(for: currentGuest) {
+            guestIP = saved
+            isManualIP = true
+            return
+        }
+        if let existing = matchedShellHostByName(for: currentGuest) {
+            guestIP = existing.primaryAddress
+            isManualIP = false
         }
     }
 
@@ -681,22 +759,55 @@ struct GuestDetailView: View {
             return
         }
 
-        var ip = guestIP
-        if ip == nil || ip?.isEmpty == true {
+        // 1. Check existing auto/manual IP first; if empty, probe PVE once on demand.
+        var resolvedIP = guestIP
+        if resolvedIP == nil || resolvedIP?.isEmpty == true {
             isResolvingIP = true
-            ip = await appState.pveAPI.fetchGuestPrimaryIP(node: g.node, type: g.type, vmid: g.vmid)
-            guestIP = ip
+            if let autoIP = await appState.pveAPI.fetchGuestPrimaryIP(node: g.node, type: g.type, vmid: g.vmid) {
+                resolvedIP = autoIP
+                guestIP = autoIP
+                isManualIP = false
+            } else if let saved = loadManualIP(for: g) {
+                resolvedIP = saved
+                guestIP = saved
+                isManualIP = true
+            }
             isResolvingIP = false
         }
 
-        guard let targetIP = ip, !targetIP.isEmpty else {
-            errorAlert = g.type == .lxc
-                ? "未能获取到容器 \(g.name) 的 IPv4 地址，请确认容器网络已就绪。"
-                : "未能获取到虚拟机 \(g.name) 的 IPv4 地址（需安装并启用 qemu-guest-agent，或配置静态 IP）。"
+        // 2. Fallback: reuse an existing ShellPilot host with the same name as this VM/CT.
+        if (resolvedIP == nil || resolvedIP?.isEmpty == true),
+           let matched = matchedShellHostByName(for: g) {
+            guestIP = matched.primaryAddress
+            WorkspaceManager.shared.switchTo(.shellPilot)
+            ShellPilotStore.shared.openTerminal(for: matched, forceNewTab: false)
             return
         }
 
-        let isTailscaleIP = targetIP.hasPrefix("100.")
+        // 3. Still unknown: prompt user to enter IP once and remember it per VMID.
+        guard let targetIP = resolvedIP, !targetIP.isEmpty else {
+            manualIPInput = loadManualIP(for: g) ?? ""
+            showManualIPAlert = true
+            return
+        }
+
+        connectShellPilot(guest: g, targetIP: targetIP)
+    }
+
+    private func connectShellPilot(guest g: PveGuest, targetIP: String) {
+        let cleanIP = targetIP.trimmingCharacters(in: .whitespacesAndNewlines)
+        guard !cleanIP.isEmpty else { return }
+
+        let shellStore = ShellPilotStore.shared
+        // If a ShellPilot host with the same name already matches this IP, reuse it directly.
+        if let matched = matchedShellHostByName(for: g),
+           matched.lanHost == cleanIP || matched.tailscaleHost == cleanIP {
+            WorkspaceManager.shared.switchTo(.shellPilot)
+            shellStore.openTerminal(for: matched, forceNewTab: false)
+            return
+        }
+
+        let isTailscaleIP = cleanIP.hasPrefix("100.")
         let serverRoute = appState.activeServer?.routeMode ?? .auto
         let route: ShellRouteMode
         let lanHost: String
@@ -704,18 +815,17 @@ struct GuestDetailView: View {
         if isTailscaleIP {
             route = .tailscale
             lanHost = ""
-            tsHost = targetIP
+            tsHost = cleanIP
         } else if serverRoute == .tailscale {
             route = .tailscale
-            lanHost = targetIP
-            tsHost = targetIP
+            lanHost = cleanIP
+            tsHost = cleanIP
         } else {
             route = .auto
-            lanHost = targetIP
-            tsHost = targetIP
+            lanHost = cleanIP
+            tsHost = cleanIP
         }
 
-        let shellStore = ShellPilotStore.shared
         let host = shellStore.findOrCreateHost(
             name: g.name.isEmpty ? "\(g.type.label)-\(g.vmid)" : g.name,
             groupName: g.type == .lxc ? "Proxmox 容器" : "Proxmox 虚拟机",
