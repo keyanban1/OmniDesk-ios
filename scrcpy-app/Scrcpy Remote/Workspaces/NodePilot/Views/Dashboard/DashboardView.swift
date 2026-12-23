@@ -588,16 +588,7 @@ struct NodeDetailView: View {
         if !nodeTitle.isEmpty,
            let byName = shellStore.hosts.first(where: { $0.name.caseInsensitiveCompare(nodeTitle) == .orderedSame }) {
             WorkspaceManager.shared.switchTo(.shellPilot)
-            let savedSecrets = shellStore.loadHostSecrets(for: byName.id)
-            let hasCreds = !savedSecrets.password.isEmpty
-                || !savedSecrets.inlinePrivateKey.isEmpty
-                || (byName.authMode == .keychainKey && byName.keyId != nil)
-            if hasCreds {
-                shellStore.openTerminal(for: byName, forceNewTab: false)
-            } else {
-                shellStore.selectedTab = .hosts
-                shellStore.showNotice("已定位 PVE 节点「\(byName.displayName)」，请先配置 SSH 密码或密钥")
-            }
+            shellStore.openTerminal(for: byName, forceNewTab: false)
             return
         }
 
@@ -611,10 +602,6 @@ struct NodeDetailView: View {
         default: route = .auto
         }
 
-        let existedBefore = shellStore.hosts.contains { h in
-            (!lanHost.isEmpty && (h.lanHost == lanHost || h.tailscaleHost == lanHost))
-                || (!tsHost.isEmpty && (h.tailscaleHost == tsHost || h.lanHost == tsHost))
-        }
         let host = shellStore.findOrCreateHost(
             name: nodeTitle.isEmpty ? server.name : nodeTitle,
             groupName: "Proxmox 节点",
@@ -627,16 +614,7 @@ struct NodeDetailView: View {
         )
 
         WorkspaceManager.shared.switchTo(.shellPilot)
-        let savedSecrets = shellStore.loadHostSecrets(for: host.id)
-        let hasCreds = !savedSecrets.password.isEmpty
-            || !savedSecrets.inlinePrivateKey.isEmpty
-            || (host.authMode == .keychainKey && host.keyId != nil)
-        if existedBefore || hasCreds {
-            shellStore.openTerminal(for: host, forceNewTab: false)
-        } else {
-            shellStore.selectedTab = .hosts
-            shellStore.showNotice("已导入 PVE 节点「\(host.displayName)」，长按编辑填入 SSH 密码或密钥即可连接")
-        }
+        shellStore.openTerminal(for: host, forceNewTab: false)
     }
 
     private func infoRow(_ label: String, _ value: String) -> some View {

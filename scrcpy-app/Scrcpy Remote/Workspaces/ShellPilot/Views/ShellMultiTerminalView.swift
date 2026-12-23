@@ -333,6 +333,7 @@ private struct ShellActiveTerminalWorkspace: View {
                         primaryAction: nil
                     )
                 } else if case .disconnected(let reason) = tab.state {
+                    let matchedHost = store.hosts.first(where: { $0.id == tab.hostId })
                     statusOverlayCard(
                         icon: "wifi.slash",
                         tint: .orange,
@@ -340,7 +341,17 @@ private struct ShellActiveTerminalWorkspace: View {
                         subtitle: reason,
                         showSpinner: false,
                         primaryTitle: "重新连接",
-                        primaryAction: { tab.reconnect() }
+                        primaryAction: { tab.reconnect() },
+                        secondaryTitle: matchedHost != nil ? "修改账号密码" : nil,
+                        secondaryAction: matchedHost.map { host in
+                            {
+                                store.promptCredentials(
+                                    for: host,
+                                    destination: .terminal(forceNewTab: false),
+                                    reason: "请核对或更新该主机的 SSH 登录凭据"
+                                )
+                            }
+                        }
                     )
                 } else if case .hostKeyMismatch(let info) = tab.state {
                     hostKeyMismatchOverlay(info: info)
@@ -706,7 +717,9 @@ private struct ShellActiveTerminalWorkspace: View {
         subtitle: String,
         showSpinner: Bool,
         primaryTitle: String?,
-        primaryAction: (() -> Void)?
+        primaryAction: (() -> Void)?,
+        secondaryTitle: String? = nil,
+        secondaryAction: (() -> Void)? = nil
     ) -> some View {
         VStack(spacing: 12) {
             if showSpinner {
@@ -728,13 +741,25 @@ private struct ShellActiveTerminalWorkspace: View {
                 .lineLimit(4)
 
             if let primaryTitle, let primaryAction {
-                Button(action: primaryAction) {
-                    Text(primaryTitle)
-                        .font(.subheadline.weight(.semibold))
-                        .foregroundStyle(Color.black)
-                        .padding(.horizontal, 22)
-                        .padding(.vertical, 9)
-                        .background(Capsule().fill(Color.mint))
+                HStack(spacing: 10) {
+                    if let secondaryTitle, let secondaryAction {
+                        Button(action: secondaryAction) {
+                            Text(secondaryTitle)
+                                .font(.subheadline.weight(.semibold))
+                                .foregroundStyle(Color.mint)
+                                .padding(.horizontal, 16)
+                                .padding(.vertical, 9)
+                                .background(Capsule().fill(Color.mint.opacity(0.15)))
+                        }
+                    }
+                    Button(action: primaryAction) {
+                        Text(primaryTitle)
+                            .font(.subheadline.weight(.semibold))
+                            .foregroundStyle(Color.black)
+                            .padding(.horizontal, 20)
+                            .padding(.vertical, 9)
+                            .background(Capsule().fill(Color.mint))
+                    }
                 }
                 .padding(.top, 4)
             }

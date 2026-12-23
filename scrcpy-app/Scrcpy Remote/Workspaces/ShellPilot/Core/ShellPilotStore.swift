@@ -765,6 +765,17 @@ final class ShellTerminalTab: ObservableObject, Identifiable {
 
 // MARK: - Central ShellPilot Store
 
+struct ShellPendingAuthRequest: Identifiable, Equatable {
+    enum Destination: Equatable {
+        case terminal(forceNewTab: Bool)
+        case sftp
+    }
+    let id = UUID()
+    let host: ShellHostProfile
+    let destination: Destination
+    let reason: String?
+}
+
 @MainActor
 final class ShellPilotStore: ObservableObject {
     static let shared = ShellPilotStore()
@@ -788,6 +799,7 @@ final class ShellPilotStore: ObservableObject {
 
     @Published var actionNotice: String? = nil
     @Published var errorMessage: String? = nil
+    @Published var pendingAuthRequest: ShellPendingAuthRequest? = nil
 
     private var hasBootstrapped: Bool = false
     private var tsSyncCancellable: AnyCancellable?
@@ -1332,9 +1344,92 @@ final class ShellPilotStore: ObservableObject {
         )
     }
 
+    // MARK: - Credential Guard & Quick Auth Prompt
+
+    func hasCredentials(for host: ShellHostProfile) -> Bool {
+        let secrets = loadHostSecrets(for: host.id)
+        switch host.authMode {
+        case .password:
+            return !secrets.password.isEmpty
+        case .keychainKey:
+            guard let kid = host.keyId, !kid.isEmpty else { return false }
+            return !loadKeySecrets(for: kid).privateKeyPEM.isEmpty
+        case .inlineKey:
+            return !secrets.inlinePrivateKey.isEmpty
+        }
+    }
+
+    func promptCredentials(
+        for host: ShellHostProfile,
+        destination: ShellPendingAuthRequest.Destination,
+        reason: String? = nil
+    ) {
+        let latest = hosts.first(where: { $0.id == host.id }) ?? host
+        let req = ShellPendingAuthRequest(
+            host: latest,
+            destination: destination,
+            reason: reason
+        )
+        // Defer one runloop beat so SwiftUI finishes mounting ShellPilotRootView if we just switched workspaces.
+        DispatchQueue.main.asyncAfter(deadline: .now() + 0.12) { [weak self] in
+            self?.pendingAuthRequest = req
+        }
+    }
+
+    func submitQuickAuth(
+        request: ShellPendingAuthRequest,
+        username: String,
+        port: Int,
+        authMode: ShellAuthMode,
+        password: String,
+        keyId: String?
+    ) {
+        var updated = hosts.first(where: { $0.id == request.host.id }) ?? request.host
+        let cleanUser = username.trimmingCharacters(in: .whitespacesAndNewlines)
+        updated.username = cleanUser.isEmpty ? "root" : cleanUser
+        updated.port = (1...65535).contains(port) ? port : 22
+        updated.authMode = authMode
+        updated.keyId = authMode == .keychainKey ? keyId : nil
+
+        var secrets = loadHostSecrets(for: updated.id)
+        if authMode == .password {
+            secrets.password = password
+        }
+        saveHost(updated, secrets: secrets)
+        pendingAuthRequest = nil
+
+        switch request.destination {
+        case .terminal(let forceNewTab):
+            if !forceNewTab,
+               let existing = terminalTabs.first(where: { $0.hostId == updated.id }) {
+                activeTerminalTabId = existing.id
+                selectedTab = .terminals
+                isTerminalPresented = true
+                existing.reconnect()
+            } else {
+                openTerminalDirectly(for: updated, forceNewTab: forceNewTab)
+            }
+        case .sftp:
+            openSFTPDirectly(for: updated)
+        }
+    }
+
     // MARK: - Multi-Tab Terminal Controls
 
     func openTerminal(for host: ShellHostProfile, forceNewTab: Bool = false) {
+        let latest = hosts.first(where: { $0.id == host.id }) ?? host
+        if !hasCredentials(for: latest) {
+            promptCredentials(
+                for: latest,
+                destination: .terminal(forceNewTab: forceNewTab),
+                reason: "首次连接该主机，请输入 SSH 账号与密码（或选择密钥）"
+            )
+            return
+        }
+        openTerminalDirectly(for: latest, forceNewTab: forceNewTab)
+    }
+
+    private func openTerminalDirectly(for host: ShellHostProfile, forceNewTab: Bool) {
         let needsTabSwitch = selectedTab != .terminals
         let present = { [weak self] in
             guard let self else { return }
@@ -1405,6 +1500,19 @@ final class ShellPilotStore: ObservableObject {
     }
 
     func openSFTP(for host: ShellHostProfile) {
+        let latest = hosts.first(where: { $0.id == host.id }) ?? host
+        if !hasCredentials(for: latest) {
+            promptCredentials(
+                for: latest,
+                destination: .sftp,
+                reason: "打开 SFTP 前，请先输入 SSH 账号与密码（或选择密钥）"
+            )
+            return
+        }
+        openSFTPDirectly(for: latest)
+    }
+
+    private func openSFTPDirectly(for host: ShellHostProfile) {
         if isTerminalPresented {
             dismissTerminalToList()
         }

@@ -253,6 +253,8 @@ struct GuestDetailView: View {
     @State private var confirmAction: (action: String, label: String)?
     @State private var launchedTask: (node: String, upid: String, title: String)?
     @State private var errorAlert: String?
+    @State private var guestIP: String? = nil
+    @State private var isResolvingIP: Bool = false
 
     // Safe Delete VM state
     @State private var showDeleteSheet = false
@@ -281,6 +283,14 @@ struct GuestDetailView: View {
                         Text("\(g.type.label) · \(g.node)")
                             .font(.caption.weight(.semibold))
                             .foregroundStyle(.secondary)
+                        if let ip = guestIP, !ip.isEmpty {
+                            Text(ip)
+                                .font(.caption2.weight(.semibold).monospaced())
+                                .foregroundStyle(Color.mint)
+                                .padding(.horizontal, 8)
+                                .padding(.vertical, 3)
+                                .background(Color.mint.opacity(0.14), in: Capsule())
+                        }
                         Spacer()
                         if g.uptime > 0 {
                             Text("运行 \(Formatters.uptime(g.uptime))")
@@ -383,7 +393,7 @@ struct GuestDetailView: View {
                         NavigationLink {
                             XtermConsoleView(title: "\(g.name) (\(g.vmid))", node: g.node, guestType: g.type, vmid: g.vmid)
                         } label: {
-                            Label(g.type == .lxc ? "打开 Shell" : "串口终端", systemImage: "terminal.fill")
+                            Label(g.type == .lxc ? "PVE Shell" : "串口终端", systemImage: "rectangle.on.rectangle")
                                 .font(.subheadline.weight(.semibold))
                                 .frame(maxWidth: .infinity)
                                 .padding(.vertical, 6)
@@ -391,6 +401,28 @@ struct GuestDetailView: View {
                         .buttonStyle(.bordered)
                         .disabled(!g.isRunning)
                     }
+
+                    Button {
+                        Task { await openGuestInShellPilot(g) }
+                    } label: {
+                        HStack(spacing: 6) {
+                            if isResolvingIP {
+                                ProgressView().controlSize(.small)
+                            } else {
+                                Image(systemName: "terminal.fill")
+                            }
+                            Text(
+                                guestIP.map { "ShellPilot SSH 终端 (\($0))" } ?? "ShellPilot SSH 终端"
+                            )
+                            .font(.subheadline.weight(.semibold))
+                            .lineLimit(1)
+                        }
+                        .frame(maxWidth: .infinity)
+                        .padding(.vertical, 6)
+                    }
+                    .buttonStyle(.borderedProminent)
+                    .tint(.mint)
+                    .disabled(!g.isRunning || isResolvingIP)
 
                     LazyVGrid(columns: [GridItem(.flexible()), GridItem(.flexible())], spacing: 8) {
                         NavigationLink {
@@ -526,6 +558,7 @@ struct GuestDetailView: View {
             }
         }
         .task { await loadRrd() }
+        .task { await resolveGuestIPIfNeeded() }
         .task { await liveTrafficLoop() }
         .refreshable {
             await appState.refreshCluster()
@@ -633,6 +666,68 @@ struct GuestDetailView: View {
                 )
         }
         .disabled(disabled)
+    }
+
+    private func resolveGuestIPIfNeeded() async {
+        guard !appState.isDemoMode else { return }
+        if let ip = await appState.pveAPI.fetchGuestPrimaryIP(node: guest.node, type: guest.type, vmid: guest.vmid) {
+            guestIP = ip
+        }
+    }
+
+    private func openGuestInShellPilot(_ g: PveGuest) async {
+        guard !appState.isDemoMode else {
+            errorAlert = "演示模式下无法通过 ShellPilot 建立真实 SSH 连接。"
+            return
+        }
+
+        var ip = guestIP
+        if ip == nil || ip?.isEmpty == true {
+            isResolvingIP = true
+            ip = await appState.pveAPI.fetchGuestPrimaryIP(node: g.node, type: g.type, vmid: g.vmid)
+            guestIP = ip
+            isResolvingIP = false
+        }
+
+        guard let targetIP = ip, !targetIP.isEmpty else {
+            errorAlert = g.type == .lxc
+                ? "未能获取到容器 \(g.name) 的 IPv4 地址，请确认容器网络已就绪。"
+                : "未能获取到虚拟机 \(g.name) 的 IPv4 地址（需安装并启用 qemu-guest-agent，或配置静态 IP）。"
+            return
+        }
+
+        let isTailscaleIP = targetIP.hasPrefix("100.")
+        let serverRoute = appState.activeServer?.routeMode ?? .auto
+        let route: ShellRouteMode
+        let lanHost: String
+        let tsHost: String
+        if isTailscaleIP {
+            route = .tailscale
+            lanHost = ""
+            tsHost = targetIP
+        } else if serverRoute == .tailscale {
+            route = .tailscale
+            lanHost = targetIP
+            tsHost = targetIP
+        } else {
+            route = .auto
+            lanHost = targetIP
+            tsHost = targetIP
+        }
+
+        let shellStore = ShellPilotStore.shared
+        let host = shellStore.findOrCreateHost(
+            name: g.name.isEmpty ? "\(g.type.label)-\(g.vmid)" : g.name,
+            groupName: g.type == .lxc ? "Proxmox 容器" : "Proxmox 虚拟机",
+            routeMode: route,
+            lanHost: lanHost,
+            tailscaleHost: tsHost,
+            port: 22,
+            username: "root",
+            osVendorId: "linux"
+        )
+        WorkspaceManager.shared.switchTo(.shellPilot)
+        shellStore.openTerminal(for: host, forceNewTab: false)
     }
 
     private func loadRrd() async {

@@ -1,6 +1,87 @@
 import Charts
 import SwiftUI
+import UIKit
 import WebKit
+
+// MARK: - Scroll-Friendly Horizontal Chart Scrub Overlay
+
+/// Uses UIKit gesture delegation so vertical drags ALWAYS fall through to the enclosing
+/// ScrollView (preventing scroll lockups on trend charts), while horizontal swipes scrub
+/// data points and taps toggle point inspection.
+private struct ChartHorizontalScrubOverlay: UIViewRepresentable {
+    let onTap: (CGPoint) -> Void
+    let onScrubChanged: (CGPoint) -> Void
+    let onScrubEnded: () -> Void
+
+    func makeCoordinator() -> Coordinator {
+        Coordinator(onTap: onTap, onScrubChanged: onScrubChanged, onScrubEnded: onScrubEnded)
+    }
+
+    func makeUIView(context: Context) -> UIView {
+        let view = UIView(frame: .zero)
+        view.backgroundColor = .clear
+
+        let pan = UIPanGestureRecognizer(target: context.coordinator, action: #selector(Coordinator.handlePan(_:)))
+        pan.delegate = context.coordinator
+        pan.cancelsTouchesInView = false
+        view.addGestureRecognizer(pan)
+
+        let tap = UITapGestureRecognizer(target: context.coordinator, action: #selector(Coordinator.handleTap(_:)))
+        tap.cancelsTouchesInView = false
+        view.addGestureRecognizer(tap)
+
+        return view
+    }
+
+    func updateUIView(_ uiView: UIView, context: Context) {
+        context.coordinator.onTap = onTap
+        context.coordinator.onScrubChanged = onScrubChanged
+        context.coordinator.onScrubEnded = onScrubEnded
+    }
+
+    final class Coordinator: NSObject, UIGestureRecognizerDelegate {
+        var onTap: (CGPoint) -> Void
+        var onScrubChanged: (CGPoint) -> Void
+        var onScrubEnded: () -> Void
+
+        init(
+            onTap: @escaping (CGPoint) -> Void,
+            onScrubChanged: @escaping (CGPoint) -> Void,
+            onScrubEnded: @escaping () -> Void
+        ) {
+            self.onTap = onTap
+            self.onScrubChanged = onScrubChanged
+            self.onScrubEnded = onScrubEnded
+        }
+
+        func gestureRecognizerShouldBegin(_ gestureRecognizer: UIGestureRecognizer) -> Bool {
+            guard let pan = gestureRecognizer as? UIPanGestureRecognizer,
+                  let view = pan.view else {
+                return true
+            }
+            let velocity = pan.velocity(in: view)
+            // Only claim clearly horizontal scrubs; let all vertical/diagonal scrolls pass to ScrollView.
+            return abs(velocity.x) > abs(velocity.y) * 1.35
+        }
+
+        @objc func handlePan(_ gr: UIPanGestureRecognizer) {
+            guard let view = gr.view else { return }
+            switch gr.state {
+            case .began, .changed:
+                onScrubChanged(gr.location(in: view))
+            case .ended, .cancelled, .failed:
+                onScrubEnded()
+            default:
+                break
+            }
+        }
+
+        @objc func handleTap(_ gr: UITapGestureRecognizer) {
+            guard let view = gr.view else { return }
+            onTap(gr.location(in: view))
+        }
+    }
+}
 
 // MARK: - Metric Progress Row
 
@@ -321,32 +402,22 @@ struct RrdChartCard: View {
                     }
                     .chartOverlay { proxy in
                         GeometryReader { geo in
-                            Rectangle()
-                                .fill(.clear)
-                                .contentShape(Rectangle())
-                                .gesture(
-                                    LongPressGesture(minimumDuration: 0.15)
-                                        .sequenced(before: DragGesture(minimumDistance: 0))
-                                        .onChanged { value in
-                                            if case .second(true, let drag) = value, let loc = drag?.location {
-                                                updateInspection(at: loc, proxy: proxy, geo: geo)
-                                            }
-                                        }
-                                        .onEnded { _ in
-                                            inspectedPoint = nil
-                                        }
-                                )
-                                .simultaneousGesture(
-                                    SpatialTapGesture()
-                                        .onEnded { tap in
-                                            let tapped = pointFor(location: tap.location, proxy: proxy, geo: geo)
-                                            if let tapped, tapped.id == inspectedPoint?.id {
-                                                inspectedPoint = nil
-                                            } else {
-                                                inspectedPoint = tapped
-                                            }
-                                        }
-                                )
+                            ChartHorizontalScrubOverlay(
+                                onTap: { loc in
+                                    let tapped = pointFor(location: loc, proxy: proxy, geo: geo)
+                                    if let tapped, tapped.id == inspectedPoint?.id {
+                                        inspectedPoint = nil
+                                    } else {
+                                        inspectedPoint = tapped
+                                    }
+                                },
+                                onScrubChanged: { loc in
+                                    updateInspection(at: loc, proxy: proxy, geo: geo)
+                                },
+                                onScrubEnded: {
+                                    inspectedPoint = nil
+                                }
+                            )
                         }
                     }
                     .frame(height: 190)

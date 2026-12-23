@@ -379,6 +379,88 @@ final class PveAPIClient {
         return try await getDict("/nodes/\(node)/\(type.rawValue)/\(vmid)/config")
     }
 
+    /// Resolves the primary non-loopback IPv4 address for an LXC container or QEMU VM.
+    /// Tries live interface / guest-agent endpoints first, then falls back to static config (`net0` / `ipconfig0`).
+    func fetchGuestPrimaryIP(node: String, type: PveGuestType, vmid: Int) async -> String? {
+        if demoMode { return nil }
+
+        func isUsableIPv4(_ ip: String) -> Bool {
+            let clean = ip.trimmingCharacters(in: .whitespacesAndNewlines)
+            guard !clean.isEmpty,
+                  !clean.hasPrefix("127."),
+                  !clean.hasPrefix("169.254."),
+                  !clean.hasPrefix("0."),
+                  clean != "dhcp",
+                  clean != "manual" else { return false }
+            let parts = clean.split(separator: ".")
+            return parts.count == 4 && parts.allSatisfy { Int($0).map { $0 >= 0 && $0 <= 255 } ?? false }
+        }
+
+        func stripCIDR(_ raw: String) -> String {
+            raw.split(separator: "/").first.map(String.init)?.trimmingCharacters(in: .whitespacesAndNewlines) ?? ""
+        }
+
+        if type == .lxc {
+            // 1. Live LXC network interfaces
+            if let ifaces = try? await getArray("/nodes/\(node)/lxc/\(vmid)/interfaces") {
+                for iface in ifaces {
+                    let name = (iface["name"] as? String ?? "").lowercased()
+                    if name == "lo" || name.hasPrefix("docker") || name.hasPrefix("veth") || name.hasPrefix("br-") {
+                        continue
+                    }
+                    if let inet = iface["inet"] as? String {
+                        let ip = stripCIDR(inet)
+                        if isUsableIPv4(ip) { return ip }
+                    }
+                }
+                for iface in ifaces {
+                    let name = (iface["name"] as? String ?? "").lowercased()
+                    if name == "lo" { continue }
+                    if let inet = iface["inet"] as? String {
+                        let ip = stripCIDR(inet)
+                        if isUsableIPv4(ip) { return ip }
+                    }
+                }
+            }
+        } else {
+            // 1. QEMU Guest Agent network interfaces
+            if let agentResp = try? await getDict("/nodes/\(node)/qemu/\(vmid)/agent/network-get-interfaces"),
+               let resultArr = agentResp["result"] as? [[String: Any]] {
+                for iface in resultArr {
+                    let name = (iface["name"] as? String ?? "").lowercased()
+                    if name == "lo" || name.hasPrefix("docker") || name.hasPrefix("veth") || name.hasPrefix("br-") {
+                        continue
+                    }
+                    if let addrs = iface["ip-addresses"] as? [[String: Any]] {
+                        for addr in addrs {
+                            let ipType = (addr["ip-address-type"] as? String ?? "").lowercased()
+                            let ip = stripCIDR(addr["ip-address"] as? String ?? "")
+                            if ipType == "ipv4" && isUsableIPv4(ip) {
+                                return ip
+                            }
+                        }
+                    }
+                }
+            }
+        }
+
+        // 2. Fallback: parse static IP from LXC `net0`..`net3` or QEMU cloud-init `ipconfig0`..`ipconfig3`
+        if let cfg = try? await fetchGuestConfig(node: node, type: type, vmid: vmid) {
+            let prefix = type == .lxc ? "net" : "ipconfig"
+            for idx in 0..<4 {
+                guard let val = cfg["\(prefix)\(idx)"] as? String else { continue }
+                for item in val.split(separator: ",") {
+                    let kv = item.split(separator: "=", maxSplits: 1)
+                    if kv.count == 2 && kv[0].trimmingCharacters(in: .whitespaces).lowercased() == "ip" {
+                        let ip = stripCIDR(String(kv[1]))
+                        if isUsableIPv4(ip) { return ip }
+                    }
+                }
+            }
+        }
+        return nil
+    }
+
     func updateGuestConfig(node: String, type: PveGuestType, vmid: Int, params: [String: String]) async throws {
         if demoMode {
             DemoClusterStore.shared.updateGuestConfig(vmid: vmid, params: params)
