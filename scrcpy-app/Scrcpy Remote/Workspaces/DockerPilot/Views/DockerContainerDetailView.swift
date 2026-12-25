@@ -21,6 +21,7 @@ struct DockerContainerDetailView: View {
     @State private var revealSecrets: Bool = false
     @State private var showExecSheet: Bool = false
     @State private var showDeleteConfirm: Bool = false
+    @State private var showServiceDownConfirm: Bool = false
     @State private var editingComposeProject: DockerComposeProjectSummary? = nil
     @State private var activeContainerId: String? = nil
     @State private var isActing: Bool = false
@@ -211,6 +212,26 @@ struct DockerContainerDetailView: View {
             }
             Button("取消", role: .cancel) {}
         }
+        .confirmationDialog(
+            "确认对服务「\(resolvedComposeServiceName)」执行 down？",
+            isPresented: $showServiceDownConfirm,
+            titleVisibility: .visible
+        ) {
+            Button("停止并移除该服务 (down)", role: .destructive) {
+                if let proj = resolvedComposeProject, !resolvedComposeServiceName.isEmpty {
+                    Task {
+                        await runComposeOperation(
+                            project: proj,
+                            action: "down",
+                            service: resolvedComposeServiceName
+                        )
+                    }
+                }
+            }
+            Button("取消", role: .cancel) {}
+        } message: {
+            Text("将执行 docker compose rm -s -f \(resolvedComposeServiceName)，仅停止并移除当前服务容器，不影响同项目栈的其他服务与数据卷。")
+        }
     }
 
     // MARK: - Header & Controls
@@ -366,6 +387,9 @@ struct DockerContainerDetailView: View {
                             }
                             actionButton("拉取更新", icon: "arrow.down.circle", tint: .blue) {
                                 await runComposeOperation(project: project, action: "pull_up", service: serviceName)
+                            }
+                            actionButton("down", icon: "stop.circle.fill", tint: .red) {
+                                showServiceDownConfirm = true
                             }
                         }
                     }

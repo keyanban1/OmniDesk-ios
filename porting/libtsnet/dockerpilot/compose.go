@@ -675,6 +675,9 @@ func (m *Manager) RunComposeActionStream(ctx context.Context, req ComposeActionR
 		case "up":
 			return fmt.Sprintf("%s %sup -d%s", bin, fileFlag, svcSuffix), nil
 		case "down":
+			if svc != "" {
+				return fmt.Sprintf("%s %srm -s -f%s", bin, fileFlag, svcSuffix), nil
+			}
 			return fmt.Sprintf("%s %sdown", bin, fileFlag), nil
 		case "restart":
 			return fmt.Sprintf("%s %srestart%s", bin, fileFlag, svcSuffix), nil

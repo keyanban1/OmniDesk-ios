@@ -782,6 +782,23 @@ services:
 		t.Fatalf("unexpected compose pull_up command: %q", gotPullUp)
 	}
 
+	svcDownRes, err := mgr.RunComposeAction(context.Background(), ComposeActionRequest{
+		ProjectName: "edge-stack",
+		WorkingDir:  "/opt/docker/edge-stack",
+		ComposeFile: "/opt/docker/edge-stack/docker-compose.yml",
+		Action:      "down",
+		Service:     "worker",
+	})
+	if err != nil || !svcDownRes.OK {
+		t.Fatalf("RunComposeAction single-service down failed: %+v err=%v", svcDownRes, err)
+	}
+	cmdMu.Lock()
+	gotSvcDown := lastExecCmd
+	cmdMu.Unlock()
+	if !strings.Contains(gotSvcDown, "rm -s -f -- 'worker'") {
+		t.Fatalf("unexpected single-service compose down command: %q", gotSvcDown)
+	}
+
 	// Verify daemon reload (systemctl daemon-reload), start, stop, restart commands over SSH
 	reloadRes, err := mgr.RunDaemonAction(context.Background(), "reload")
 	if err != nil || !reloadRes.OK {
