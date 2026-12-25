@@ -157,11 +157,11 @@ struct ShellTerminalToolboxPanel: View {
                         controlKey("END") { tab.sendText("\u{1B}[F") }
                     }
                     HStack(spacing: 6) {
-                        controlKey("PGUP") { tab.sendText("\u{1B}[5~") }
-                        controlKey("PGDN") { tab.sendText("\u{1B}[6~") }
+                        controlKey("PGUP", repeatable: true) { tab.sendText("\u{1B}[5~") }
+                        controlKey("PGDN", repeatable: true) { tab.sendText("\u{1B}[6~") }
                     }
                     HStack(spacing: 6) {
-                        controlKey("DEL") { tab.sendText("\u{1B}[3~") }
+                        controlKey("DEL", repeatable: true) { tab.sendText("\u{1B}[3~") }
                         controlKey("PASTE") {
                             if let text = UIPasteboard.general.string, !text.isEmpty {
                                 tab.sendText(text)
@@ -211,37 +211,54 @@ struct ShellTerminalToolboxPanel: View {
     }
 
     private func dpadKey(systemImage: String, seq: String) -> some View {
-        Button {
-            UIImpactFeedbackGenerator(style: .light).impactOccurred()
-            tab.sendText(seq)
-        } label: {
+        ShellDirectRepeatKeyButton(
+            onFire: { tab.sendText(seq) }
+        ) { isPressed in
             Image(systemName: systemImage)
                 .font(.system(size: 16, weight: .bold))
-                .foregroundStyle(theme.foregroundColor)
+                .foregroundStyle(isPressed ? Color.black : theme.foregroundColor)
                 .frame(width: 44, height: 42)
                 .background(
                     RoundedRectangle(cornerRadius: 10, style: .continuous)
-                        .fill(theme.foregroundColor.opacity(0.13))
+                        .fill(isPressed ? Color.mint : theme.foregroundColor.opacity(0.13))
                 )
         }
-        .buttonStyle(.plain)
     }
 
-    private func controlKey(_ title: String, highlighted: Bool = false, action: @escaping () -> Void) -> some View {
-        Button {
-            UIImpactFeedbackGenerator(style: .light).impactOccurred()
-            action()
-        } label: {
-            Text(title)
-                .font(.system(size: 12, weight: .semibold, design: .monospaced))
-                .foregroundStyle(highlighted ? Color.black : theme.foregroundColor)
-                .frame(maxWidth: .infinity, minHeight: 32)
-                .background(
-                    RoundedRectangle(cornerRadius: 8, style: .continuous)
-                        .fill(highlighted ? Color.mint : theme.foregroundColor.opacity(0.12))
-                )
+    @ViewBuilder
+    private func controlKey(
+        _ title: String,
+        highlighted: Bool = false,
+        repeatable: Bool = false,
+        action: @escaping () -> Void
+    ) -> some View {
+        if repeatable {
+            ShellDirectRepeatKeyButton(onFire: action) { isPressed in
+                Text(title)
+                    .font(.system(size: 12, weight: .semibold, design: .monospaced))
+                    .foregroundStyle((highlighted || isPressed) ? Color.black : theme.foregroundColor)
+                    .frame(maxWidth: .infinity, minHeight: 32)
+                    .background(
+                        RoundedRectangle(cornerRadius: 8, style: .continuous)
+                            .fill((highlighted || isPressed) ? Color.mint : theme.foregroundColor.opacity(0.12))
+                    )
+            }
+        } else {
+            Button {
+                UIImpactFeedbackGenerator(style: .light).impactOccurred()
+                action()
+            } label: {
+                Text(title)
+                    .font(.system(size: 12, weight: .semibold, design: .monospaced))
+                    .foregroundStyle(highlighted ? Color.black : theme.foregroundColor)
+                    .frame(maxWidth: .infinity, minHeight: 32)
+                    .background(
+                        RoundedRectangle(cornerRadius: 8, style: .continuous)
+                            .fill(highlighted ? Color.mint : theme.foregroundColor.opacity(0.12))
+                    )
+            }
+            .buttonStyle(.plain)
         }
-        .buttonStyle(.plain)
     }
 
     private func comboKey(_ title: String, byte: UInt8) -> some View {
@@ -536,5 +553,53 @@ struct ShellTerminalToolboxPanel: View {
             green: Double((hex >> 8) & 0xFF) / 255.0,
             blue: Double(hex & 0xFF) / 255.0
         )
+    }
+}
+
+// MARK: - Instant Touch-Down Hold-to-Repeat Key Button (D-Pad / Keypad)
+
+private struct ShellDirectRepeatKeyButton<Label: View>: View {
+    let onFire: () -> Void
+    @ViewBuilder let label: (_ isPressed: Bool) -> Label
+
+    @State private var isPressed: Bool = false
+    @State private var repeatTask: Task<Void, Never>? = nil
+
+    var body: some View {
+        label(isPressed)
+            .contentShape(Rectangle())
+            .gesture(
+                DragGesture(minimumDistance: 0)
+                    .onChanged { _ in
+                        guard !isPressed else { return }
+                        isPressed = true
+                        UIImpactFeedbackGenerator(style: .light).impactOccurred()
+                        onFire()
+                        startRepeatLoop()
+                    }
+                    .onEnded { _ in
+                        stopRepeatLoop()
+                    }
+            )
+            .onDisappear {
+                stopRepeatLoop()
+            }
+    }
+
+    private func startRepeatLoop() {
+        repeatTask?.cancel()
+        repeatTask = Task { @MainActor in
+            try? await Task.sleep(nanoseconds: 280_000_000)
+            while !Task.isCancelled && isPressed {
+                onFire()
+                try? await Task.sleep(nanoseconds: 65_000_000)
+            }
+        }
+    }
+
+    private func stopRepeatLoop() {
+        repeatTask?.cancel()
+        repeatTask = nil
+        isPressed = false
     }
 }

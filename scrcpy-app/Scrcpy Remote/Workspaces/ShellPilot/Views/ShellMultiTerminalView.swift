@@ -682,9 +682,28 @@ private struct ShellActiveTerminalWorkspace: View {
                 tab.sendBytes(bytes)
             }
         case .text(let str):
-            extraKeyButton(key.label, highlighted: false, theme: theme) {
-                tab.sendText(str)
+            if Self.isRepeatableSequence(str) {
+                ShellScrollSafeRepeatKeyButton(
+                    label: key.label,
+                    theme: theme
+                ) {
+                    tab.sendText(str)
+                }
+            } else {
+                extraKeyButton(key.label, highlighted: false, theme: theme) {
+                    tab.sendText(str)
+                }
             }
+        }
+    }
+
+    private static func isRepeatableSequence(_ seq: String) -> Bool {
+        switch seq {
+        case "\u{1B}[A", "\u{1B}[B", "\u{1B}[C", "\u{1B}[D",
+             "\u{1B}[3~", "\u{1B}[5~", "\u{1B}[6~":
+            return true
+        default:
+            return false
         }
     }
 
@@ -861,7 +880,6 @@ private struct ShellActiveTerminalWorkspace: View {
             withAnimation(.easeInOut(duration: 0.2)) {
                 isToolboxPanelVisible = false
             }
-            _ = tab.ensureTerminalView().becomeFirstResponder()
         } else {
             tab.resignKeyboard()
             withAnimation(.easeInOut(duration: 0.2)) {
@@ -884,7 +902,9 @@ private struct ShellActiveTerminalWorkspace: View {
             withAnimation(.easeInOut(duration: 0.2)) {
                 isToolboxPanelVisible = false
             }
-            _ = tv.becomeFirstResponder()
+            if tv.isFirstResponder {
+                _ = tv.resignFirstResponder()
+            }
         } else if tv.isFirstResponder {
             _ = tv.resignFirstResponder()
         } else {
@@ -1035,7 +1055,7 @@ fileprivate final class ShellSelectionLoupeView: UIView {
         let marginX: CGFloat = 10
         let clampedX = min(max(hostPoint.x, halfW + marginX), max(halfW + marginX, hostView.bounds.width - halfW - marginX))
         let preferredY = hostPoint.y - 70
-        let finalY: CGFloat = (preferredY - halfH < -16) ? min(hostView.bounds.height - halfH - 8, hostPoint.y + 66) : preferredY
+        let finalY: CGFloat = (preferredY - halfH < 4) ? min(hostView.bounds.height - halfH - 8, hostPoint.y + 66) : preferredY
         center = CGPoint(x: clampedX, y: finalY)
 
         if !isLoupeVisible {
@@ -1054,7 +1074,7 @@ fileprivate final class ShellSelectionLoupeView: UIView {
         )
 
         let now = CFAbsoluteTimeGetCurrent()
-        let minInterval: CFAbsoluteTime = 0.025
+        let minInterval: CFAbsoluteTime = 0.032
         pendingRenderWorkItem?.cancel()
 
         let renderBlock = { [weak self, weak terminalView] in
@@ -1092,6 +1112,9 @@ fileprivate final class ShellSelectionLoupeView: UIView {
     }
 
     private func renderSnapshot(from terminalView: UIView, visiblePoint: CGPoint, fillColor: UIColor) {
+        let tvSize = terminalView.bounds.size
+        guard tvSize.width > 1, tvSize.height > 1 else { return }
+
         let format = UIGraphicsImageRendererFormat()
         format.scale = UIScreen.main.scale
         format.opaque = true
@@ -1100,17 +1123,34 @@ fileprivate final class ShellSelectionLoupeView: UIView {
             fillColor.setFill()
             ctx.fill(CGRect(origin: .zero, size: loupeSize))
 
+            // Use drawHierarchy with an explicit scaled viewport rect so UIScrollView contentOffset
+            // changes (e.g. when the software keyboard shifts the terminal up) NEVER misalign the loupe.
+            if terminalView.window != nil {
+                let drawRect = CGRect(
+                    x: loupeSize.width * 0.5 - visiblePoint.x * zoomScale,
+                    y: loupeSize.height * 0.5 - visiblePoint.y * zoomScale,
+                    width: tvSize.width * zoomScale,
+                    height: tvSize.height * zoomScale
+                )
+                if terminalView.drawHierarchy(in: drawRect, afterScreenUpdates: false) {
+                    return
+                }
+            }
+
+            // Fallback to layer.render with scroll contentOffset explicitly compensated.
+            let scrollOffset = (terminalView as? UIScrollView)?.contentOffset ?? .zero
+            let contentPoint = CGPoint(x: visiblePoint.x + scrollOffset.x, y: visiblePoint.y + scrollOffset.y)
             let cg = ctx.cgContext
             cg.interpolationQuality = .high
             cg.translateBy(x: loupeSize.width * 0.5, y: loupeSize.height * 0.5)
             cg.scaleBy(x: zoomScale, y: zoomScale)
-            cg.translateBy(x: -visiblePoint.x, y: -visiblePoint.y)
+            cg.translateBy(x: -contentPoint.x, y: -contentPoint.y)
 
             let srcW = loupeSize.width / zoomScale + 4
             let srcH = loupeSize.height / zoomScale + 4
             let clipRect = CGRect(
-                x: visiblePoint.x - srcW * 0.5,
-                y: visiblePoint.y - srcH * 0.5,
+                x: contentPoint.x - srcW * 0.5,
+                y: contentPoint.y - srcH * 0.5,
                 width: srcW,
                 height: srcH
             )
@@ -1135,6 +1175,13 @@ fileprivate final class ShellTerminalContainerView: UIView {
         fatalError("init(coder:) has not been implemented")
     }
 
+    override func layoutSubviews() {
+        super.layoutSubviews()
+        if let tv = attachedTerminalView, tv.superview === self, tv.frame != bounds {
+            tv.frame = bounds
+        }
+    }
+
     func attach(_ tv: ShellPilotTerminalView) {
         attachedTerminalView = tv
         if tv.superview !== self {
@@ -1142,6 +1189,8 @@ fileprivate final class ShellTerminalContainerView: UIView {
             tv.frame = bounds
             tv.autoresizingMask = [.flexibleWidth, .flexibleHeight]
             insertSubview(tv, belowSubview: loupeView)
+        } else if tv.frame != bounds {
+            tv.frame = bounds
         }
         bringSubviewToFront(loupeView)
     }
@@ -1465,6 +1514,77 @@ private struct ShellTerminalRepresentable: UIViewRepresentable {
             }
             return false
         }
+    }
+}
+
+// MARK: - Scroll-Safe Hold-to-Repeat Extra Key Button
+
+private struct ShellScrollSafeRepeatKeyButton: View {
+    let label: String
+    let theme: SSHTerminalTheme
+    let action: () -> Void
+
+    @State private var isHolding: Bool = false
+    @State private var didRepeat: Bool = false
+    @State private var repeatTask: Task<Void, Never>? = nil
+
+    var body: some View {
+        Button {
+            if didRepeat {
+                didRepeat = false
+                return
+            }
+            UIImpactFeedbackGenerator(style: .light).impactOccurred()
+            action()
+        } label: {
+            Text(label)
+                .font(.system(size: 12, weight: .semibold, design: .monospaced))
+                .foregroundStyle(isHolding ? Color.black : theme.foregroundColor)
+                .padding(.horizontal, 10)
+                .frame(minWidth: 34, minHeight: 30)
+                .background(
+                    RoundedRectangle(cornerRadius: 7, style: .continuous)
+                        .fill(isHolding ? Color.mint : theme.foregroundColor.opacity(0.12))
+                )
+        }
+        .buttonStyle(.plain)
+        .onLongPressGesture(
+            minimumDuration: 0.28,
+            maximumDistance: 14,
+            pressing: { pressing in
+                if pressing {
+                    startHoldRepeat()
+                } else {
+                    stopHoldRepeat()
+                }
+            },
+            perform: {}
+        )
+        .onDisappear {
+            stopHoldRepeat()
+        }
+    }
+
+    private func startHoldRepeat() {
+        repeatTask?.cancel()
+        didRepeat = false
+        repeatTask = Task { @MainActor in
+            try? await Task.sleep(nanoseconds: 280_000_000)
+            guard !Task.isCancelled else { return }
+            isHolding = true
+            didRepeat = true
+            UIImpactFeedbackGenerator(style: .light).impactOccurred()
+            while !Task.isCancelled {
+                action()
+                try? await Task.sleep(nanoseconds: 65_000_000)
+            }
+        }
+    }
+
+    private func stopHoldRepeat() {
+        repeatTask?.cancel()
+        repeatTask = nil
+        isHolding = false
     }
 }
 
