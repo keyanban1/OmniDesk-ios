@@ -1508,7 +1508,8 @@ private struct ShellTerminalRepresentable: UIViewRepresentable {
                 loupe.hide()
 
                 if state == .ended && !didLongPress && tv.suppressSystemKeyboard && moved < 10 {
-                    DispatchQueue.main.async { [weak tv] in
+                    Task { @MainActor [weak tv] in
+                        await Task.yield()
                         guard let tv, tv.suppressSystemKeyboard else { return }
                         if !tv.isTerminalSelectionActive {
                             if wasSelectionAtStart {
