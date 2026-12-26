@@ -386,7 +386,7 @@ private struct ShellActiveTerminalWorkspace: View {
                         withAnimation(.easeInOut(duration: 0.2)) {
                             isToolboxPanelVisible = false
                         }
-                        _ = tab.ensureTerminalView().becomeFirstResponder()
+                        tab.ensureTerminalView().showSystemKeyboard()
                     }
                 )
                 .environmentObject(store)
@@ -902,13 +902,11 @@ private struct ShellActiveTerminalWorkspace: View {
             withAnimation(.easeInOut(duration: 0.2)) {
                 isToolboxPanelVisible = false
             }
-            if tv.isFirstResponder {
-                _ = tv.resignFirstResponder()
-            }
-        } else if tv.isFirstResponder {
-            _ = tv.resignFirstResponder()
+            tv.hideSystemKeyboard()
+        } else if tv.isSystemKeyboardActive {
+            tv.hideSystemKeyboard()
         } else {
-            _ = tv.becomeFirstResponder()
+            tv.showSystemKeyboard()
         }
     }
 
@@ -1291,6 +1289,7 @@ private struct ShellTerminalRepresentable: UIViewRepresentable {
         private var loupeTouchStartPoint: CGPoint = .zero
         private var loupeWasSelectionActiveAtStart: Bool = false
         private var loupeActiveForCurrentTouch: Bool = false
+        private var loupeDidTriggerLongPress: Bool = false
         private var loupeArmTask: Task<Void, Never>?
 
         init(tab: ShellTerminalTab, onDoubleTap: @escaping () -> Void) {
@@ -1350,11 +1349,19 @@ private struct ShellTerminalRepresentable: UIViewRepresentable {
             guard gr.state == .began,
                   let tv = gr.view as? ShellPilotTerminalView else { return }
 
+            loupeDidTriggerLongPress = true
             let point = gr.location(in: tv)
             UIImpactFeedbackGenerator(style: .medium).impactOccurred()
 
-            if !tv.isFirstResponder {
-                _ = tv.becomeFirstResponder()
+            // Preserve the exact keyboard visibility state:
+            // - If the software keyboard is currently closed, suppress it via dummy inputView
+            //   so selection handles & the Copy menu work without popping up the keyboard.
+            // - If the software keyboard is already open, keep it open untouched.
+            if !tv.isSystemKeyboardActive {
+                tv.suppressSystemKeyboard = true
+                if tv.isFirstResponder {
+                    tv.reloadInputViews()
+                }
             }
 
             // Invoke SwiftTerm's built-in `doubleTap(_:)` word/expression selector at the exact
@@ -1374,7 +1381,7 @@ private struct ShellTerminalRepresentable: UIViewRepresentable {
             }
 
             // Fallback (e.g. long-pressing on blank space): invoke SwiftTerm's native longPress menu
-            // so the user can still Paste or Select All.
+            // so the user can still Paste or Select All without opening the keyboard.
             let longPressSel = NSSelectorFromString("longPress:")
             if tv.responds(to: longPressSel) {
                 _ = tv.perform(longPressSel, with: gr)
@@ -1426,6 +1433,7 @@ private struct ShellTerminalRepresentable: UIViewRepresentable {
                 loupeTouchStartPoint = pointInHost
                 loupeWasSelectionActiveAtStart = tv.isTerminalSelectionActive
                 loupeActiveForCurrentTouch = false
+                loupeDidTriggerLongPress = false
 
                 if loupeWasSelectionActiveAtStart {
                     loupeArmTask = Task { @MainActor [weak self, weak container, weak touch] in
@@ -1489,11 +1497,30 @@ private struct ShellTerminalRepresentable: UIViewRepresentable {
                 }
 
             case .ended, .cancelled, .failed:
+                let wasSelectionAtStart = loupeWasSelectionActiveAtStart
+                let didLongPress = loupeDidTriggerLongPress
+                let moved = hypot(pointInHost.x - loupeTouchStartPoint.x, pointInHost.y - loupeTouchStartPoint.y)
                 loupeArmTask?.cancel()
                 loupeArmTask = nil
                 loupeActiveForCurrentTouch = false
                 loupeWasSelectionActiveAtStart = false
+                loupeDidTriggerLongPress = false
                 loupe.hide()
+
+                if state == .ended && !didLongPress && tv.suppressSystemKeyboard && moved < 10 {
+                    DispatchQueue.main.async { [weak tv] in
+                        guard let tv, tv.suppressSystemKeyboard else { return }
+                        if !tv.isTerminalSelectionActive {
+                            if wasSelectionAtStart {
+                                // Selection was just dismissed; keep keyboard closed and reset state.
+                                tv.hideSystemKeyboard()
+                            } else {
+                                // User tapped the terminal with no selection active; restore normal keyboard.
+                                tv.showSystemKeyboard()
+                            }
+                        }
+                    }
+                }
 
             default:
                 break

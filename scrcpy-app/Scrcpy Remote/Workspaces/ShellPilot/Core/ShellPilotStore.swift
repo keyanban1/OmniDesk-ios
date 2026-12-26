@@ -24,7 +24,36 @@ enum ShellPilotTab: Int, Hashable {
 
 final class ShellPilotTerminalView: TerminalView {
     private static let backspaceSentinel = "\u{200B}"
+    private let emptyKeyboardInputView = UIView(frame: .zero)
     var isSuppressingSentinelSend: Bool = false
+
+    /// When true, `inputView` returns a zero-size dummy view so UIKit selection handles
+    /// and Copy/Paste menus can remain active without raising the iOS software keyboard.
+    var suppressSystemKeyboard: Bool = false
+
+    var isSystemKeyboardActive: Bool {
+        isFirstResponder && !suppressSystemKeyboard
+    }
+
+    override var inputView: UIView? {
+        suppressSystemKeyboard ? emptyKeyboardInputView : super.inputView
+    }
+
+    func showSystemKeyboard() {
+        suppressSystemKeyboard = false
+        if isFirstResponder {
+            reloadInputViews()
+        } else {
+            _ = becomeFirstResponder()
+        }
+    }
+
+    func hideSystemKeyboard() {
+        suppressSystemKeyboard = false
+        if isFirstResponder {
+            _ = resignFirstResponder()
+        }
+    }
 
     private static let installHasTextOverrideOnce: Void = {
         let selector = NSSelectorFromString("hasText")
@@ -359,9 +388,7 @@ final class ShellTerminalTab: ObservableObject, Identifiable {
     }
 
     func resignKeyboard() {
-        if let tv = ownedTerminalView, tv.isFirstResponder {
-            _ = tv.resignFirstResponder()
-        }
+        ownedTerminalView?.hideSystemKeyboard()
     }
 
     func disconnect(silent: Bool = false) {
