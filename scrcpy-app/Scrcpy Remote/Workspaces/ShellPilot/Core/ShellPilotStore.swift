@@ -35,10 +35,6 @@ final class ShellPilotTerminalView: TerminalView {
         isFirstResponder && !suppressSystemKeyboard
     }
 
-    override var inputView: UIView? {
-        suppressSystemKeyboard ? emptyKeyboardInputView : super.inputView
-    }
-
     func showSystemKeyboard() {
         suppressSystemKeyboard = false
         if isFirstResponder {
@@ -67,8 +63,26 @@ final class ShellPilotTerminalView: TerminalView {
         }
     }()
 
+    private static let installInputViewOverrideOnce: Void = {
+        let selector = NSSelectorFromString("inputView")
+        let block: @convention(block) (AnyObject) -> UIView? = { obj in
+            if let tv = obj as? ShellPilotTerminalView, tv.suppressSystemKeyboard {
+                return tv.emptyKeyboardInputView
+            }
+            return nil
+        }
+        let imp = imp_implementationWithBlock(block)
+        if let superMethod = class_getInstanceMethod(TerminalView.self, selector),
+           let typeEncoding = method_getTypeEncoding(superMethod) {
+            class_addMethod(ShellPilotTerminalView.self, selector, imp, typeEncoding)
+        } else {
+            class_addMethod(ShellPilotTerminalView.self, selector, imp, "@@:")
+        }
+    }()
+
     static func installWorkarounds() {
         _ = installHasTextOverrideOnce
+        _ = installInputViewOverrideOnce
     }
 
     private var currentCursorOffset: Int {
@@ -770,7 +784,9 @@ final class ShellTerminalTab: ObservableObject, Identifiable {
 
         func requestOpenLink(source: TerminalView, link: String, params: [String: String]) {
             if let url = URL(string: link) {
-                UIApplication.shared.open(url)
+                Task { @MainActor in
+                    UIApplication.shared.open(url)
+                }
             }
         }
 
@@ -782,7 +798,9 @@ final class ShellTerminalTab: ObservableObject, Identifiable {
 
         func clipboardCopy(source: TerminalView, content: Data) {
             if let text = String(data: content, encoding: .utf8) {
-                UIPasteboard.general.string = text
+                Task { @MainActor in
+                    UIPasteboard.general.string = text
+                }
             }
         }
 
