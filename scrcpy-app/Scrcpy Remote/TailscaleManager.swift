@@ -93,11 +93,17 @@ class TailscaleManager {
     }
 
     /// Synchronizes cached UI status from UnifiedTailscaleStore (shared Go tsnet.Server).
-    func syncFromUnifiedStatus(started: Bool, running: Bool, ipv4: String?) {
+    func syncFromUnifiedStatus(
+        started: Bool,
+        running: Bool,
+        ipv4: String?,
+        hostname: String? = nil,
+        authKey: String? = nil
+    ) {
         let changed: Bool = {
             stateLock.lock()
             defer { stateLock.unlock() }
-            let newStatus: Int32 = running ? 1 : (started ? 0 : 0)
+            let newStatus: Int32 = running ? 1 : 0
             let didChange = (cachedIsConnected != running ||
                              cachedIsStarted != started ||
                              cachedConnectStatus != newStatus ||
@@ -106,6 +112,12 @@ class TailscaleManager {
             cachedIsStarted = started
             cachedConnectStatus = newStatus
             cachedIPv4 = ipv4
+            if let hostname, !hostname.isEmpty {
+                lastConfiguredHostname = hostname
+            }
+            if let authKey {
+                lastConfiguredAuthKey = authKey
+            }
             return didChange
         }()
         if changed {
@@ -189,9 +201,8 @@ class TailscaleManager {
         }
     }
 
-    /// Automatically establish or refresh the Tailscale connection in the background
-    /// whenever valid credentials are configured, posting `.tailscaleStatusDidChange`
-    /// as the state transitions (connecting -> connected / failed).
+    /// Automatically establish or refresh the shared Tailscale connection via
+    /// UnifiedTailscaleStore (single lifecycle owner across all OmniDesk workspaces).
     func autoConnectIfConfigured(forceReconnect: Bool = false) {
         guard isConfigurationValid() else {
             stateLock.lock()
@@ -202,74 +213,8 @@ class TailscaleManager {
             return
         }
 
-        // Fast non-blocking guard on main thread: never call Go CGO synchronously here.
-        let acquiredSlot: Bool = {
-            stateLock.lock()
-            defer { stateLock.unlock() }
-            if isAutoConnecting {
-                return false
-            }
-            isAutoConnecting = true
-            return true
-        }()
-
-        guard acquiredSlot else {
-            notifyStatusChanged()
-            return
-        }
-
-        DispatchQueue.global(qos: .utility).async { [weak self] in
-            guard let self = self else { return }
-            defer {
-                self.refreshCachedStatusFromGo()
-                self.stateLock.lock()
-                self.isAutoConnecting = false
-                self.stateLock.unlock()
-                self.notifyStatusChanged()
-            }
-
-            let authKey = UserDefaults.standard.string(forKey: "settings.tailscale.auth_key") ?? ""
-            let hostname = UserDefaults.standard.string(forKey: "settings.tailscale.hostname") ?? "LinkDesk_iOS"
-
-            // Read Swift state without holding stateLock across Go CGO calls
-            let (hasActiveForwards, configChanged, needsBgReconnect): (Bool, Bool, Bool) = {
-                self.stateLock.lock()
-                defer { self.stateLock.unlock() }
-                let active = !self.activeForwards.isEmpty
-                let changed = (authKey != self.lastConfiguredAuthKey || hostname != self.lastConfiguredHostname)
-                return (active, changed, self.needsReconnectAfterBackground)
-            }()
-
-            // Never rebuild/tear down tsnet while an active session port forward is live
-            // (e.g. when returning from copying text or dismissing iOS's "Allow Paste" alert).
-            if hasActiveForwards && !forceReconnect && self.isStarted() {
-                return
-            }
-
-            if !forceReconnect && !needsBgReconnect && !configChanged && self.isConnected() {
-                return
-            }
-
-            // Now actually connecting: notify UI to show connecting indicator
-            self.notifyStatusChanged()
-
-            if self.isAuthKeyExpired() && self.canAutoRegenerateAuthKey() {
-                _ = self.ensureAuthKeyValid()
-            }
-
-            guard self.ensureConnected(forceReconnect: forceReconnect) else {
-                return
-            }
-
-            // Poll until connected (1) or failed (-1), up to 25s
-            for _ in 0..<50 {
-                let status = self.getConnectionStatus()
-                let started = self.isStarted()
-                if (status == 1 && started) || status == -1 {
-                    break
-                }
-                Thread.sleep(forTimeInterval: 0.5)
-            }
+        Task { @MainActor in
+            await UnifiedTailscaleStore.shared.ensureRunningIfConfigured(forceWake: forceReconnect)
         }
     }
 
@@ -512,13 +457,20 @@ class TailscaleManager {
 
         // Check if configuration has changed
         stateLock.lock()
+        let wasNeverConfiguredByLinkDesk = lastConfiguredHostname.isEmpty && lastConfiguredAuthKey.isEmpty
         let configChanged = authKey != lastConfiguredAuthKey || hostname != lastConfiguredHostname
         stateLock.unlock()
 
         // If the shared node is already running or actively starting (managed by UnifiedTailscaleStore),
-        // don't tear down / reconfigure it unless credentials genuinely changed.
-        if isStarted() && !configChanged {
-            print("[TailscaleManager] Shared node already started with unchanged configuration")
+        // absorb its active config snapshot and reuse it without triggering a disruptive restart.
+        if isStarted() && (wasNeverConfiguredByLinkDesk || !configChanged) {
+            if wasNeverConfiguredByLinkDesk {
+                stateLock.lock()
+                lastConfiguredAuthKey = authKey
+                lastConfiguredHostname = hostname
+                stateLock.unlock()
+            }
+            print("[TailscaleManager] Shared node already started; reusing unified node without reconfiguring")
             return true
         }
 
@@ -691,53 +643,17 @@ class TailscaleManager {
         return true
     }
     
-    /// Sets up a timer to maintain connection for 10 minutes.
-    ///
-    /// Foundation's Timer is NOT thread-safe and must only be invalidated /
-    /// scheduled on the runloop it lives on (main here). This is reachable
-    /// from Swift Concurrency completion threads (SessionNetworking →
-    /// ensureConnected) and racing two threads on `connectionTimer` produced
-    /// the field crash:
-    ///   TailscaleManager.setupKeepAliveTimer +36 → CFRunLoopTimerInvalidate
-    ///   → CFRetain → CF_IS_OBJC (pointer-auth DA fault)
-    /// Always hop to main before touching the timer.
+    /// Shared Tailscale node lifecycle is managed by UnifiedTailscaleStore across all
+    /// OmniDesk workspaces (LinkDesk, NodePilot, ProxyWeb, DockerPilot, ShellPilot).
+    /// Do NOT schedule LinkDesk's legacy 180s idle cleanup timer, which previously tore
+    /// down the shared tsnet.Server while other workspaces were actively using it.
     private func setupKeepAliveTimer() {
-        if Thread.isMainThread {
-            performSetupKeepAliveTimer()
-        } else {
-            DispatchQueue.main.async { [weak self] in
-                self?.performSetupKeepAliveTimer()
-            }
-        }
+        invalidateConnectionTimerOnMain()
     }
 
-    private func performSetupKeepAliveTimer() {
-        connectionTimer?.invalidate()
-        connectionTimer = Timer.scheduledTimer(withTimeInterval: connectionKeepAliveSeconds, repeats: false) { [weak self] _ in
-            self?.handleConnectionTimeout()
-        }
-    }
-    
-    /// Handles connection timeout - cleanup if no active forwards or SOCKS5 proxy users
     private func handleConnectionTimeout() {
-        stateLock.lock()
-        let hasActiveUsers = !activeForwards.isEmpty || socks5ProxyActiveCount > 0
-        stateLock.unlock()
-
-        if !hasActiveUsers {
-            print("[TailscaleManager] Connection timeout, cleaning up inactive connection")
-            DispatchQueue.global(qos: .utility).async { [weak self] in
-                guard let self = self else { return }
-                _ = self.cleanup()
-                self.stateLock.lock()
-                self.lastConnectionTime = nil
-                self.stateLock.unlock()
-            }
-        } else {
-            print("[TailscaleManager] Connection timeout but has active forwards/proxy, keeping connection")
-            // Extend keep-alive if there are active forwards or proxy users
-            setupKeepAliveTimer()
-        }
+        // Intentionally disabled: shared Tailscale node stays alive until explicitly stopped.
+        invalidateConnectionTimerOnMain()
     }
 
     // MARK: - Loopback SOCKS5 Proxy (Intranet Web Browser)

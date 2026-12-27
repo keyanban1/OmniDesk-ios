@@ -243,7 +243,7 @@ struct SessionsView: View {
             }
         }
         .onChange(of: refreshTrigger) { _ in
-            TailscaleManager.shared.autoConnectIfConfigured(forceReconnect: !TailscaleManager.shared.uiIsConnected)
+            TailscaleManager.shared.autoConnectIfConfigured(forceReconnect: false)
             Task {
                 await performManualRefresh()
             }
@@ -969,7 +969,7 @@ struct SessionsView: View {
     @MainActor
     private func performManualRefresh() async {
         isRefreshing = true
-        TailscaleManager.shared.autoConnectIfConfigured(forceReconnect: !TailscaleManager.shared.uiIsConnected)
+        TailscaleManager.shared.autoConnectIfConfigured(forceReconnect: false)
 
         // Clear stale results only for sessions not already mid-test, then test direct LAN devices
         for session in savedSessions where !testingLatencySessionIds.contains(session.id) {

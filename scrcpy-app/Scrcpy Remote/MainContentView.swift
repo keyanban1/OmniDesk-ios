@@ -224,7 +224,6 @@ struct MainContentView: View {
             Task { @MainActor in
                 await UnifiedTailscaleStore.shared.refreshStatus(silent: true)
             }
-            TailscaleManager.shared.autoConnectIfConfigured()
         }) {
             NavigationStack {
                 UnifiedTailscaleView()

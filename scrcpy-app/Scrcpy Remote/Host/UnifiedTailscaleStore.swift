@@ -7,7 +7,9 @@
 //
 
 import Foundation
+import Network
 import SwiftUI
+import UIKit
 
 @MainActor
 final class UnifiedTailscaleStore: ObservableObject {
@@ -35,6 +37,12 @@ final class UnifiedTailscaleStore: ObservableObject {
     private var pollTask: Task<Void, Never>?
     private var hasBootstrapped = false
     private var userStoppedExplicitly = false
+    private var consecutiveAutoRecoveries = 0
+    private var lastAutoRecoveryAt: Date?
+    private let pathMonitor = NWPathMonitor()
+    private let pathMonitorQueue = DispatchQueue(label: "omnidesk.tailscale.pathmonitor", qos: .utility)
+    private var lastNetworkSignature: String?
+    private var networkChangeTask: Task<Void, Never>?
 
     private init() {
         let ud = UserDefaults.standard
@@ -74,6 +82,61 @@ final class UnifiedTailscaleStore: ObservableObject {
         ) { [weak self] _ in
             Task { @MainActor in
                 await self?.refreshStatus(silent: true)
+            }
+        }
+
+        startNetworkPathMonitor()
+    }
+
+    private func startNetworkPathMonitor() {
+        pathMonitor.pathUpdateHandler = { [weak self] path in
+            let isSatisfied = (path.status == .satisfied)
+            let iface: String
+            if path.usesInterfaceType(.wifi) {
+                iface = "wifi"
+            } else if path.usesInterfaceType(.cellular) {
+                iface = "cellular"
+            } else if path.usesInterfaceType(.wiredEthernet) {
+                iface = "wired"
+            } else {
+                iface = "other"
+            }
+            let signature = "\(isSatisfied ? "up" : "down")|\(iface)"
+            Task { @MainActor [weak self] in
+                self?.handleNetworkPathUpdate(signature: signature, isSatisfied: isSatisfied)
+            }
+        }
+        pathMonitor.start(queue: pathMonitorQueue)
+    }
+
+    private func handleNetworkPathUpdate(signature: String, isSatisfied: Bool) {
+        let prev = lastNetworkSignature
+        lastNetworkSignature = signature
+
+        // Ignore the very first callback at launch and ignore transitions to offline.
+        guard let prev, prev != signature, isSatisfied else { return }
+        guard UIApplication.shared.applicationState == .active else { return }
+        guard !userStoppedExplicitly else { return }
+
+        let hasCredentials = !authKey.isEmpty || tsnet_has_saved_state() != 0
+        guard hasCredentials && (status.started || autoStart) else { return }
+
+        // Debounce rapid Wi-Fi <-> 5G flapping before waking tsnet sockets.
+        networkChangeTask?.cancel()
+        networkChangeTask = Task { @MainActor [weak self] in
+            try? await Task.sleep(nanoseconds: 1_200_000_000)
+            guard let self, !Task.isCancelled else { return }
+            guard UIApplication.shared.applicationState == .active, !self.userStoppedExplicitly else { return }
+
+            AppLogger.shared.info("tailscale", "Network interface changed (\(prev) -> \(signature)); refreshing shared tsnet node")
+            try? BridgeClient.shared.ensureRunning()
+            guard BridgeClient.shared.isStarted else { return }
+
+            if !self.status.started {
+                await self.startNode()
+            } else if let st = try? await BridgeClient.shared.wakeTailscale(forceReconnectIfIdle: true) {
+                self.applyStatus(st)
+                self.startPolling()
             }
         }
     }
@@ -143,8 +206,11 @@ final class UnifiedTailscaleStore: ObservableObject {
         ud.set(authKeyExpiresAt, forKey: "settings.tailscale.auth_key_expires_at")
     }
 
-    func startNode() async {
+    func startNode(isAutoRecovery: Bool = false) async {
         userStoppedExplicitly = false
+        if !isAutoRecovery {
+            consecutiveAutoRecoveries = 0
+        }
         if UserDefaults.standard.object(forKey: "ts_auto_start") == nil {
             autoStart = true
         }
@@ -168,8 +234,48 @@ final class UnifiedTailscaleStore: ObservableObject {
         }
     }
 
+    /// Unified, non-disruptive entry point used by workspaces (LinkDesk, ProxyWeb, etc.)
+    /// to ensure the shared node is running without tearing down an already booting node
+    /// or overriding an explicit user stop.
+    func ensureRunningIfConfigured(forceWake: Bool = false) async {
+        try? BridgeClient.shared.ensureRunning()
+        guard BridgeClient.shared.isStarted else { return }
+        guard !userStoppedExplicitly else {
+            await refreshStatus(silent: true)
+            return
+        }
+
+        await refreshStatus(silent: true)
+        if status.needsLogin {
+            startPolling()
+            return
+        }
+
+        let hasCredentials = !authKey.isEmpty || tsnet_has_saved_state() != 0
+        guard hasCredentials else { return }
+
+        if !status.started {
+            await startNode()
+            return
+        }
+
+        if !status.isRunning {
+            // Already booting; keep polling without tearing down tsnet.
+            startPolling()
+            if forceWake, let st = try? await BridgeClient.shared.wakeTailscale(forceReconnectIfIdle: false) {
+                applyStatus(st)
+            }
+            return
+        }
+
+        // Running cleanly: ensure watchdog polling is active.
+        startPolling()
+    }
+
     func stopNode() async {
         userStoppedExplicitly = true
+        consecutiveAutoRecoveries = 0
+        networkChangeTask?.cancel()
         pollTask?.cancel()
         isBusy = true
         defer { isBusy = false }
@@ -186,6 +292,8 @@ final class UnifiedTailscaleStore: ObservableObject {
 
     func logoutNode() async {
         userStoppedExplicitly = true
+        consecutiveAutoRecoveries = 0
+        networkChangeTask?.cancel()
         pollTask?.cancel()
         isBusy = true
         defer { isBusy = false }
@@ -226,6 +334,7 @@ final class UnifiedTailscaleStore: ObservableObject {
             await refreshStatus(silent: true)
             return
         }
+        consecutiveAutoRecoveries = 0
 
         let hasCredentials = !authKey.isEmpty || tsnet_has_saved_state() != 0
         let shouldAutoConnect = status.started || wasActiveBeforeBackground || (autoStart && hasCredentials)
@@ -325,11 +434,16 @@ final class UnifiedTailscaleStore: ObservableObject {
 
     private func applyStatus(_ newStatus: TsStatus) {
         status = newStatus
+        if newStatus.isRunning {
+            consecutiveAutoRecoveries = 0
+        }
         let ipv4 = newStatus.selfIps.first(where: { !$0.contains(":") }) ?? newStatus.selfIps.first
         TailscaleManager.shared.syncFromUnifiedStatus(
             started: newStatus.started,
             running: newStatus.isRunning,
-            ipv4: ipv4
+            ipv4: ipv4,
+            hostname: hostname,
+            authKey: authKey
         )
     }
 
@@ -341,7 +455,41 @@ final class UnifiedTailscaleStore: ObservableObject {
                 try? await Task.sleep(nanoseconds: fast ? 600_000_000 : 15_000_000_000)
                 if Task.isCancelled { break }
                 await refreshStatus(silent: true)
-                if !status.started { break }
+
+                if userStoppedExplicitly {
+                    break
+                }
+
+                // Foreground watchdog: if the shared node unexpectedly entered Stopped
+                // while the user did NOT explicitly stop it, automatically restart with backoff.
+                if !status.started || status.backendState == "Stopped" {
+                    let hasCredentials = !authKey.isEmpty || tsnet_has_saved_state() != 0
+                    let canAutoRecover = autoStart
+                        && hasCredentials
+                        && !isBusy
+                        && !status.needsLogin
+                        && UIApplication.shared.applicationState == .active
+                        && consecutiveAutoRecoveries < 5
+
+                    guard canAutoRecover else {
+                        if !hasCredentials || !autoStart { break }
+                        continue
+                    }
+
+                    let backoffSeconds: TimeInterval = [3, 8, 15, 25, 30][min(consecutiveAutoRecoveries, 4)]
+                    if let lastAt = lastAutoRecoveryAt, Date().timeIntervalSince(lastAt) < backoffSeconds {
+                        continue
+                    }
+
+                    consecutiveAutoRecoveries += 1
+                    lastAutoRecoveryAt = Date()
+                    AppLogger.shared.warn(
+                        "tailscale",
+                        "Shared tsnet node unexpectedly stopped; auto-restarting (attempt \(consecutiveAutoRecoveries)/5)"
+                    )
+                    await startNode(isAutoRecovery: true)
+                    if Task.isCancelled { break }
+                }
             }
         }
     }
