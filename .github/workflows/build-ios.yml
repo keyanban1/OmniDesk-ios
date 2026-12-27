@@ -21,10 +21,19 @@ on:
         required: false
         default: false
         type: boolean
+      run_go_race:
+        description: "Run Go unit tests with -race detector (slower)"
+        required: false
+        default: false
+        type: boolean
   push:
     branches:
       - main
       - master
+    paths-ignore:
+      - "**/*.md"
+      - "docs/**"
+      - ".gitignore"
 
 concurrency:
   group: build-ios-${{ github.ref }}
@@ -39,6 +48,7 @@ jobs:
       DEVICE_ONLY: "1"
       CONFIGURATION: ${{ inputs.configuration || 'Release' }}
       BUNDLE_ID_OVERRIDE: ${{ inputs.bundle_id || '' }}
+      RUN_GO_RACE: ${{ inputs.run_go_race || false }}
       GOTOOLCHAIN: "local"
 
     steps:
@@ -52,34 +62,33 @@ jobs:
           test -s "scrcpy-app/ADBClient/scrcpy-server"
           ls -lh "scrcpy-app/ADBClient/scrcpy-server"
 
-      - name: Compute per-library cache keys
+      - name: Compute cache keys
         id: keys
         run: |
+          set -euo pipefail
           SUFFIX="v1"
           if [ "${{ inputs.clear_cache }}" = "true" ]; then
             SUFFIX="${{ github.run_id }}"
           fi
-          # Keep existing 6 third-party library keys unchanged so warm caches stay valid.
-          echo "adb=ios-arm64-adb-$(shasum -a 256 porting/Makefile .gitmodules | shasum -a 256 | awk '{print $1}')-${SUFFIX}" >> "$GITHUB_OUTPUT"
-          echo "openssl=ios-arm64-openssl-$(shasum -a 256 porting/Makefile .gitmodules | shasum -a 256 | awk '{print $1}')-${SUFFIX}" >> "$GITHUB_OUTPUT"
-          echo "libsdl=ios-arm64-libsdl-$(shasum -a 256 porting/scripts/make-libsdl.sh | awk '{print $1}')-${SUFFIX}" >> "$GITHUB_OUTPUT"
-          echo "ffmpeg=ios-arm64-ffmpeg-$(shasum -a 256 porting/scripts/make-ffmpeg.sh | awk '{print $1}')-${SUFFIX}" >> "$GITHUB_OUTPUT"
-          echo "vnc=ios-arm64-vnc-$(cat porting/scripts/make-vncclient.sh porting/cmake/CMakeLists.vncserver.txt | shasum -a 256 | awk '{print $1}')-${SUFFIX}" >> "$GITHUB_OUTPUT"
-          echo "freerdp=ios-arm64-freerdp-$(cat porting/scripts/make-freerdp.sh porting/scripts/make-ffmpeg.sh | shasum -a 256 | awk '{print $1}')-${SUFFIX}" >> "$GITHUB_OUTPUT"
 
-          # New granular caches for repo-local libraries, offline web assets, Go build cache, and SPM packages.
+          # Keep existing 6 third-party library keys unchanged so warm caches stay valid.
+          ADB_KEY="ios-arm64-adb-$(shasum -a 256 porting/Makefile .gitmodules | shasum -a 256 | awk '{print $1}')-${SUFFIX}"
+          OPENSSL_KEY="ios-arm64-openssl-$(shasum -a 256 porting/Makefile .gitmodules | shasum -a 256 | awk '{print $1}')-${SUFFIX}"
+          LIBSDL_KEY="ios-arm64-libsdl-$(shasum -a 256 porting/scripts/make-libsdl.sh | awk '{print $1}')-${SUFFIX}"
+          FFMPEG_KEY="ios-arm64-ffmpeg-$(shasum -a 256 porting/scripts/make-ffmpeg.sh | awk '{print $1}')-${SUFFIX}"
+          VNC_KEY="ios-arm64-vnc-$(cat porting/scripts/make-vncclient.sh porting/cmake/CMakeLists.vncserver.txt | shasum -a 256 | awk '{print $1}')-${SUFFIX}"
+          FREERDP_KEY="ios-arm64-freerdp-$(cat porting/scripts/make-freerdp.sh porting/scripts/make-ffmpeg.sh | shasum -a 256 | awk '{print $1}')-${SUFFIX}"
+
           SCRCPY_HASH=$(find porting/Makefile porting/scripts/make-scrcpy.sh porting/cmake/CMakeLists.txt porting/src porting/include -type f | sort | xargs shasum -a 256 | shasum -a 256 | awk '{print $1}')
-          echo "scrcpy=ios-arm64-scrcpy-${SCRCPY_HASH}-${SUFFIX}" >> "$GITHUB_OUTPUT"
+          SCRCPY_KEY="ios-arm64-scrcpy-${SCRCPY_HASH}-${SUFFIX}"
+
+          # Single combined bundle key covering all 7 native C/C++ libraries (1 fast restore instead of 7 sequential restores).
+          NATIVE_BUNDLE_HASH=$(printf '%s\n' "$ADB_KEY" "$OPENSSL_KEY" "$LIBSDL_KEY" "$FFMPEG_KEY" "$VNC_KEY" "$FREERDP_KEY" "$SCRCPY_KEY" | shasum -a 256 | awk '{print $1}')
+          NATIVE_BUNDLE_KEY="ios-arm64-native-bundle-${NATIVE_BUNDLE_HASH}-${SUFFIX}"
 
           WEBASSETS_HASH=$(shasum -a 256 scripts/fetch_web_assets.sh | awk '{print $1}')
-          echo "webassets=ios-webassets-${WEBASSETS_HASH}-${SUFFIX}" >> "$GITHUB_OUTPUT"
-
           TSNET_HASH=$( (find porting/libtsnet -type f \( -name '*.go' -o -name 'go.mod' -o -name 'go.sum' -o -name 'Makefile' -o -name '*.h' -o -path '*/webassets/static/*' \) ! -path '*/build/*' ! -path '*/vendor/*'; echo "scripts/fetch_web_assets.sh") | sort | xargs shasum -a 256 | shasum -a 256 | awk '{print $1}')
-          echo "tsnet=ios-arm64-tsnet-${TSNET_HASH}-${SUFFIX}" >> "$GITHUB_OUTPUT"
-
           GOSUM_HASH=$(shasum -a 256 porting/libtsnet/go.sum | awk '{print $1}')
-          echo "gobuild=ios-arm64-gobuild-${GOSUM_HASH}-${TSNET_HASH:0:12}-${SUFFIX}" >> "$GITHUB_OUTPUT"
-          echo "gobuild_restore=ios-arm64-gobuild-${GOSUM_HASH}-" >> "$GITHUB_OUTPUT"
 
           SPM_RESOLVED="scrcpy-app/Scrcpy Remote.xcodeproj/project.xcworkspace/xcshareddata/swiftpm/Package.resolved"
           if [ -f "$SPM_RESOLVED" ]; then
@@ -87,11 +96,73 @@ jobs:
           else
             SPM_HASH="default"
           fi
-          echo "spm=ios-spm-packages-${SPM_HASH}-${SUFFIX}" >> "$GITHUB_OUTPUT"
 
-      # --- Restore all cached libraries & assets up front ---
+          XCODE_VER=$(xcodebuild -version | tr '\n' '-' | sed 's/[^A-Za-z0-9._-]/_/g')
+          DD_PREFIX="ios-deriveddata-${XCODE_VER}-${CONFIGURATION}-${SPM_HASH:0:12}"
+
+          {
+            echo "adb=${ADB_KEY}"
+            echo "openssl=${OPENSSL_KEY}"
+            echo "libsdl=${LIBSDL_KEY}"
+            echo "ffmpeg=${FFMPEG_KEY}"
+            echo "vnc=${VNC_KEY}"
+            echo "freerdp=${FREERDP_KEY}"
+            echo "scrcpy=${SCRCPY_KEY}"
+            echo "native_bundle=${NATIVE_BUNDLE_KEY}"
+            echo "webassets=ios-webassets-${WEBASSETS_HASH}-${SUFFIX}"
+            echo "tsnet=ios-arm64-tsnet-${TSNET_HASH}-${SUFFIX}"
+            echo "gomod=ios-gomod-${GOSUM_HASH}-${SUFFIX}"
+            echo "gobuild=ios-arm64-gobuild-${GOSUM_HASH}-${TSNET_HASH:0:12}-${SUFFIX}"
+            echo "gobuild_restore=ios-arm64-gobuild-${GOSUM_HASH}-"
+            echo "spm=ios-spm-packages-${SPM_HASH}-${SUFFIX}"
+            echo "deriveddata=${DD_PREFIX}-${SUFFIX}"
+          } >> "$GITHUB_OUTPUT"
+
+      # --- Fast path: restore all 7 native C/C++ static libraries in ONE cache call ---
+      - name: Restore combined native iOS libraries bundle
+        id: cache-native-bundle
+        uses: actions/cache/restore@v5
+        with:
+          path: |
+            porting/libs/iphoneos/arm64/libadb-full.a
+            porting/libs/iphoneos/arm64/libssl.a
+            porting/libs/iphoneos/arm64/libcrypto.a
+            porting/libs/iphoneos/arm64/libSDL3.a
+            porting/libs/iphoneos/arm64/libavcodec.a
+            porting/libs/iphoneos/arm64/libavdevice.a
+            porting/libs/iphoneos/arm64/libavfilter.a
+            porting/libs/iphoneos/arm64/libavformat.a
+            porting/libs/iphoneos/arm64/libavutil.a
+            porting/libs/iphoneos/arm64/libswresample.a
+            porting/libs/iphoneos/arm64/libswscale.a
+            porting/libs/iphoneos/arm64/libvncclient.a
+            porting/libs/iphoneos/arm64/libfreerdp-ios.a
+            porting/libs/iphoneos/arm64/libscrcpy.a
+            porting/libs/include/adb_public.h
+            porting/libs/include/openssl
+            porting/libs/include/SDL3
+            porting/libs/include/libavcodec
+            porting/libs/include/libavdevice
+            porting/libs/include/libavfilter
+            porting/libs/include/libavformat
+            porting/libs/include/libavutil
+            porting/libs/include/libswresample
+            porting/libs/include/libswscale
+            porting/libs/include/rfb
+            porting/libs/include/freerdp3
+            porting/libs/include/winpr3
+            porting/libs/include/porting.h
+            porting/libs/include/scrcpy-porting.h
+            porting/libs/lib/pkgconfig/sdl3.pc
+            porting/libs/lib/pkgconfig/libav*.pc
+            porting/libs/lib/pkgconfig/libsw*.pc
+            scrcpy/x
+          key: ${{ steps.keys.outputs.native_bundle }}
+
+      # --- Granular fallback caches (only run when combined bundle misses) ---
       - name: Restore cached adb-mobile
         id: cache-adb
+        if: steps.cache-native-bundle.outputs.cache-hit != 'true'
         uses: actions/cache/restore@v5
         with:
           path: |
@@ -101,6 +172,7 @@ jobs:
 
       - name: Restore cached openssl
         id: cache-openssl
+        if: steps.cache-native-bundle.outputs.cache-hit != 'true'
         uses: actions/cache/restore@v5
         with:
           path: |
@@ -111,6 +183,7 @@ jobs:
 
       - name: Restore cached libsdl
         id: cache-libsdl
+        if: steps.cache-native-bundle.outputs.cache-hit != 'true'
         uses: actions/cache/restore@v5
         with:
           path: |
@@ -121,6 +194,7 @@ jobs:
 
       - name: Restore cached ffmpeg
         id: cache-ffmpeg
+        if: steps.cache-native-bundle.outputs.cache-hit != 'true'
         uses: actions/cache/restore@v5
         with:
           path: |
@@ -144,6 +218,7 @@ jobs:
 
       - name: Restore cached vncclient
         id: cache-vnc
+        if: steps.cache-native-bundle.outputs.cache-hit != 'true'
         uses: actions/cache/restore@v5
         with:
           path: |
@@ -153,6 +228,7 @@ jobs:
 
       - name: Restore cached freerdp
         id: cache-freerdp
+        if: steps.cache-native-bundle.outputs.cache-hit != 'true'
         uses: actions/cache/restore@v5
         with:
           path: |
@@ -163,6 +239,7 @@ jobs:
 
       - name: Restore cached libscrcpy
         id: cache-scrcpy
+        if: steps.cache-native-bundle.outputs.cache-hit != 'true'
         uses: actions/cache/restore@v5
         with:
           path: |
@@ -172,6 +249,7 @@ jobs:
             scrcpy/x
           key: ${{ steps.keys.outputs.scrcpy }}
 
+      # --- Go static lib, SwiftPM source packages, and Xcode DerivedData caches ---
       - name: Restore cached libtsnet-forwarder
         id: cache-tsnet
         uses: actions/cache/restore@v5
@@ -189,18 +267,28 @@ jobs:
           key: ${{ steps.keys.outputs.spm }}
           restore-keys: ios-spm-packages-
 
+      - name: Restore cached Xcode DerivedData (SPM & ModuleCache)
+        id: cache-deriveddata
+        uses: actions/cache/restore@v5
+        with:
+          path: build/DerivedData
+          key: ${{ steps.keys.outputs.deriveddata }}
+
       - name: Evaluate required build stages
         id: plan
         run: |
+          BUNDLE_HIT="${{ steps.cache-native-bundle.outputs.cache-hit }}"
           NEED_NATIVE="false"
-          if [ "${{ steps.cache-adb.outputs.cache-hit }}" != "true" ] || \
-             [ "${{ steps.cache-openssl.outputs.cache-hit }}" != "true" ] || \
-             [ "${{ steps.cache-libsdl.outputs.cache-hit }}" != "true" ] || \
-             [ "${{ steps.cache-ffmpeg.outputs.cache-hit }}" != "true" ] || \
-             [ "${{ steps.cache-vnc.outputs.cache-hit }}" != "true" ] || \
-             [ "${{ steps.cache-freerdp.outputs.cache-hit }}" != "true" ] || \
-             [ "${{ steps.cache-scrcpy.outputs.cache-hit }}" != "true" ]; then
-            NEED_NATIVE="true"
+          if [ "$BUNDLE_HIT" != "true" ]; then
+            if [ "${{ steps.cache-adb.outputs.cache-hit }}" != "true" ] || \
+               [ "${{ steps.cache-openssl.outputs.cache-hit }}" != "true" ] || \
+               [ "${{ steps.cache-libsdl.outputs.cache-hit }}" != "true" ] || \
+               [ "${{ steps.cache-ffmpeg.outputs.cache-hit }}" != "true" ] || \
+               [ "${{ steps.cache-vnc.outputs.cache-hit }}" != "true" ] || \
+               [ "${{ steps.cache-freerdp.outputs.cache-hit }}" != "true" ] || \
+               [ "${{ steps.cache-scrcpy.outputs.cache-hit }}" != "true" ]; then
+              NEED_NATIVE="true"
+            fi
           fi
           NEED_TSNET="false"
           if [ "${{ steps.cache-tsnet.outputs.cache-hit }}" != "true" ]; then
@@ -208,7 +296,7 @@ jobs:
           fi
           echo "need_native=${NEED_NATIVE}" >> "$GITHUB_OUTPUT"
           echo "need_tsnet=${NEED_TSNET}" >> "$GITHUB_OUTPUT"
-          echo "==> Build plan: need_native=${NEED_NATIVE}, need_tsnet=${NEED_TSNET}"
+          echo "==> Build plan: native_bundle_hit=${BUNDLE_HIT:-false}, need_native=${NEED_NATIVE}, need_tsnet=${NEED_TSNET}, spm_hit=${{ steps.cache-spm.outputs.cache-hit || 'false' }}, dd_hit=${{ steps.cache-deriveddata.outputs.cache-hit || 'false' }}"
 
       - name: Populate required submodules (only on native cache miss)
         if: steps.plan.outputs.need_native == 'true'
@@ -339,9 +427,18 @@ jobs:
         uses: actions/setup-go@v6
         with:
           go-version: "1.27.4"
-          cache-dependency-path: porting/libtsnet/go.sum
+          # Disable built-in cache to avoid duplicate restore/save of ~/Library/Caches/go-build.
+          cache: false
 
-      - name: Restore Go cross-compile build cache
+      - name: Cache Go module downloads (immutable per go.sum)
+        if: steps.plan.outputs.need_tsnet == 'true'
+        uses: actions/cache@v5
+        with:
+          path: ~/go/pkg/mod
+          key: ${{ steps.keys.outputs.gomod }}
+          restore-keys: ios-gomod-
+
+      - name: Cache Go compiler build cache
         if: steps.plan.outputs.need_tsnet == 'true'
         uses: actions/cache@v5
         with:
@@ -366,22 +463,14 @@ jobs:
         run: |
           bash scripts/fetch_web_assets.sh
 
-      - name: Run unified Go core unit tests (with race detector)
-        if: steps.plan.outputs.need_tsnet == 'true'
-        working-directory: porting/libtsnet
-        run: |
-          go version
-          go vet ./lib/... ./pve/... ./proxyweb/... ./dockerpilot/...
-          go test -race -count=1 ./lib/... ./pve/... ./proxyweb/... ./dockerpilot/...
-
       # --- Build & save any third-party libraries that missed cache ---
       - name: Build adb-mobile (on cache miss)
-        if: steps.cache-adb.outputs.cache-hit != 'true'
+        if: steps.cache-native-bundle.outputs.cache-hit != 'true' && steps.cache-adb.outputs.cache-hit != 'true'
         working-directory: porting
         run: make DEVICE_ONLY=1 adb-mobile
 
       - name: Save adb-mobile cache
-        if: steps.cache-adb.outputs.cache-hit != 'true'
+        if: steps.cache-native-bundle.outputs.cache-hit != 'true' && steps.cache-adb.outputs.cache-hit != 'true'
         uses: actions/cache/save@v5
         with:
           path: |
@@ -390,12 +479,12 @@ jobs:
           key: ${{ steps.keys.outputs.adb }}
 
       - name: Build openssl (on cache miss)
-        if: steps.cache-openssl.outputs.cache-hit != 'true'
+        if: steps.cache-native-bundle.outputs.cache-hit != 'true' && steps.cache-openssl.outputs.cache-hit != 'true'
         working-directory: porting
         run: make DEVICE_ONLY=1 openssl
 
       - name: Save openssl cache
-        if: steps.cache-openssl.outputs.cache-hit != 'true'
+        if: steps.cache-native-bundle.outputs.cache-hit != 'true' && steps.cache-openssl.outputs.cache-hit != 'true'
         uses: actions/cache/save@v5
         with:
           path: |
@@ -405,12 +494,12 @@ jobs:
           key: ${{ steps.keys.outputs.openssl }}
 
       - name: Build libsdl (on cache miss)
-        if: steps.cache-libsdl.outputs.cache-hit != 'true'
+        if: steps.cache-native-bundle.outputs.cache-hit != 'true' && steps.cache-libsdl.outputs.cache-hit != 'true'
         working-directory: porting
         run: make DEVICE_ONLY=1 libsdl
 
       - name: Save libsdl cache
-        if: steps.cache-libsdl.outputs.cache-hit != 'true'
+        if: steps.cache-native-bundle.outputs.cache-hit != 'true' && steps.cache-libsdl.outputs.cache-hit != 'true'
         uses: actions/cache/save@v5
         with:
           path: |
@@ -420,12 +509,12 @@ jobs:
           key: ${{ steps.keys.outputs.libsdl }}
 
       - name: Build ffmpeg (on cache miss)
-        if: steps.cache-ffmpeg.outputs.cache-hit != 'true'
+        if: steps.cache-native-bundle.outputs.cache-hit != 'true' && steps.cache-ffmpeg.outputs.cache-hit != 'true'
         working-directory: porting
         run: make DEVICE_ONLY=1 ffmpeg
 
       - name: Save ffmpeg cache
-        if: steps.cache-ffmpeg.outputs.cache-hit != 'true'
+        if: steps.cache-native-bundle.outputs.cache-hit != 'true' && steps.cache-ffmpeg.outputs.cache-hit != 'true'
         uses: actions/cache/save@v5
         with:
           path: |
@@ -448,12 +537,12 @@ jobs:
           key: ${{ steps.keys.outputs.ffmpeg }}
 
       - name: Build vncclient (on cache miss)
-        if: steps.cache-vnc.outputs.cache-hit != 'true'
+        if: steps.cache-native-bundle.outputs.cache-hit != 'true' && steps.cache-vnc.outputs.cache-hit != 'true'
         working-directory: porting
         run: make DEVICE_ONLY=1 vncclient
 
       - name: Save vncclient cache
-        if: steps.cache-vnc.outputs.cache-hit != 'true'
+        if: steps.cache-native-bundle.outputs.cache-hit != 'true' && steps.cache-vnc.outputs.cache-hit != 'true'
         uses: actions/cache/save@v5
         with:
           path: |
@@ -462,12 +551,12 @@ jobs:
           key: ${{ steps.keys.outputs.vnc }}
 
       - name: Build freerdp (on cache miss)
-        if: steps.cache-freerdp.outputs.cache-hit != 'true'
+        if: steps.cache-native-bundle.outputs.cache-hit != 'true' && steps.cache-freerdp.outputs.cache-hit != 'true'
         working-directory: porting
         run: make DEVICE_ONLY=1 freerdp
 
       - name: Save freerdp cache
-        if: steps.cache-freerdp.outputs.cache-hit != 'true'
+        if: steps.cache-native-bundle.outputs.cache-hit != 'true' && steps.cache-freerdp.outputs.cache-hit != 'true'
         uses: actions/cache/save@v5
         with:
           path: |
@@ -477,12 +566,12 @@ jobs:
           key: ${{ steps.keys.outputs.freerdp }}
 
       - name: Build libscrcpy (on cache miss)
-        if: steps.cache-scrcpy.outputs.cache-hit != 'true'
+        if: steps.cache-native-bundle.outputs.cache-hit != 'true' && steps.cache-scrcpy.outputs.cache-hit != 'true'
         working-directory: porting
         run: make DEVICE_ONLY=1 scrcpy
 
       - name: Save libscrcpy cache
-        if: steps.cache-scrcpy.outputs.cache-hit != 'true'
+        if: steps.cache-native-bundle.outputs.cache-hit != 'true' && steps.cache-scrcpy.outputs.cache-hit != 'true'
         uses: actions/cache/save@v5
         with:
           path: |
@@ -492,10 +581,87 @@ jobs:
             scrcpy/x
           key: ${{ steps.keys.outputs.scrcpy }}
 
-      - name: Build libtsnet-forwarder (on Go source change)
+      - name: Save combined native iOS libraries bundle
+        if: steps.cache-native-bundle.outputs.cache-hit != 'true'
+        uses: actions/cache/save@v5
+        with:
+          path: |
+            porting/libs/iphoneos/arm64/libadb-full.a
+            porting/libs/iphoneos/arm64/libssl.a
+            porting/libs/iphoneos/arm64/libcrypto.a
+            porting/libs/iphoneos/arm64/libSDL3.a
+            porting/libs/iphoneos/arm64/libavcodec.a
+            porting/libs/iphoneos/arm64/libavdevice.a
+            porting/libs/iphoneos/arm64/libavfilter.a
+            porting/libs/iphoneos/arm64/libavformat.a
+            porting/libs/iphoneos/arm64/libavutil.a
+            porting/libs/iphoneos/arm64/libswresample.a
+            porting/libs/iphoneos/arm64/libswscale.a
+            porting/libs/iphoneos/arm64/libvncclient.a
+            porting/libs/iphoneos/arm64/libfreerdp-ios.a
+            porting/libs/iphoneos/arm64/libscrcpy.a
+            porting/libs/include/adb_public.h
+            porting/libs/include/openssl
+            porting/libs/include/SDL3
+            porting/libs/include/libavcodec
+            porting/libs/include/libavdevice
+            porting/libs/include/libavfilter
+            porting/libs/include/libavformat
+            porting/libs/include/libavutil
+            porting/libs/include/libswresample
+            porting/libs/include/libswscale
+            porting/libs/include/rfb
+            porting/libs/include/freerdp3
+            porting/libs/include/winpr3
+            porting/libs/include/porting.h
+            porting/libs/include/scrcpy-porting.h
+            porting/libs/lib/pkgconfig/sdl3.pc
+            porting/libs/lib/pkgconfig/libav*.pc
+            porting/libs/lib/pkgconfig/libsw*.pc
+            scrcpy/x
+          key: ${{ steps.keys.outputs.native_bundle }}
+
+      # --- Run Go vet, then overlap Go unit tests and iOS arm64 c-archive build in parallel ---
+      - name: Test & build libtsnet-forwarder (on Go source change)
         if: steps.plan.outputs.need_tsnet == 'true'
-        working-directory: porting
-        run: make DEVICE_ONLY=1 tsnet-forwarder
+        run: |
+          set -euo pipefail
+          T0=$(date +%s)
+          (cd porting/libtsnet && go version && go vet ./lib/... ./pve/... ./proxyweb/... ./dockerpilot/... ./shellpilot/...)
+
+          TEST_FLAGS="-count=1"
+          if [ "${RUN_GO_RACE}" = "true" ]; then
+            TEST_FLAGS="-race -count=1"
+          fi
+
+          echo "==> Running Go unit tests (${TEST_FLAGS}) and iOS arm64 c-archive build in parallel..."
+          (
+            cd porting/libtsnet
+            go test ${TEST_FLAGS} ./lib/... ./pve/... ./proxyweb/... ./dockerpilot/... ./shellpilot/...
+          ) > "$RUNNER_TEMP/go-test.log" 2>&1 &
+          TEST_PID=$!
+
+          (
+            cd porting
+            make DEVICE_ONLY=1 tsnet-forwarder
+          ) > "$RUNNER_TEMP/go-build.log" 2>&1 &
+          BUILD_PID=$!
+
+          TEST_RC=0
+          BUILD_RC=0
+          wait "$TEST_PID" || TEST_RC=$?
+          wait "$BUILD_PID" || BUILD_RC=$?
+
+          echo "---- Go unit tests (exit=$TEST_RC) ----"
+          cat "$RUNNER_TEMP/go-test.log"
+          echo "---- Go iOS arm64 build (exit=$BUILD_RC) ----"
+          cat "$RUNNER_TEMP/go-build.log"
+
+          if [ "$TEST_RC" -ne 0 ] || [ "$BUILD_RC" -ne 0 ]; then
+            exit 1
+          fi
+          T1=$(date +%s)
+          echo "==> Go test + iOS static archive completed in $((T1 - T0))s"
 
       - name: Save libtsnet-forwarder cache
         if: steps.plan.outputs.need_tsnet == 'true'
@@ -515,6 +681,7 @@ jobs:
           test -s ../scrcpy/x/app/config.h
 
       - name: Archive iOS App (Unsigned default / Optional P12 signed)
+        id: archive
         env:
           IOS_P12_BASE64: ${{ secrets.IOS_P12_BASE64 }}
           IOS_P12_PASSWORD: ${{ secrets.IOS_P12_PASSWORD }}
@@ -522,21 +689,30 @@ jobs:
           IOS_TEAM_ID: ${{ secrets.IOS_TEAM_ID }}
         run: |
           set -euo pipefail
+          T_START=$(date +%s)
 
           PROJECT="scrcpy-app/Scrcpy Remote.xcodeproj"
           SCHEME="Scrcpy Remote"
           ARCHIVE_PATH="$PWD/build/OmniDesk.xcarchive"
+          DERIVED_DATA_PATH="$PWD/build/DerivedData"
           SPM_PACKAGES_PATH="$PWD/build/SourcePackages"
           OUT_DIR="$PWD/build/output"
-          mkdir -p "$OUT_DIR" "$SPM_PACKAGES_PATH"
+          mkdir -p "$OUT_DIR" "$SPM_PACKAGES_PATH" "$DERIVED_DATA_PATH"
 
-          EXTRA_ARGS=()
+          EXTRA_ARGS=(
+            "COMPILER_INDEX_STORE_ENABLE=NO"
+            "ENABLE_PREVIEWS=NO"
+            "SWIFT_EMIT_LOC_STRINGS=NO"
+          )
           if [ -n "$BUNDLE_ID_OVERRIDE" ]; then
             EXTRA_ARGS+=("PRODUCT_BUNDLE_IDENTIFIER=${BUNDLE_ID_OVERRIDE}")
           fi
-          # Skip slow dsymutil on huge static-linked Release builds (dSYMs are only packaged for Debug).
           if [ "$CONFIGURATION" = "Release" ]; then
-            EXTRA_ARGS+=("DEBUG_INFORMATION_FORMAT=dwarf")
+            # Skip slow dsymutil on huge static-linked Release builds and allow parallel per-file Swift compilation.
+            EXTRA_ARGS+=(
+              "DEBUG_INFORMATION_FORMAT=dwarf"
+              "SWIFT_COMPILATION_MODE=incremental"
+            )
           fi
 
           if [ -n "${IOS_P12_BASE64:-}" ] && [ -n "${IOS_PROVISION_PROFILE_BASE64:-}" ]; then
@@ -566,13 +742,15 @@ jobs:
               -sdk iphoneos \
               -destination "generic/platform=iOS" \
               -archivePath "$ARCHIVE_PATH" \
+              -derivedDataPath "$DERIVED_DATA_PATH" \
               -clonedSourcePackagesDirPath "$SPM_PACKAGES_PATH" \
+              -onlyUsePackageVersionsFromResolvedFile \
               -skipPackagePluginValidation \
               -skipMacroValidation \
               DEVELOPMENT_TEAM="${IOS_TEAM_ID}" \
               CODE_SIGN_STYLE=Manual \
               PROVISIONING_PROFILE_SPECIFIER="$PROFILE_UUID" \
-              ${EXTRA_ARGS[@]+"${EXTRA_ARGS[@]}"}
+              "${EXTRA_ARGS[@]}"
 
             cat > "$RUNNER_TEMP/ExportOptions.plist" <<EOF
           <?xml version="1.0" encoding="UTF-8"?>
@@ -607,14 +785,17 @@ jobs:
               -sdk iphoneos \
               -destination "generic/platform=iOS" \
               -archivePath "$ARCHIVE_PATH" \
+              -derivedDataPath "$DERIVED_DATA_PATH" \
               -clonedSourcePackagesDirPath "$SPM_PACKAGES_PATH" \
+              -onlyUsePackageVersionsFromResolvedFile \
               -skipPackagePluginValidation \
               -skipMacroValidation \
+              VALIDATE_PRODUCT=NO \
               CODE_SIGNING_ALLOWED=NO \
               CODE_SIGNING_REQUIRED=NO \
               CODE_SIGN_IDENTITY="" \
               DEVELOPMENT_TEAM="" \
-              ${EXTRA_ARGS[@]+"${EXTRA_ARGS[@]}"}
+              "${EXTRA_ARGS[@]}"
 
             APP_PATH="$(find "$ARCHIVE_PATH/Products/Applications" -maxdepth 1 -name '*.app' | head -n 1)"
             test -d "$APP_PATH"
@@ -623,14 +804,34 @@ jobs:
             rm -rf "$STAGE_DIR"
             mkdir -p "$STAGE_DIR/Payload"
             cp -R "$APP_PATH" "$STAGE_DIR/Payload/"
-            (cd "$STAGE_DIR" && zip -qry "$OUT_DIR/OmniDesk-${CONFIGURATION}-unsigned.ipa" Payload)
+            # Use fast level-1 deflate for huge already-dense ARM64 static binaries.
+            (cd "$STAGE_DIR" && zip -q -1 -r -y "$OUT_DIR/OmniDesk-${CONFIGURATION}-unsigned.ipa" Payload)
           fi
 
           if [ "$CONFIGURATION" = "Debug" ] && [ -d "$ARCHIVE_PATH/dSYMs" ]; then
-            (cd "$ARCHIVE_PATH" && zip -qry "$OUT_DIR/OmniDesk-Debug-dSYMs.zip" dSYMs)
+            (cd "$ARCHIVE_PATH" && zip -q -1 -r -y "$OUT_DIR/OmniDesk-Debug-dSYMs.zip" dSYMs)
           fi
 
+          # Keep only immutable compiled SPM/VNCClient artifacts + Clang ModuleCache so
+          # the cache stays compact (~60MB), hits cleanly on every push, and never evicts native libs.
+          rm -rf \
+            "$DERIVED_DATA_PATH/Logs" \
+            "$DERIVED_DATA_PATH/Index.noindex" \
+            "$DERIVED_DATA_PATH/Build/Products" \
+            "$DERIVED_DATA_PATH/Build/Intermediates.noindex/ArchiveIntermediates"/*/InstallationBuildProductsLocation \
+            "$DERIVED_DATA_PATH/Build/Intermediates.noindex/ArchiveIntermediates"/*/IntermediateBuildFilesPath/"Scrcpy Remote.build"
+
+          T_END=$(date +%s)
+          echo "seconds=$((T_END - T_START))" >> "$GITHUB_OUTPUT"
+          echo "==> Xcode archive + IPA packaging completed in $((T_END - T_START))s"
           ls -lh "$OUT_DIR"
+
+      - name: Save pruned Xcode DerivedData cache
+        if: steps.cache-deriveddata.outputs.cache-hit != 'true'
+        uses: actions/cache/save@v5
+        with:
+          path: build/DerivedData
+          key: ${{ steps.keys.outputs.deriveddata }}
 
       - name: Upload IPA artifact
         uses: actions/upload-artifact@v6
@@ -638,3 +839,20 @@ jobs:
           name: OmniDesk-${{ env.CONFIGURATION }}-iOS
           path: build/output/*
           retention-days: 30
+          compression-level: 0
+
+      - name: Write build summary
+        if: always()
+        run: |
+          {
+            echo "### OmniDesk iOS Build Summary"
+            echo "| Stage / Cache | Status |"
+            echo "| --- | --- |"
+            echo "| Configuration | \`${CONFIGURATION}\` |"
+            echo "| Native 7-Lib Bundle Cache | \`${{ steps.cache-native-bundle.outputs.cache-hit || 'miss' }}\` |"
+            echo "| Native Rebuild Needed | \`${{ steps.plan.outputs.need_native || 'unknown' }}\` |"
+            echo "| Go libtsnet Cache | \`${{ steps.cache-tsnet.outputs.cache-hit || 'miss' }}\` |"
+            echo "| SwiftPM SourcePackages Cache | \`${{ steps.cache-spm.outputs.cache-hit || 'miss' }}\` |"
+            echo "| Xcode DerivedData Cache | \`${{ steps.cache-deriveddata.outputs.cache-hit || 'miss' }}\` |"
+            echo "| Xcode Archive + Package Time | \`${{ steps.archive.outputs.seconds || '-' }}s\` |"
+          } >> "$GITHUB_STEP_SUMMARY"

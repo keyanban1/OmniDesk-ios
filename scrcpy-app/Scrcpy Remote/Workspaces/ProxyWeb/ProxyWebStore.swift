@@ -220,6 +220,11 @@ final class ProxyWebStore: ObservableObject {
         UserDefaults.standard.set(recentURLs, forKey: Keys.recentURLs)
     }
 
+    func deleteRecentURL(_ rawURL: String) {
+        recentURLs.removeAll { $0.caseInsensitiveCompare(rawURL) == .orderedSame }
+        UserDefaults.standard.set(recentURLs, forKey: Keys.recentURLs)
+    }
+
     func clearRecentURLs() {
         recentURLs.removeAll()
         UserDefaults.standard.removeObject(forKey: Keys.recentURLs)

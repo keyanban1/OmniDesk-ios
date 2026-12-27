@@ -421,28 +421,63 @@ private struct ProxyWebHomeView: View {
             VStack(spacing: 0) {
                 ForEach(Array(store.recentURLs.enumerated()), id: \.element) { idx, raw in
                     if idx > 0 { Divider() }
-                    Button {
-                        if let url = URL(string: raw) {
-                            onOpenBrowser(url)
+                    HStack(spacing: 8) {
+                        Button {
+                            if let url = URL(string: raw) {
+                                onOpenBrowser(url)
+                            }
+                        } label: {
+                            HStack(spacing: 10) {
+                                Image(systemName: "clock")
+                                    .font(.caption)
+                                    .foregroundStyle(.secondary)
+                                Text(raw)
+                                    .font(.caption.monospaced())
+                                    .foregroundStyle(.primary)
+                                    .lineLimit(1)
+                                Spacer(minLength: 4)
+                            }
+                            .padding(.vertical, 10)
+                            .contentShape(Rectangle())
                         }
-                    } label: {
-                        HStack(spacing: 10) {
-                            Image(systemName: "clock")
-                                .font(.caption)
-                                .foregroundStyle(.secondary)
-                            Text(raw)
-                                .font(.caption.monospaced())
-                                .foregroundStyle(.primary)
-                                .lineLimit(1)
-                            Spacer()
-                            Image(systemName: "chevron.right")
-                                .font(.caption2)
-                                .foregroundStyle(.secondary)
+                        .buttonStyle(.plain)
+
+                        Button {
+                            withAnimation(.easeInOut(duration: 0.2)) {
+                                store.deleteRecentURL(raw)
+                            }
+                        } label: {
+                            Image(systemName: "xmark.circle.fill")
+                                .font(.system(size: 15))
+                                .foregroundStyle(Color.secondary.opacity(0.75))
+                                .frame(width: 28, height: 28)
+                                .contentShape(Rectangle())
                         }
-                        .padding(.vertical, 10)
-                        .contentShape(Rectangle())
+                        .buttonStyle(.plain)
+                        .accessibilityLabel("删除此条访问记录")
                     }
-                    .buttonStyle(.plain)
+                    .contextMenu {
+                        Button {
+                            if let url = URL(string: raw) {
+                                onOpenBrowser(url)
+                            }
+                        } label: {
+                            Label("打开", systemImage: "safari")
+                        }
+                        Button {
+                            UIPasteboard.general.string = raw
+                        } label: {
+                            Label("复制链接", systemImage: "doc.on.doc")
+                        }
+                        Divider()
+                        Button(role: .destructive) {
+                            withAnimation(.easeInOut(duration: 0.2)) {
+                                store.deleteRecentURL(raw)
+                            }
+                        } label: {
+                            Label("删除", systemImage: "trash")
+                        }
+                    }
                 }
             }
             .pveCard(padding: 14, cornerRadius: 18)
