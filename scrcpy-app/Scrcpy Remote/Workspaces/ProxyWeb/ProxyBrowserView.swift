@@ -54,6 +54,7 @@ struct ProxyBrowserView: View {
     @FocusState private var isAddressFocused: Bool
     @State private var showTabSwitcher = false
     @State private var showDownloadsSheet = false
+    @State private var showSniffedMediaSheet = false
 
     var body: some View {
         ZStack {
@@ -162,6 +163,20 @@ struct ProxyBrowserView: View {
                             Button("完成") { showDownloadsSheet = false }
                         }
                     }
+            }
+        }
+        .sheet(isPresented: $showSniffedMediaSheet) {
+            if let tab = engine.activeTab {
+                ProxySniffedMediaSheet(
+                    tab: tab,
+                    engine: engine,
+                    onOpenDownloads: {
+                        showSniffedMediaSheet = false
+                        DispatchQueue.main.asyncAfter(deadline: .now() + 0.25) {
+                            showDownloadsSheet = true
+                        }
+                    }
+                )
             }
         }
     }
@@ -323,6 +338,23 @@ struct ProxyBrowserView: View {
                 Image(systemName: (engine.activeTab?.isLoading == true) ? "xmark" : "arrow.clockwise")
                     .font(.system(size: 16, weight: .semibold))
                     .frame(maxWidth: .infinity, minHeight: 40)
+            }
+
+            if let tab = engine.activeTab {
+                ProxySniffedMediaToolbarButton(tab: tab) {
+                    isAddressFocused = false
+                    engine.rescanActiveTabMedia()
+                    showSniffedMediaSheet = true
+                }
+            } else {
+                Button {
+                    isAddressFocused = false
+                    showSniffedMediaSheet = true
+                } label: {
+                    Image(systemName: "film.stack")
+                        .font(.system(size: 16, weight: .semibold))
+                        .frame(maxWidth: .infinity, minHeight: 40)
+                }
             }
 
             Button {
@@ -539,5 +571,416 @@ private struct ProxyTabSwitcherSheet: View {
                 }
             }
         }
+    }
+}
+
+// MARK: - Media Sniffer Toolbar Badge & Sheet
+
+private struct ProxySniffedMediaToolbarButton: View {
+    @ObservedObject var tab: ProxyBrowserTab
+    let action: () -> Void
+
+    var body: some View {
+        Button(action: action) {
+            ZStack(alignment: .topTrailing) {
+                Image(systemName: tab.sniffedMedia.isEmpty ? "film.stack" : "film.stack.fill")
+                    .font(.system(size: 16, weight: .semibold))
+                    .foregroundStyle(tab.sniffedMedia.isEmpty ? Color.primary : Color.teal)
+                    .frame(maxWidth: .infinity, minHeight: 40)
+
+                if !tab.sniffedMedia.isEmpty {
+                    Text("\(min(tab.sniffedMedia.count, 99))")
+                        .font(.system(size: 9, weight: .bold).monospacedDigit())
+                        .foregroundStyle(.white)
+                        .padding(.horizontal, 4.5)
+                        .padding(.vertical, 1)
+                        .background(Color.teal, in: Capsule())
+                        .offset(x: -6, y: 4)
+                }
+            }
+        }
+    }
+}
+
+private struct ProxySniffedMediaSheet: View {
+    @ObservedObject var tab: ProxyBrowserTab
+    @ObservedObject var engine: ProxyBrowserEngine
+    @ObservedObject private var store = ProxyWebStore.shared
+    @ObservedObject private var downloadManager = ProxyDownloadManager.shared
+    let onOpenDownloads: () -> Void
+
+    @Environment(\.dismiss) private var dismiss
+    @State private var localToast: String? = nil
+
+    var body: some View {
+        NavigationStack {
+            ZStack {
+                AppTheme.canvas.ignoresSafeArea()
+
+                ScrollView {
+                    LazyVStack(spacing: 12) {
+                        HStack(spacing: 10) {
+                            Image(systemName: "network.badge.shield.half.filled")
+                                .foregroundStyle(store.activeProfile.protocolType.badgeColor)
+                            VStack(alignment: .leading, spacing: 2) {
+                                Text("下载出口：\(store.activeProfile.name)")
+                                    .font(.caption.bold())
+                                Text("自动复用当前代理/Tailscale 通道，M3U8 分片下载后无损封装为 MP4")
+                                    .font(.caption2)
+                                    .foregroundStyle(.secondary)
+                            }
+                            Spacer()
+                            if downloadManager.activeCount > 0 {
+                                Button {
+                                    onOpenDownloads()
+                                } label: {
+                                    Text("下载中 \(downloadManager.activeCount)")
+                                        .font(.caption2.bold())
+                                        .padding(.horizontal, 8)
+                                        .padding(.vertical, 4)
+                                        .background(Color.accentColor.opacity(0.16), in: Capsule())
+                                }
+                            }
+                        }
+                        .pveCard(padding: 12, cornerRadius: 16)
+
+                        if tab.sniffedMedia.isEmpty {
+                            VStack(spacing: 12) {
+                                Image(systemName: "film.stack")
+                                    .font(.system(size: 38))
+                                    .foregroundStyle(.secondary)
+                                Text("暂未嗅探到可下载的视频")
+                                    .font(.headline)
+                                Text("请先在网页中点击播放视频，系统会自动探测 MP4 / M3U8 视频流。部分加密或 DRM 流媒体页面不支持直接下载。")
+                                    .font(.caption)
+                                    .foregroundStyle(.secondary)
+                                    .multilineTextAlignment(.center)
+                                Button {
+                                    engine.rescanActiveTabMedia()
+                                    showLocalToast("已重新扫描当前页面")
+                                } label: {
+                                    Label("重新扫描页面", systemImage: "arrow.clockwise")
+                                        .font(.caption.weight(.semibold))
+                                }
+                                .buttonStyle(.borderedProminent)
+                                .controlSize(.small)
+                            }
+                            .frame(maxWidth: .infinity)
+                            .padding(.vertical, 40)
+                            .padding(.horizontal, 16)
+                            .pveCard()
+                        } else {
+                            ForEach(tab.sniffedMedia) { media in
+                                ProxySniffedMediaRow(
+                                    media: media,
+                                    tab: tab,
+                                    engine: engine,
+                                    onDownloadStarted: { label in
+                                        showLocalToast("已开始下载：\(label)")
+                                    },
+                                    onCopied: {
+                                        showLocalToast("已复制视频链接")
+                                    }
+                                )
+                            }
+                        }
+                    }
+                    .padding(.horizontal, 16)
+                    .padding(.top, 10)
+                    .padding(.bottom, 28)
+                }
+
+                if let msg = localToast {
+                    VStack {
+                        Spacer()
+                        Text(msg)
+                            .font(.caption.weight(.semibold))
+                            .foregroundStyle(.white)
+                            .padding(.horizontal, 14)
+                            .padding(.vertical, 8)
+                            .background(Capsule().fill(Color.black.opacity(0.82)))
+                            .padding(.bottom, 18)
+                    }
+                    .allowsHitTesting(false)
+                    .transition(.opacity)
+                }
+            }
+            .navigationTitle("视频嗅探 (\(tab.sniffedMedia.count))")
+            .navigationBarTitleDisplayMode(.inline)
+            .toolbar {
+                ToolbarItem(placement: .topBarLeading) {
+                    Button {
+                        engine.rescanActiveTabMedia()
+                        showLocalToast("正在重新扫描页面…")
+                    } label: {
+                        Label("扫描", systemImage: "arrow.clockwise")
+                    }
+                }
+                ToolbarItem(placement: .topBarTrailing) {
+                    Button("完成") { dismiss() }
+                }
+            }
+        }
+    }
+
+    private func showLocalToast(_ message: String) {
+        withAnimation(.easeInOut(duration: 0.15)) {
+            localToast = message
+        }
+        DispatchQueue.main.asyncAfter(deadline: .now() + 2.0) {
+            if localToast == message {
+                withAnimation(.easeOut(duration: 0.2)) {
+                    localToast = nil
+                }
+            }
+        }
+    }
+}
+
+private struct ProxySniffedMediaRow: View {
+    let media: ProxySniffedMedia
+    @ObservedObject var tab: ProxyBrowserTab
+    @ObservedObject var engine: ProxyBrowserEngine
+    let onDownloadStarted: (String) -> Void
+    let onCopied: () -> Void
+
+    @State private var probeResult: ProxyMediaProbeResult? = nil
+    @State private var isProbing: Bool = false
+    @State private var selectedVariantURL: String? = nil
+
+    private var badgeColor: Color {
+        media.kind == .hls ? .purple : .blue
+    }
+
+    private var activeVariant: ProxyHLSVariant? {
+        guard let variants = probeResult?.variants, !variants.isEmpty else { return nil }
+        if let sel = selectedVariantURL, let match = variants.first(where: { $0.url == sel }) {
+            return match
+        }
+        return variants.first
+    }
+
+    private var effectiveDownloadURL: String {
+        activeVariant?.url ?? media.url
+    }
+
+    private var isUnsupportedDRM: Bool {
+        guard let p = probeResult, p.isEncrypted else { return false }
+        let m = p.encryptionMethod.uppercased()
+        return !m.isEmpty && m != "AES-128" && m != "NONE"
+    }
+
+    var body: some View {
+        VStack(alignment: .leading, spacing: 10) {
+            HStack(alignment: .top, spacing: 10) {
+                Text(media.badgeText)
+                    .font(.system(size: 10, weight: .bold, design: .rounded))
+                    .foregroundStyle(badgeColor)
+                    .padding(.horizontal, 7)
+                    .padding(.vertical, 4)
+                    .background(badgeColor.opacity(0.15), in: RoundedRectangle(cornerRadius: 7, style: .continuous))
+
+                VStack(alignment: .leading, spacing: 3) {
+                    Text(media.displayTitle)
+                        .font(.subheadline.weight(.semibold))
+                        .lineLimit(2)
+
+                    Text(media.url)
+                        .font(.caption2.monospaced())
+                        .foregroundStyle(.secondary)
+                        .lineLimit(2)
+                        .truncationMode(.middle)
+                }
+
+                Spacer(minLength: 0)
+            }
+
+            // Probe metadata row
+            if isProbing {
+                HStack(spacing: 6) {
+                    ProgressView().controlSize(.mini)
+                    Text("正在探测画质与文件信息…")
+                        .font(.caption2)
+                        .foregroundStyle(.secondary)
+                }
+            } else if let probe = probeResult {
+                if !probe.error.isEmpty {
+                    Text("探测提示：\(probe.error)")
+                        .font(.caption2)
+                        .foregroundStyle(.orange)
+                        .lineLimit(2)
+                } else {
+                    probeBadgesView(probe)
+                }
+            }
+
+            // Master Playlist Quality Picker
+            if let variants = probeResult?.variants, variants.count > 1 {
+                ScrollView(.horizontal, showsIndicators: false) {
+                    HStack(spacing: 6) {
+                        ForEach(variants) { variant in
+                            let isSelected = (activeVariant?.url == variant.url)
+                            Button {
+                                selectedVariantURL = variant.url
+                            } label: {
+                                Text(variant.label)
+                                    .font(.caption2.weight(.semibold))
+                                    .foregroundStyle(isSelected ? Color.white : Color.primary)
+                                    .padding(.horizontal, 9)
+                                    .padding(.vertical, 5)
+                                    .background(
+                                        isSelected ? Color.purple : AppTheme.cardElevated,
+                                        in: Capsule()
+                                    )
+                            }
+                            .buttonStyle(.plain)
+                        }
+                    }
+                }
+            }
+
+            // Action Buttons
+            HStack(spacing: 8) {
+                Button {
+                    Task { await triggerDownload() }
+                } label: {
+                    Label(isUnsupportedDRM ? "DRM 加密暂不支持" : "下载视频", systemImage: "arrow.down.circle.fill")
+                        .font(.caption.weight(.semibold))
+                        .frame(maxWidth: .infinity)
+                }
+                .buttonStyle(.borderedProminent)
+                .tint(media.kind == .hls ? .purple : .accentColor)
+                .controlSize(.small)
+                .disabled(isUnsupportedDRM)
+
+                Button {
+                    UIPasteboard.general.string = effectiveDownloadURL
+                    onCopied()
+                } label: {
+                    Image(systemName: "doc.on.doc")
+                        .font(.caption.weight(.semibold))
+                }
+                .buttonStyle(.bordered)
+                .controlSize(.small)
+
+                Button {
+                    Task { await runProbe(force: true) }
+                } label: {
+                    Image(systemName: "sparkle.magnifyingglass")
+                        .font(.caption.weight(.semibold))
+                }
+                .buttonStyle(.bordered)
+                .controlSize(.small)
+                .disabled(isProbing)
+            }
+        }
+        .pveCard(padding: 14, cornerRadius: 16)
+        .task(id: media.id) {
+            await runProbe(force: false)
+        }
+    }
+
+    @ViewBuilder
+    private func probeBadgesView(_ probe: ProxyMediaProbeResult) -> some View {
+        HStack(spacing: 6) {
+            if probe.kind == "hls" {
+                if probe.isMaster {
+                    metaPill("\(probe.variants.count) 种清晰度", color: .purple)
+                } else {
+                    if probe.durationSeconds > 0 {
+                        metaPill(formatDuration(probe.durationSeconds), color: .teal)
+                    }
+                    if probe.segmentCount > 0 {
+                        metaPill("\(probe.segmentCount) 分片", color: .secondary)
+                    }
+                }
+                if probe.isEncrypted {
+                    metaPill(
+                        probe.encryptionMethod.isEmpty ? "加密" : probe.encryptionMethod,
+                        color: isUnsupportedDRM ? .red : .orange
+                    )
+                }
+                if probe.isFmp4 {
+                    metaPill("fMP4", color: .blue)
+                }
+            } else {
+                if probe.contentLength > 0 {
+                    metaPill(Formatters.bytes(probe.contentLength), color: .teal)
+                }
+                if !probe.contentType.isEmpty {
+                    metaPill(probe.contentType.components(separatedBy: ";").first ?? probe.contentType, color: .secondary)
+                }
+            }
+        }
+    }
+
+    private func metaPill(_ text: String, color: Color) -> some View {
+        Text(text)
+            .font(.system(size: 10.5, weight: .semibold, design: .rounded))
+            .foregroundStyle(color)
+            .padding(.horizontal, 7)
+            .padding(.vertical, 2.5)
+            .background(color.opacity(0.12), in: Capsule())
+    }
+
+    private func formatDuration(_ seconds: Double) -> String {
+        let total = Int(seconds.rounded())
+        let h = total / 3600
+        let m = (total % 3600) / 60
+        let s = total % 60
+        if h > 0 {
+            return String(format: "%d:%02d:%02d", h, m, s)
+        }
+        return String(format: "%02d:%02d", m, s)
+    }
+
+    private func runProbe(force: Bool) async {
+        if !force && probeResult != nil { return }
+        guard let parsedURL = URL(string: media.url) else { return }
+        isProbing = true
+        defer { isProbing = false }
+
+        do {
+            try BridgeClient.shared.ensureRunning()
+            _ = await ProxyWebStore.shared.applyActiveProfileToRelay()
+            let cookies = await engine.collectCookieHeader(for: parsedURL, in: tab)
+            let res = try await BridgeClient.shared.probeProxyWebMedia(
+                url: media.url,
+                referer: media.referer,
+                userAgent: media.userAgent,
+                cookies: cookies,
+                allowInsecureTLS: ProxyWebStore.shared.allowSelfSignedWebCert
+            )
+            probeResult = res
+            if selectedVariantURL == nil, let first = res.variants.first {
+                selectedVariantURL = first.url
+            }
+        } catch {
+            if force {
+                var errRes = ProxyMediaProbeResult()
+                errRes.error = error.localizedDescription
+                probeResult = errRes
+            }
+        }
+    }
+
+    private func triggerDownload() async {
+        let targetURLStr = effectiveDownloadURL
+        let parsedURL = URL(string: targetURLStr) ?? URL(string: media.url)
+        let cookies: String
+        if let u = parsedURL {
+            cookies = await engine.collectCookieHeader(for: u, in: tab)
+        } else {
+            cookies = ""
+        }
+        let qualityLabel = activeVariant?.label
+        ProxyDownloadManager.shared.startSniffedMediaDownload(
+            media: media,
+            overrideURL: targetURLStr,
+            qualityLabel: qualityLabel,
+            cookies: cookies,
+            allowInsecureTLS: ProxyWebStore.shared.allowSelfSignedWebCert
+        )
+        onDownloadStarted(qualityLabel ?? media.displayTitle)
     }
 }

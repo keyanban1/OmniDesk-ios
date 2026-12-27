@@ -29,8 +29,36 @@ final class ProxyBrowserTab: NSObject, ObservableObject, Identifiable {
     @Published var pageZoom: Double
     @Published var isSecure: Bool = false
     @Published var lastError: String? = nil
+    @Published var sniffedMedia: [ProxySniffedMedia] = []
 
     private var kvoObservations: [NSKeyValueObservation] = []
+
+    func recordSniffedMedia(_ item: ProxySniffedMedia) {
+        if let idx = sniffedMedia.firstIndex(where: { $0.id == item.id }) {
+            var existing = sniffedMedia[idx]
+            if existing.title.isEmpty && !item.title.isEmpty {
+                existing.title = item.title
+            }
+            if existing.mimeType.isEmpty && !item.mimeType.isEmpty {
+                existing.mimeType = item.mimeType
+            }
+            if existing.kind == .directVideo && item.kind == .hls {
+                existing.kind = .hls
+            }
+            sniffedMedia[idx] = existing
+            return
+        }
+        sniffedMedia.insert(item, at: 0)
+        if sniffedMedia.count > 60 {
+            sniffedMedia = Array(sniffedMedia.prefix(60))
+        }
+    }
+
+    func clearSniffedMedia() {
+        if !sniffedMedia.isEmpty {
+            sniffedMedia.removeAll()
+        }
+    }
 
     init(
         webView: WKWebView,
@@ -102,7 +130,7 @@ final class ProxyBrowserTab: NSObject, ObservableObject, Identifiable {
 }
 
 @MainActor
-final class ProxyBrowserEngine: NSObject, ObservableObject, WKNavigationDelegate, WKUIDelegate {
+final class ProxyBrowserEngine: NSObject, ObservableObject, WKNavigationDelegate, WKUIDelegate, WKScriptMessageHandler {
     static let desktopUserAgent = "Mozilla/5.0 (Macintosh; Intel Mac OS X 10_15_7) AppleWebKit/605.1.15 (KHTML, like Gecko) Version/17.6 Safari/605.1.15"
 
     /// Dedicated persistent data store UUID completely isolated from LinkDesk's WebBrowserTabManager.
@@ -125,6 +153,228 @@ final class ProxyBrowserEngine: NSObject, ObservableObject, WKNavigationDelegate
                 meta.setAttribute('content', content);
             }
         } catch (e) {}
+    })();
+    """
+
+    private static let mediaSnifferHandlerName = "proxyMediaSniffer"
+
+    /// Multi-layer JS video sniffer injected into all frames at document start.
+    /// Captures HLS (.m3u8) playlists and direct video streams (.mp4/.m4v/.mov/.webm/.mkv/.flv)
+    /// from fetch(), XMLHttpRequest, <video>/<source> DOM elements, and PerformanceObserver,
+    /// while skipping blob:/data: URLs and individual .ts/.m4s segment chunks.
+    private static let mediaSnifferScriptSource = """
+    (function() {
+        if (window.__omniDeskMediaSnifferInstalled) return;
+        window.__omniDeskMediaSnifferInstalled = true;
+
+        var seen = Object.create(null);
+        var videoExtRe = /\\.(m3u8|mp4|m4v|mov|webm|mkv|flv)(?:$|[?#&])/i;
+        var chunkExtRe = /\\.(ts|m2ts|m4s|aac|vtt|srt|jpg|jpeg|png|gif|webp|svg|css|js|woff2?|ico)(?:$|[?#&])/i;
+        var hlsMimeRe = /(mpegurl|x-mpegurl)/i;
+        var videoMimeRe = /^video\\/(mp4|webm|quicktime|x-m4v|x-flv|x-matroska|ogg)/i;
+
+        function resolveAbs(raw) {
+            if (!raw || typeof raw !== 'string') return '';
+            var trimmed = raw.trim();
+            if (!trimmed || /^(blob:|data:|javascript:|about:|mailto:)/i.test(trimmed)) return '';
+            try { return new URL(trimmed, location.href).href; } catch (e) { return ''; }
+        }
+
+        function inferKindAndExt(absUrl, mime) {
+            var lowMime = (mime || '').toLowerCase();
+            if (hlsMimeRe.test(lowMime) || /\\.m3u8(?:$|[?#&])/i.test(absUrl)) {
+                return { kind: 'hls', ext: 'm3u8' };
+            }
+            if (chunkExtRe.test(absUrl) && !videoMimeRe.test(lowMime)) {
+                return null;
+            }
+            var m = absUrl.match(videoExtRe);
+            if (m) {
+                var ext = m[1].toLowerCase();
+                return { kind: ext === 'm3u8' ? 'hls' : 'direct', ext: ext };
+            }
+            if (videoMimeRe.test(lowMime)) {
+                var sub = lowMime.split('/')[1] || 'mp4';
+                sub = sub.split(';')[0].replace(/^x-/, '');
+                if (sub === 'quicktime') sub = 'mov';
+                if (sub === 'matroska') sub = 'mkv';
+                return { kind: 'direct', ext: sub };
+            }
+            return null;
+        }
+
+        function report(rawUrl, mime, sourceHint) {
+            try {
+                var abs = resolveAbs(rawUrl);
+                if (!abs) return;
+                var info = inferKindAndExt(abs, mime);
+                if (!info) return;
+                var key = abs.split('#')[0];
+                if (seen[key] && (!mime || seen[key] === mime)) return;
+                seen[key] = mime || '1';
+                var handler = window.webkit && window.webkit.messageHandlers && window.webkit.messageHandlers.proxyMediaSniffer;
+                if (!handler) return;
+                handler.postMessage({
+                    url: abs,
+                    kind: info.kind,
+                    ext: info.ext,
+                    mimeType: mime || '',
+                    title: (document.title || '').trim(),
+                    referer: location.href || '',
+                    userAgent: navigator.userAgent || '',
+                    source: sourceHint || 'dom'
+                });
+            } catch (e) {}
+        }
+
+        function scanMediaElements(root) {
+            try {
+                var scope = root && root.querySelectorAll ? root : document;
+                var nodes = scope.querySelectorAll('video, source');
+                for (var i = 0; i < nodes.length; i++) {
+                    var el = nodes[i];
+                    var s1 = el.currentSrc || el.src || el.getAttribute('src') || el.getAttribute('data-src');
+                    var t = el.getAttribute('type') || '';
+                    if (s1) report(s1, t, 'dom');
+                }
+                if (window.performance && performance.getEntriesByType) {
+                    var entries = performance.getEntriesByType('resource') || [];
+                    for (var j = 0; j < entries.length; j++) {
+                        if (entries[j] && entries[j].name) {
+                            report(entries[j].name, '', 'perf');
+                        }
+                    }
+                }
+            } catch (e) {}
+        }
+
+        window.__omniDeskScanMedia = function() {
+            seen = Object.create(null);
+            scanMediaElements(document);
+        };
+
+        // 1. Hook fetch()
+        if (typeof window.fetch === 'function') {
+            var origFetch = window.fetch;
+            window.fetch = function(input, init) {
+                var reqUrl = (typeof input === 'string') ? input : (input && input.url ? input.url : '');
+                if (reqUrl) report(reqUrl, '', 'fetch');
+                return origFetch.apply(this, arguments).then(function(resp) {
+                    try {
+                        var ct = (resp && resp.headers && resp.headers.get) ? (resp.headers.get('content-type') || '') : '';
+                        var finalUrl = (resp && resp.url) ? resp.url : reqUrl;
+                        if (finalUrl) report(finalUrl, ct, 'fetch');
+                    } catch (e) {}
+                    return resp;
+                });
+            };
+        }
+
+        // 2. Hook XMLHttpRequest
+        if (window.XMLHttpRequest && XMLHttpRequest.prototype) {
+            var origOpen = XMLHttpRequest.prototype.open;
+            var origSend = XMLHttpRequest.prototype.send;
+            XMLHttpRequest.prototype.open = function(method, url) {
+                this.__omniDeskUrl = url;
+                if (url) report(url, '', 'xhr');
+                return origOpen.apply(this, arguments);
+            };
+            XMLHttpRequest.prototype.send = function() {
+                this.addEventListener('readystatechange', function() {
+                    try {
+                        if (this.readyState >= 2) {
+                            var ct = this.getResponseHeader ? (this.getResponseHeader('Content-Type') || '') : '';
+                            var u = this.responseURL || this.__omniDeskUrl || '';
+                            if (u) report(u, ct, 'xhr');
+                        }
+                    } catch (e) {}
+                });
+                return origSend.apply(this, arguments);
+            };
+        }
+
+        // 3. Hook HTMLMediaElement src property & play events
+        try {
+            var desc = Object.getOwnPropertyDescriptor(HTMLMediaElement.prototype, 'src');
+            if (desc && desc.set) {
+                Object.defineProperty(HTMLMediaElement.prototype, 'src', {
+                    get: desc.get,
+                    set: function(val) {
+                        if (val) report(val, '', 'media-src');
+                        return desc.set.call(this, val);
+                    },
+                    configurable: true
+                });
+            }
+        } catch (e) {}
+
+        document.addEventListener('play', function(ev) {
+            if (ev && ev.target) {
+                var el = ev.target;
+                report(el.currentSrc || el.src || '', '', 'play');
+            }
+        }, true);
+
+        document.addEventListener('loadedmetadata', function(ev) {
+            if (ev && ev.target) {
+                var el = ev.target;
+                report(el.currentSrc || el.src || '', '', 'meta');
+            }
+        }, true);
+
+        // 4. PerformanceObserver for dynamic network requests
+        try {
+            if (window.PerformanceObserver) {
+                var po = new PerformanceObserver(function(list) {
+                    var entries = list.getEntries ? list.getEntries() : [];
+                    for (var i = 0; i < entries.length; i++) {
+                        if (entries[i] && entries[i].name) {
+                            report(entries[i].name, '', 'perf');
+                        }
+                    }
+                });
+                po.observe({ entryTypes: ['resource'] });
+            }
+        } catch (e) {}
+
+        // 5. MutationObserver & DOM scans
+        document.addEventListener('DOMContentLoaded', function() {
+            scanMediaElements(document);
+            try {
+                if (window.MutationObserver && document.documentElement) {
+                    var mo = new MutationObserver(function(mutations) {
+                        for (var i = 0; i < mutations.length; i++) {
+                            var m = mutations[i];
+                            if (m.type === 'attributes' && m.target) {
+                                var tag = (m.target.tagName || '').toLowerCase();
+                                if (tag === 'video' || tag === 'source') {
+                                    report(m.target.currentSrc || m.target.src || m.target.getAttribute('src') || '', m.target.getAttribute('type') || '', 'dom');
+                                }
+                            } else if (m.addedNodes && m.addedNodes.length) {
+                                for (var j = 0; j < m.addedNodes.length; j++) {
+                                    var node = m.addedNodes[j];
+                                    if (node && node.nodeType === 1) {
+                                        var nt = (node.tagName || '').toLowerCase();
+                                        if (nt === 'video' || nt === 'source') {
+                                            report(node.currentSrc || node.src || node.getAttribute('src') || '', node.getAttribute('type') || '', 'dom');
+                                        } else if (node.querySelectorAll) {
+                                            scanMediaElements(node);
+                                        }
+                                    }
+                                }
+                            }
+                        }
+                    });
+                    mo.observe(document.documentElement, {
+                        childList: true,
+                        subtree: true,
+                        attributes: true,
+                        attributeFilter: ['src', 'data-src']
+                    });
+                }
+            } catch (e) {}
+        });
+        window.addEventListener('load', function() { scanMediaElements(document); });
     })();
     """
 
@@ -328,6 +578,13 @@ final class ProxyBrowserEngine: NSObject, ObservableObject, WKNavigationDelegate
             injectionTime: .atDocumentEnd,
             forMainFrameOnly: true
         ))
+
+        userContent.addUserScript(WKUserScript(
+            source: Self.mediaSnifferScriptSource,
+            injectionTime: .atDocumentStart,
+            forMainFrameOnly: false
+        ))
+        userContent.add(WeakWKScriptMessageHandler(target: self), name: Self.mediaSnifferHandlerName)
 
         if ProxyWebStore.shared.allowSelfSignedWebCert {
             userContent.addUserScript(WKUserScript(
@@ -552,7 +809,9 @@ final class ProxyBrowserEngine: NSObject, ObservableObject, WKNavigationDelegate
     }
 
     func webView(_ webView: WKWebView, didStartProvisionalNavigation navigation: WKNavigation!) {
-        tab(for: webView)?.lastError = nil
+        guard let t = tab(for: webView) else { return }
+        t.lastError = nil
+        t.clearSniffedMedia()
     }
 
     func webView(_ webView: WKWebView, didCommit navigation: WKNavigation!) {
@@ -612,6 +871,43 @@ final class ProxyBrowserEngine: NSObject, ObservableObject, WKNavigationDelegate
         }
     }
 
+    // MARK: - Media Sniffer Actions & Cookie Extraction
+
+    func rescanActiveTabMedia() {
+        guard let tab = activeTab else { return }
+        tab.webView.evaluateJavaScript("window.__omniDeskScanMedia && window.__omniDeskScanMedia();", completionHandler: nil)
+    }
+
+    func collectCookieHeader(for mediaURL: URL, in tab: ProxyBrowserTab) async -> String {
+        let store = tab.webView.configuration.websiteDataStore.httpCookieStore
+        let cookies: [HTTPCookie] = await withCheckedContinuation { continuation in
+            store.getAllCookies { list in
+                continuation.resume(returning: list)
+            }
+        }
+        let targetHost = (mediaURL.host ?? "").lowercased()
+        let pageHost = (URL(string: tab.urlString)?.host ?? "").lowercased()
+        let isHTTPS = mediaURL.scheme?.lowercased() == "https"
+        let now = Date()
+
+        var pairs: [String] = []
+        var seenNames = Set<String>()
+        for c in cookies {
+            if let exp = c.expiresDate, exp < now { continue }
+            if c.isSecure && !isHTTPS { continue }
+            let dom = c.domain.lowercased().trimmingCharacters(in: CharacterSet(charactersIn: "."))
+            guard !dom.isEmpty else { continue }
+            let matchesTarget = targetHost == dom || targetHost.hasSuffix("." + dom)
+            let matchesPage = !pageHost.isEmpty && (pageHost == dom || pageHost.hasSuffix("." + dom))
+            if matchesTarget || matchesPage {
+                if seenNames.insert(c.name).inserted {
+                    pairs.append("\(c.name)=\(c.value)")
+                }
+            }
+        }
+        return pairs.joined(separator: "; ")
+    }
+
     private func topMostViewController() -> UIViewController? {
         let scenes = UIApplication.shared.connectedScenes.compactMap { $0 as? UIWindowScene }
         let window = scenes.flatMap { $0.windows }.first(where: { $0.isKeyWindow }) ?? scenes.first?.windows.first
@@ -662,5 +958,52 @@ final class ProxyBrowserEngine: NSObject, ObservableObject, WKNavigationDelegate
             completionHandler(alert.textFields?.first?.text)
         })
         vc.present(alert, animated: true)
+    }
+
+    // MARK: - WKScriptMessageHandler (Media Sniffer)
+
+    func userContentController(_ userContentController: WKUserContentController, didReceive message: WKScriptMessage) {
+        guard message.name == Self.mediaSnifferHandlerName,
+              let payload = message.body as? [String: Any],
+              let rawURL = payload["url"] as? String else {
+            return
+        }
+        let trimmedURL = rawURL.trimmingCharacters(in: .whitespacesAndNewlines)
+        guard !trimmedURL.isEmpty,
+              let parsed = URL(string: trimmedURL),
+              let scheme = parsed.scheme?.lowercased(),
+              scheme == "http" || scheme == "https" else {
+            return
+        }
+        guard let targetTab = message.webView.flatMap({ tab(for: $0) }) ?? activeTab else {
+            return
+        }
+
+        let kindRaw = (payload["kind"] as? String)?.lowercased() ?? "direct"
+        let kind: ProxySniffedMediaKind = (kindRaw == "hls") ? .hls : .directVideo
+        let ext = (payload["ext"] as? String ?? "").lowercased()
+        let mime = (payload["mimeType"] as? String ?? "").trimmingCharacters(in: .whitespacesAndNewlines)
+        let jsTitle = (payload["title"] as? String ?? "").trimmingCharacters(in: .whitespacesAndNewlines)
+        let title = !jsTitle.isEmpty ? jsTitle : targetTab.title
+        let referer = (payload["referer"] as? String ?? "").trimmingCharacters(in: .whitespacesAndNewlines)
+        let effectiveReferer = !referer.isEmpty ? referer : targetTab.urlString
+        let ua = (payload["userAgent"] as? String ?? "").trimmingCharacters(in: .whitespacesAndNewlines)
+        let sourceHint = (payload["source"] as? String ?? "dom")
+
+        // Normalize ID by stripping URL fragment
+        let normalizedID = trimmedURL.components(separatedBy: "#").first ?? trimmedURL
+        let item = ProxySniffedMedia(
+            id: normalizedID,
+            url: trimmedURL,
+            title: title,
+            kind: kind,
+            mimeType: mime,
+            fileExtension: ext,
+            referer: effectiveReferer,
+            userAgent: ua,
+            sourceHint: sourceHint,
+            detectedAt: Date()
+        )
+        targetTab.recordSniffedMedia(item)
     }
 }

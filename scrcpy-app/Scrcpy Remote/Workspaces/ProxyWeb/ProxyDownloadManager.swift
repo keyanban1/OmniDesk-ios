@@ -11,6 +11,7 @@ import Foundation
 import SwiftUI
 import WebKit
 import QuickLook
+import Photos
 import UIKit
 
 @MainActor
@@ -20,6 +21,7 @@ final class ProxyDownloadManager: NSObject, ObservableObject, WKDownloadDelegate
     @Published var items: [ProxyDownloadItem] = []
 
     private var activeDownloads: [String: WKDownload] = [:]
+    private var activeMediaTasks: [String: Task<Void, Never>] = [:]
     private var downloadIdByTask: [ObjectIdentifier: String] = [:]
     private var progressObservations: [String: NSKeyValueObservation] = [:]
 
@@ -85,6 +87,16 @@ final class ProxyDownloadManager: NSObject, ObservableObject, WKDownloadDelegate
     }
 
     func cancelDownload(id: String) {
+        if let mediaTask = activeMediaTasks.removeValue(forKey: id) {
+            mediaTask.cancel()
+            if let idx = items.firstIndex(where: { $0.id == id }) {
+                items[idx].state = .cancelled
+                items[idx].statusText = nil
+                items[idx].errorMessage = "已取消"
+                persistHistory()
+            }
+            return
+        }
         guard let dl = activeDownloads[id] else { return }
         dl.cancel { [weak self] _ in
             Task { @MainActor [weak self] in
@@ -100,7 +112,7 @@ final class ProxyDownloadManager: NSObject, ObservableObject, WKDownloadDelegate
     }
 
     func deleteItem(id: String) {
-        if activeDownloads[id] != nil {
+        if activeDownloads[id] != nil || activeMediaTasks[id] != nil {
             cancelDownload(id: id)
         }
         if let idx = items.firstIndex(where: { $0.id == id }) {
@@ -111,6 +123,315 @@ final class ProxyDownloadManager: NSObject, ObservableObject, WKDownloadDelegate
             items.remove(at: idx)
             persistHistory()
         }
+    }
+
+    // MARK: - Sniffed Video & HLS Download (via Go ProxyWeb Relay + FFmpeg Remux)
+
+    @discardableResult
+    func startSniffedMediaDownload(
+        media: ProxySniffedMedia,
+        overrideURL: String? = nil,
+        qualityLabel: String? = nil,
+        cookies: String,
+        allowInsecureTLS: Bool
+    ) -> String {
+        ensureDownloadsDirectoryExists()
+        let downloadURL = (overrideURL?.trimmingCharacters(in: .whitespacesAndNewlines).isEmpty == false)
+            ? overrideURL!.trimmingCharacters(in: .whitespacesAndNewlines)
+            : media.url
+
+        let id = UUID().uuidString
+        let isHLS = media.kind == .hls || downloadURL.lowercased().contains(".m3u8")
+        let targetExt: String = {
+            if isHLS { return "mp4" }
+            let ext = media.fileExtension.lowercased()
+            if ["mp4", "m4v", "mov", "webm", "mkv", "flv"].contains(ext) {
+                return ext
+            }
+            return "mp4"
+        }()
+
+        let rawTitle = Self.buildMediaFilename(
+            baseTitle: media.displayTitle,
+            qualityLabel: qualityLabel,
+            ext: targetExt
+        )
+        let finalDestURL = uniqueDestinationURL(for: rawTitle)
+        let stagingURL: URL = isHLS
+            ? downloadsDirectory.appendingPathComponent(".hls_staging_\(id).ts")
+            : finalDestURL
+
+        let item = ProxyDownloadItem(
+            id: id,
+            filename: finalDestURL.lastPathComponent,
+            sourceURL: downloadURL,
+            totalBytes: 0,
+            receivedBytes: 0,
+            state: .downloading,
+            localRelativePath: finalDestURL.lastPathComponent,
+            errorMessage: nil,
+            statusText: isHLS ? "正在解析 m3u8 播放列表…" : "正在连接视频源…"
+        )
+        items.insert(item, at: 0)
+        persistHistory()
+
+        let task = Task { [weak self] in
+            guard let self else { return }
+            await self.runGoMediaDownload(
+                id: id,
+                url: downloadURL,
+                kind: isHLS ? "hls" : "direct",
+                referer: media.referer,
+                userAgent: media.userAgent,
+                cookies: cookies,
+                allowInsecureTLS: allowInsecureTLS,
+                stagingURL: stagingURL,
+                finalDestURL: finalDestURL
+            )
+        }
+        activeMediaTasks[id] = task
+        return id
+    }
+
+    private func runGoMediaDownload(
+        id: String,
+        url: String,
+        kind: String,
+        referer: String,
+        userAgent: String,
+        cookies: String,
+        allowInsecureTLS: Bool,
+        stagingURL: URL,
+        finalDestURL: URL
+    ) async {
+        defer {
+            activeMediaTasks.removeValue(forKey: id)
+            if stagingURL != finalDestURL {
+                try? FileManager.default.removeItem(at: stagingURL)
+            }
+        }
+
+        do {
+            try BridgeClient.shared.ensureRunning()
+            _ = await ProxyWebStore.shared.applyActiveProfileToRelay()
+
+            struct MediaDownloadBody: Encodable {
+                let url: String
+                let destPath: String
+                let kind: String
+                let referer: String
+                let userAgent: String
+                let cookies: String
+                let allowInsecureTls: Bool
+                let concurrency: Int
+            }
+
+            let body = MediaDownloadBody(
+                url: url,
+                destPath: stagingURL.path,
+                kind: kind,
+                referer: referer,
+                userAgent: userAgent,
+                cookies: cookies,
+                allowInsecureTls: allowInsecureTLS,
+                concurrency: 6
+            )
+
+            var doneEvent: ProxyMediaDownloadEvent?
+            var streamError: String?
+
+            try await BridgeClient.shared.streamNDJSONLines(
+                path: "/_bridge/proxyweb/media/download-stream",
+                body: body,
+                timeoutSeconds: 3600
+            ) { [weak self] line in
+                guard let self,
+                      let data = line.data(using: .utf8),
+                      let ev = try? JSONDecoder().decode(ProxyMediaDownloadEvent.self, from: data) else {
+                    return
+                }
+                switch ev.type {
+                case "progress":
+                    self.applyMediaProgressEvent(id: id, event: ev)
+                case "done":
+                    doneEvent = ev
+                case "error":
+                    streamError = ev.error ?? "视频下载失败"
+                default:
+                    break
+                }
+            }
+
+            if Task.isCancelled {
+                markMediaCancelled(id: id)
+                return
+            }
+            if let err = streamError {
+                markMediaFailed(id: id, message: err)
+                return
+            }
+            guard let finished = doneEvent else {
+                markMediaFailed(id: id, message: "下载流提前结束")
+                return
+            }
+
+            var outputURL = finalDestURL
+            let needsRemux = (finished.needsRemux ?? false) || (stagingURL != finalDestURL)
+
+            if needsRemux {
+                if let idx = items.firstIndex(where: { $0.id == id }) {
+                    items[idx].statusText = "正在无损封装 MP4…"
+                }
+
+                let remuxInputPath = stagingURL.path
+                let remuxOutputPath = finalDestURL.path
+                let remuxResult: (Int32, String) = await Task.detached(priority: .userInitiated) {
+                    var errBuf = [CChar](repeating: 0, count: 512)
+                    let code = proxy_media_remux_to_mp4(remuxInputPath, remuxOutputPath, &errBuf, errBuf.count)
+                    let msg = String(cString: errBuf)
+                    return (code, msg)
+                }.value
+
+                if remuxResult.0 != 0 {
+                    // Never lose the downloaded stream: fall back to keeping the merged .ts file.
+                    let tsFallbackName = (finalDestURL.deletingPathExtension().lastPathComponent) + ".ts"
+                    let tsFallbackURL = uniqueDestinationURL(for: tsFallbackName)
+                    try? FileManager.default.removeItem(at: finalDestURL)
+                    if FileManager.default.fileExists(atPath: stagingURL.path) {
+                        try FileManager.default.moveItem(at: stagingURL, to: tsFallbackURL)
+                        outputURL = tsFallbackURL
+                        AppLogger.shared.warn("proxyweb", "FFmpeg remux failed (\(remuxResult.1)); kept raw TS at \(tsFallbackURL.lastPathComponent)")
+                    } else {
+                        markMediaFailed(id: id, message: "封装 MP4 失败：\(remuxResult.1)")
+                        return
+                    }
+                } else {
+                    try? FileManager.default.removeItem(at: stagingURL)
+                }
+            }
+
+            var finalSize = finished.receivedBytes ?? 0
+            if let attrs = try? FileManager.default.attributesOfItem(atPath: outputURL.path),
+               let size = attrs[.size] as? NSNumber {
+                finalSize = size.int64Value
+            }
+
+            if let idx = items.firstIndex(where: { $0.id == id }) {
+                items[idx].filename = outputURL.lastPathComponent
+                items[idx].localRelativePath = outputURL.lastPathComponent
+                items[idx].receivedBytes = finalSize
+                items[idx].totalBytes = finalSize
+                items[idx].state = .completed
+                items[idx].statusText = nil
+                items[idx].errorMessage = nil
+                persistHistory()
+            }
+        } catch is CancellationError {
+            markMediaCancelled(id: id)
+        } catch {
+            if Task.isCancelled {
+                markMediaCancelled(id: id)
+            } else {
+                markMediaFailed(id: id, message: error.localizedDescription)
+            }
+        }
+    }
+
+    private func applyMediaProgressEvent(id: String, event: ProxyMediaDownloadEvent) {
+        guard let idx = items.firstIndex(where: { $0.id == id }) else { return }
+        if let rec = event.receivedBytes, rec > 0 {
+            items[idx].receivedBytes = rec
+        }
+        if let tot = event.totalBytes, tot > 0 {
+            items[idx].totalBytes = tot
+        }
+        if let doneSeg = event.completedSegments {
+            items[idx].completedSegments = doneSeg
+        }
+        if let totSeg = event.totalSegments, totSeg > 0 {
+            items[idx].totalSegments = totSeg
+        }
+
+        let speedSuffix: String = {
+            guard let sp = event.speedBytesPerSec, sp > 0 else { return "" }
+            return " · \(Formatters.bytes(sp))/s"
+        }()
+
+        switch event.stage {
+        case "resolving":
+            items[idx].statusText = "正在解析视频地址…"
+        case "merging":
+            items[idx].statusText = "正在合并视频分片…"
+        default:
+            if let totSeg = event.totalSegments, totSeg > 0 {
+                let doneSeg = event.completedSegments ?? 0
+                let sizeStr = items[idx].receivedBytes > 0 ? " · \(Formatters.bytes(items[idx].receivedBytes))" : ""
+                items[idx].statusText = "分片 \(doneSeg)/\(totSeg)\(sizeStr)\(speedSuffix)"
+            } else if items[idx].totalBytes > 0 {
+                items[idx].statusText = "\(Formatters.bytes(items[idx].receivedBytes)) / \(Formatters.bytes(items[idx].totalBytes))\(speedSuffix)"
+            } else {
+                items[idx].statusText = "已下载 \(Formatters.bytes(items[idx].receivedBytes))\(speedSuffix)"
+            }
+        }
+    }
+
+    private func markMediaCancelled(id: String) {
+        if let idx = items.firstIndex(where: { $0.id == id }) {
+            items[idx].state = .cancelled
+            items[idx].statusText = nil
+            items[idx].errorMessage = "已取消"
+            persistHistory()
+        }
+    }
+
+    private func markMediaFailed(id: String, message: String) {
+        if let idx = items.firstIndex(where: { $0.id == id }) {
+            if items[idx].state != .cancelled {
+                items[idx].state = .failed
+                items[idx].statusText = nil
+                items[idx].errorMessage = message
+                persistHistory()
+            }
+        }
+    }
+
+    // MARK: - Save Video to iOS Photos Library
+
+    func saveVideoToPhotos(url: URL) async throws {
+        let status = await PHPhotoLibrary.requestAuthorization(for: .addOnly)
+        guard status == .authorized || status == .limited else {
+            throw NSError(
+                domain: "ProxyDownloadManager",
+                code: 403,
+                userInfo: [NSLocalizedDescriptionKey: "未授予「照片」写入权限，请在系统设置中允许 OmniDesk 添加照片。"]
+            )
+        }
+        try await PHPhotoLibrary.shared().performChanges {
+            PHAssetChangeRequest.creationRequestForAssetFromVideo(atFileURL: url)
+        }
+    }
+
+    private static func buildMediaFilename(baseTitle: String, qualityLabel: String?, ext: String) -> String {
+        var stem = sanitizeFilename(baseTitle)
+        // Strip existing extension if it looks like a video/playlist extension.
+        let lowerExt = (stem as NSString).pathExtension.lowercased()
+        if ["m3u8", "m3u", "mp4", "m4v", "mov", "webm", "mkv", "flv", "ts"].contains(lowerExt) {
+            stem = (stem as NSString).deletingPathExtension
+        }
+        if stem.count > 48 {
+            stem = String(stem.prefix(48)).trimmingCharacters(in: .whitespacesAndNewlines)
+        }
+        if stem.isEmpty {
+            stem = "video-\(Int(Date().timeIntervalSince1970))"
+        }
+        if let q = qualityLabel?.trimmingCharacters(in: .whitespacesAndNewlines), !q.isEmpty {
+            let shortQ = q.components(separatedBy: " · ").first ?? q
+            let cleanQ = sanitizeFilename(shortQ).replacingOccurrences(of: " ", with: "")
+            if !cleanQ.isEmpty && !stem.localizedCaseInsensitiveContains(cleanQ) {
+                stem += "_\(cleanQ)"
+            }
+        }
+        return "\(stem).\(ext)"
     }
 
     func clearFinishedItems(deleteFiles: Bool = false) {

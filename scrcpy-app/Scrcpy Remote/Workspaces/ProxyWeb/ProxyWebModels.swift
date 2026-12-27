@@ -196,10 +196,167 @@ struct ProxyDownloadItem: Codable, Identifiable, Equatable {
     var localRelativePath: String
     var errorMessage: String?
     var createdAt: Date = Date()
+    var statusText: String? = nil
+    var completedSegments: Int? = nil
+    var totalSegments: Int? = nil
 
     var progress: Double {
+        if let totalSeg = totalSegments, totalSeg > 0, let doneSeg = completedSegments {
+            return min(1.0, max(0.0, Double(doneSeg) / Double(totalSeg)))
+        }
         guard totalBytes > 0 else { return state == .completed ? 1.0 : 0.0 }
         return min(1.0, max(0.0, Double(receivedBytes) / Double(totalBytes)))
+    }
+
+    var hasDeterminateProgress: Bool {
+        if let totalSeg = totalSegments, totalSeg > 0 { return true }
+        return totalBytes > 0
+    }
+
+    var isVideoFile: Bool {
+        let ext = (filename as NSString).pathExtension.lowercased()
+        return ["mp4", "mov", "m4v", "webm", "mkv", "ts"].contains(ext)
+    }
+
+    var canSaveToPhotos: Bool {
+        let ext = (filename as NSString).pathExtension.lowercased()
+        return ["mp4", "mov", "m4v"].contains(ext)
+    }
+}
+
+// MARK: - Media Sniffing & Proxy Video Download Models
+
+enum ProxySniffedMediaKind: String, Codable, Equatable {
+    case directVideo = "direct"
+    case hls = "hls"
+
+    var badgeText: String {
+        switch self {
+        case .hls: return "HLS"
+        case .directVideo: return "VIDEO"
+        }
+    }
+}
+
+struct ProxyHLSVariant: Codable, Identifiable, Equatable {
+    var url: String
+    var bandwidth: Int64 = 0
+    var resolution: String = ""
+    var label: String = ""
+    var codecs: String = ""
+
+    var id: String { url }
+
+    enum CodingKeys: String, CodingKey {
+        case url, bandwidth, resolution, label, codecs
+    }
+
+    init(url: String, bandwidth: Int64 = 0, resolution: String = "", label: String = "", codecs: String = "") {
+        self.url = url
+        self.bandwidth = bandwidth
+        self.resolution = resolution
+        self.label = label
+        self.codecs = codecs
+    }
+
+    init(from decoder: Decoder) throws {
+        let c = try decoder.container(keyedBy: CodingKeys.self)
+        url = try c.decodeIfPresent(String.self, forKey: .url) ?? ""
+        bandwidth = try c.decodeIfPresent(Int64.self, forKey: .bandwidth) ?? 0
+        resolution = try c.decodeIfPresent(String.self, forKey: .resolution) ?? ""
+        label = try c.decodeIfPresent(String.self, forKey: .label) ?? ""
+        codecs = try c.decodeIfPresent(String.self, forKey: .codecs) ?? ""
+    }
+}
+
+struct ProxyMediaProbeResult: Codable, Equatable {
+    var url: String = ""
+    var kind: String = "direct"
+    var contentType: String = ""
+    var contentLength: Int64 = -1
+    var filename: String = ""
+    var isMaster: Bool = false
+    var variants: [ProxyHLSVariant] = []
+    var segmentCount: Int = 0
+    var durationSeconds: Double = 0
+    var isEncrypted: Bool = false
+    var encryptionMethod: String = ""
+    var isFmp4: Bool = false
+    var error: String = ""
+
+    enum CodingKeys: String, CodingKey {
+        case url, kind, contentType, contentLength, filename, isMaster, variants
+        case segmentCount, durationSeconds, isEncrypted, encryptionMethod, isFmp4, error
+    }
+
+    init() {}
+
+    init(from decoder: Decoder) throws {
+        let c = try decoder.container(keyedBy: CodingKeys.self)
+        url = try c.decodeIfPresent(String.self, forKey: .url) ?? ""
+        kind = try c.decodeIfPresent(String.self, forKey: .kind) ?? "direct"
+        contentType = try c.decodeIfPresent(String.self, forKey: .contentType) ?? ""
+        contentLength = try c.decodeIfPresent(Int64.self, forKey: .contentLength) ?? -1
+        filename = try c.decodeIfPresent(String.self, forKey: .filename) ?? ""
+        isMaster = try c.decodeIfPresent(Bool.self, forKey: .isMaster) ?? false
+        variants = try c.decodeIfPresent([ProxyHLSVariant].self, forKey: .variants) ?? []
+        segmentCount = try c.decodeIfPresent(Int.self, forKey: .segmentCount) ?? 0
+        durationSeconds = try c.decodeIfPresent(Double.self, forKey: .durationSeconds) ?? 0
+        isEncrypted = try c.decodeIfPresent(Bool.self, forKey: .isEncrypted) ?? false
+        encryptionMethod = try c.decodeIfPresent(String.self, forKey: .encryptionMethod) ?? ""
+        isFmp4 = try c.decodeIfPresent(Bool.self, forKey: .isFmp4) ?? false
+        error = try c.decodeIfPresent(String.self, forKey: .error) ?? ""
+    }
+}
+
+struct ProxyMediaDownloadEvent: Decodable {
+    var type: String
+    var stage: String?
+    var receivedBytes: Int64?
+    var totalBytes: Int64?
+    var completedSegments: Int?
+    var totalSegments: Int?
+    var speedBytesPerSec: Int64?
+    var path: String?
+    var needsRemux: Bool?
+    var isFmp4: Bool?
+    var contentType: String?
+    var error: String?
+}
+
+struct ProxySniffedMedia: Identifiable, Equatable {
+    let id: String // normalized URL key
+    var url: String
+    var title: String
+    var kind: ProxySniffedMediaKind
+    var mimeType: String
+    var fileExtension: String
+    var referer: String
+    var userAgent: String
+    var sourceHint: String
+    var detectedAt: Date
+
+    var hostDisplay: String {
+        URL(string: url)?.host ?? url
+    }
+
+    var badgeText: String {
+        if kind == .hls {
+            return "M3U8"
+        }
+        let ext = fileExtension.uppercased()
+        return ext.isEmpty ? "VIDEO" : ext
+    }
+
+    var displayTitle: String {
+        let trimmed = title.trimmingCharacters(in: .whitespacesAndNewlines)
+        if !trimmed.isEmpty {
+            return trimmed
+        }
+        if let last = URL(string: url)?.lastPathComponent, !last.isEmpty, last != "/" {
+            return last
+        }
+        return hostDisplay
     }
 }
 

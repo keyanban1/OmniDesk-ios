@@ -18,3 +18,6 @@
 
 // Import Tailscale library
 #import "libtsnet-forwarder.h"
+
+// ProxyWeb lossless FFmpeg media remuxer (TS/fMP4 -> MP4)
+#import "../Scrcpy Remote/Workspaces/ProxyWeb/ProxyMediaRemuxer.h"

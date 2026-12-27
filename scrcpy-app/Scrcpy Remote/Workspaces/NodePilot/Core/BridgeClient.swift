@@ -268,6 +268,23 @@ final class BridgeClient {
         return try await requestJSON(method: "POST", path: "/_bridge/proxyweb/test", body: body)
     }
 
+    func probeProxyWebMedia(
+        url: String,
+        referer: String,
+        userAgent: String,
+        cookies: String,
+        allowInsecureTLS: Bool
+    ) async throws -> ProxyMediaProbeResult {
+        let body: [String: Any] = [
+            "url": url,
+            "referer": referer,
+            "userAgent": userAgent,
+            "cookies": cookies,
+            "allowInsecureTls": allowInsecureTLS
+        ]
+        return try await requestJSON(method: "POST", path: "/_bridge/proxyweb/media/probe", body: body)
+    }
+
     // MARK: - Logs
 
     func fetchGoLogs(limit: Int = 500) async throws -> GoLogSnapshot {

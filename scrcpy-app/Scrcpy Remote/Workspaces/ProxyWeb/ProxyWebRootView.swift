@@ -919,6 +919,10 @@ struct ProxyDownloadsListContent: View {
     @ObservedObject private var downloadManager = ProxyDownloadManager.shared
     @State private var previewURL: URL? = nil
     @State private var shareURL: URL? = nil
+    @State private var savingPhotoItemID: String? = nil
+    @State private var photoAlertTitle: String = ""
+    @State private var photoAlertMessage: String = ""
+    @State private var showPhotoAlert: Bool = false
 
     var body: some View {
         ScrollView {
@@ -974,6 +978,11 @@ struct ProxyDownloadsListContent: View {
                 FileShareActivitySheet(items: [url])
             }
         }
+        .alert(photoAlertTitle, isPresented: $showPhotoAlert) {
+            Button("确定", role: .cancel) {}
+        } message: {
+            Text(photoAlertMessage)
+        }
     }
 
     private func downloadCard(_ item: ProxyDownloadItem) -> some View {
@@ -995,12 +1004,19 @@ struct ProxyDownloadsListContent: View {
                         .lineLimit(1)
 
                     if item.state == .downloading {
-                        let sizeText = item.totalBytes > 0
-                            ? "\(Formatters.bytes(item.receivedBytes)) / \(Formatters.bytes(item.totalBytes))"
-                            : "已下载 \(Formatters.bytes(item.receivedBytes))"
-                        Text(sizeText)
-                            .font(.caption.monospacedDigit())
-                            .foregroundStyle(.secondary)
+                        if let statusText = item.statusText, !statusText.isEmpty {
+                            Text(statusText)
+                                .font(.caption.monospacedDigit())
+                                .foregroundStyle(.secondary)
+                                .lineLimit(1)
+                        } else {
+                            let sizeText = item.totalBytes > 0
+                                ? "\(Formatters.bytes(item.receivedBytes)) / \(Formatters.bytes(item.totalBytes))"
+                                : "已下载 \(Formatters.bytes(item.receivedBytes))"
+                            Text(sizeText)
+                                .font(.caption.monospacedDigit())
+                                .foregroundStyle(.secondary)
+                        }
                     } else if item.state == .completed {
                         Text("\(Formatters.bytes(item.totalBytes)) · 已完成")
                             .font(.caption.monospacedDigit())
@@ -1029,6 +1045,13 @@ struct ProxyDownloadsListContent: View {
                                 previewURL = localURL
                             } label: {
                                 Label("预览文件", systemImage: "eye")
+                            }
+                            if item.canSaveToPhotos {
+                                Button {
+                                    saveToPhotos(item: item, url: localURL)
+                                } label: {
+                                    Label("保存到相册", systemImage: "photo.on.rectangle.angled")
+                                }
                             }
                             Button {
                                 shareURL = localURL
@@ -1060,14 +1083,14 @@ struct ProxyDownloadsListContent: View {
             }
 
             if item.state == .downloading {
-                if item.totalBytes > 0 {
+                if item.hasDeterminateProgress {
                     ProgressView(value: item.progress)
                         .tint(.accentColor)
                 } else {
                     ProgressView()
                 }
             } else if item.state == .completed, let localURL {
-                HStack(spacing: 10) {
+                HStack(spacing: 8) {
                     Button {
                         previewURL = localURL
                     } label: {
@@ -1078,10 +1101,30 @@ struct ProxyDownloadsListContent: View {
                     .buttonStyle(.bordered)
                     .controlSize(.small)
 
+                    if item.canSaveToPhotos {
+                        Button {
+                            saveToPhotos(item: item, url: localURL)
+                        } label: {
+                            if savingPhotoItemID == item.id {
+                                ProgressView()
+                                    .controlSize(.mini)
+                                    .frame(maxWidth: .infinity)
+                            } else {
+                                Label("存相册", systemImage: "photo.on.rectangle.angled")
+                                    .font(.caption.weight(.semibold))
+                                    .frame(maxWidth: .infinity)
+                            }
+                        }
+                        .buttonStyle(.bordered)
+                        .tint(.teal)
+                        .controlSize(.small)
+                        .disabled(savingPhotoItemID == item.id)
+                    }
+
                     Button {
                         shareURL = localURL
                     } label: {
-                        Label("分享 / 导出", systemImage: "square.and.arrow.up")
+                        Label("分享", systemImage: "square.and.arrow.up")
                             .font(.caption.weight(.semibold))
                             .frame(maxWidth: .infinity)
                     }
@@ -1091,6 +1134,23 @@ struct ProxyDownloadsListContent: View {
             }
         }
         .pveCard(padding: 14, cornerRadius: 18)
+    }
+
+    private func saveToPhotos(item: ProxyDownloadItem, url: URL) {
+        savingPhotoItemID = item.id
+        Task {
+            defer { savingPhotoItemID = nil }
+            do {
+                try await downloadManager.saveVideoToPhotos(url: url)
+                photoAlertTitle = "已保存到相册"
+                photoAlertMessage = "「\(item.filename)」已成功添加到系统「照片」App。"
+                showPhotoAlert = true
+            } catch {
+                photoAlertTitle = "保存相册失败"
+                photoAlertMessage = error.localizedDescription
+                showPhotoAlert = true
+            }
+        }
     }
 
     private func statusColor(_ state: ProxyDownloadState) -> Color {

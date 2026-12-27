@@ -373,6 +373,8 @@ func (s *BridgeServer) buildMux() http.Handler {
 	mux.Handle("/_bridge/proxyweb/configure", s.requireAuth(http.HandlerFunc(s.handleProxyWebConfigure)))
 	mux.Handle("/_bridge/proxyweb/state", s.requireAuth(http.HandlerFunc(s.handleProxyWebState)))
 	mux.Handle("/_bridge/proxyweb/test", s.requireAuth(http.HandlerFunc(s.handleProxyWebTest)))
+	mux.Handle("/_bridge/proxyweb/media/probe", s.requireAuth(http.HandlerFunc(s.handleProxyWebMediaProbe)))
+	mux.Handle("/_bridge/proxyweb/media/download-stream", s.requireAuth(http.HandlerFunc(s.handleProxyWebMediaDownloadStream)))
 
 	mux.Handle("/_bridge/docker/", s.requireAuth(http.StripPrefix("/_bridge/docker", s.dockerPilot)))
 	mux.Handle("/_bridge/shell/", s.requireAuth(http.StripPrefix("/_bridge/shell", s.shellPilot)))
@@ -632,6 +634,52 @@ func (s *BridgeServer) handleProxyWebTest(w http.ResponseWriter, r *http.Request
 		return
 	}
 	writeJSON(w, http.StatusOK, s.proxyWeb.TestUpstream(r.Context(), cfg))
+}
+
+func (s *BridgeServer) handleProxyWebMediaProbe(w http.ResponseWriter, r *http.Request) {
+	if r.Method != http.MethodPost {
+		writeJSON(w, http.StatusMethodNotAllowed, map[string]any{"error": "POST required"})
+		return
+	}
+	var req proxyweb.MediaProbeRequest
+	if err := json.NewDecoder(r.Body).Decode(&req); err != nil {
+		writeJSON(w, http.StatusBadRequest, map[string]any{"error": err.Error()})
+		return
+	}
+	writeJSON(w, http.StatusOK, s.proxyWeb.ProbeMedia(r.Context(), req))
+}
+
+func (s *BridgeServer) handleProxyWebMediaDownloadStream(w http.ResponseWriter, r *http.Request) {
+	if r.Method != http.MethodPost {
+		writeJSON(w, http.StatusMethodNotAllowed, map[string]any{"error": "POST required"})
+		return
+	}
+	var req proxyweb.MediaDownloadRequest
+	if err := json.NewDecoder(r.Body).Decode(&req); err != nil {
+		writeJSON(w, http.StatusBadRequest, map[string]any{"error": err.Error()})
+		return
+	}
+
+	w.Header().Set("Content-Type", "application/x-ndjson")
+	w.Header().Set("Cache-Control", "no-cache")
+	w.Header().Set("X-Content-Type-Options", "nosniff")
+	flusher, _ := w.(http.Flusher)
+
+	var mu sync.Mutex
+	emit := func(ev proxyweb.MediaDownloadEvent) {
+		mu.Lock()
+		defer mu.Unlock()
+		b, err := json.Marshal(ev)
+		if err != nil {
+			return
+		}
+		_, _ = w.Write(append(b, '\n'))
+		if flusher != nil {
+			flusher.Flush()
+		}
+	}
+
+	s.proxyWeb.DownloadMediaStream(r.Context(), req, emit)
 }
 
 func writeJSON(w http.ResponseWriter, code int, v any) {
