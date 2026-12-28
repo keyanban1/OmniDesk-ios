@@ -77,6 +77,8 @@ final class WorkspaceManager: ObservableObject {
             initial = .dockerPilot
         case .shellPilot:
             initial = .shellPilot
+        case .vaultPilot:
+            initial = .vaultPilot
         }
 
         self.activeWorkspace = initial

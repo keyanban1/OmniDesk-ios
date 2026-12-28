@@ -627,7 +627,7 @@ jobs:
         run: |
           set -euo pipefail
           T0=$(date +%s)
-          (cd porting/libtsnet && go version && go vet ./lib/... ./pve/... ./proxyweb/... ./dockerpilot/... ./shellpilot/...)
+          (cd porting/libtsnet && go version && go vet ./lib/... ./pve/... ./proxyweb/... ./dockerpilot/... ./shellpilot/... ./vaultpilot/...)
 
           TEST_FLAGS="-count=1"
           if [ "${RUN_GO_RACE}" = "true" ]; then
@@ -637,7 +637,7 @@ jobs:
           echo "==> Running Go unit tests (${TEST_FLAGS}) and iOS arm64 c-archive build in parallel..."
           (
             cd porting/libtsnet
-            go test ${TEST_FLAGS} ./lib/... ./pve/... ./proxyweb/... ./dockerpilot/... ./shellpilot/...
+            go test ${TEST_FLAGS} ./lib/... ./pve/... ./proxyweb/... ./dockerpilot/... ./shellpilot/... ./vaultpilot/...
           ) > "$RUNNER_TEMP/go-test.log" 2>&1 &
           TEST_PID=$!
 

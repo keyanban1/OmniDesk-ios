@@ -1,0 +1,695 @@
+package vaultpilot
+
+import (
+	"encoding/json"
+	"errors"
+	"fmt"
+	"io"
+	"net/http"
+	"os"
+	"path/filepath"
+	"strconv"
+	"strings"
+	"sync"
+	"time"
+
+	"me.wsen.scrcpy-tsnet/pve/applog"
+	"me.wsen.scrcpy-tsnet/pve/tsadapter"
+)
+
+// Manager serves the /_bridge/vault/* HTTP endpoints for OmniDesk's VaultPilot workspace.
+type Manager struct {
+	tsDialer tsadapter.Dialer
+	logger   *applog.Logger
+	mux      *http.ServeMux
+
+	mu      sync.RWMutex
+	mounts  map[string]MountSpec
+	hlsDirs map[string]string // sessionID -> local temp HLS directory
+}
+
+// NewManager creates a VaultPilot HTTP handler sharing OmniDesk's Tailscale dialer and logger.
+func NewManager(tsDialer tsadapter.Dialer, logger *applog.Logger) *Manager {
+	m := &Manager{
+		tsDialer: tsDialer,
+		logger:   logger,
+		mounts:   make(map[string]MountSpec),
+		hlsDirs:  make(map[string]string),
+	}
+	mux := http.NewServeMux()
+	mux.HandleFunc("/mounts/sync", m.handleMountsSync)
+	mux.HandleFunc("/test", m.handleTest)
+	mux.HandleFunc("/list", m.handleList)
+	mux.HandleFunc("/stream", m.handleStream)
+	mux.HandleFunc("/upload", m.handleUpload)
+	mux.HandleFunc("/download-stream", m.handleDownloadStream)
+	mux.HandleFunc("/mkdir", m.handleMkdir)
+	mux.HandleFunc("/rename", m.handleRename)
+	mux.HandleFunc("/delete", m.handleDelete)
+	mux.HandleFunc("/text/read", m.handleTextRead)
+	mux.HandleFunc("/text/write", m.handleTextWrite)
+	mux.HandleFunc("/rclone/parse", m.handleRcloneParse)
+	mux.HandleFunc("/hls/register", m.handleHLSRegister)
+	mux.HandleFunc("/hls/unregister", m.handleHLSUnregister)
+	mux.HandleFunc("/hls/", m.handleHLSFile)
+	m.mux = mux
+	return m
+}
+
+func (m *Manager) ServeHTTP(w http.ResponseWriter, r *http.Request) {
+	m.mux.ServeHTTP(w, r)
+}
+
+func (m *Manager) Stop() {
+	m.mu.Lock()
+	m.mounts = make(map[string]MountSpec)
+	m.hlsDirs = make(map[string]string)
+	m.mu.Unlock()
+}
+
+func (m *Manager) openBackend(spec MountSpec) (Backend, error) {
+	var base Backend
+	var err error
+	switch spec.Source.Protocol {
+	case ProtoWebDAV:
+		base, err = newWebDAVBackend(spec.Source, m.tsDialer)
+	case ProtoSFTP:
+		base, err = newSFTPBackend(spec.Source, m.tsDialer)
+	case ProtoSMB:
+		base, err = newSMBBackend(spec.Source, m.tsDialer)
+	case ProtoFTP:
+		base, err = newFTPBackend(spec.Source, m.tsDialer)
+	case ProtoS3:
+		base, err = newS3Backend(spec.Source, m.tsDialer)
+	default:
+		return nil, fmt.Errorf("不支持的存储协议: %s", spec.Source.Protocol)
+	}
+	if err != nil {
+		return nil, err
+	}
+	if spec.Crypt != nil {
+		cb, cErr := NewCryptBackend(base, *spec.Crypt)
+		if cErr != nil {
+			_ = base.Close()
+			return nil, fmt.Errorf("初始化 Rclone Crypt 失败: %w", cErr)
+		}
+		return cb, nil
+	}
+	return base, nil
+}
+
+func (m *Manager) resolveMount(mountID string, inline *MountSpec) (MountSpec, error) {
+	if inline != nil && inline.Source.Protocol != "" {
+		return *inline, nil
+	}
+	m.mu.RLock()
+	spec, ok := m.mounts[mountID]
+	m.mu.RUnlock()
+	if !ok {
+		return MountSpec{}, fmt.Errorf("未找到挂载点 %q，请重新同步存储源", mountID)
+	}
+	return spec, nil
+}
+
+// MARK: - HTTP Handlers
+
+func (m *Manager) handleMountsSync(w http.ResponseWriter, r *http.Request) {
+	if r.Method != http.MethodPost {
+		writeVaultJSON(w, http.StatusMethodNotAllowed, map[string]any{"error": "POST required"})
+		return
+	}
+	var payload struct {
+		Mounts map[string]MountSpec `json:"mounts"`
+	}
+	if err := json.NewDecoder(r.Body).Decode(&payload); err != nil {
+		writeVaultJSON(w, http.StatusBadRequest, map[string]any{"error": err.Error()})
+		return
+	}
+	m.mu.Lock()
+	m.mounts = make(map[string]MountSpec, len(payload.Mounts))
+	for k, v := range payload.Mounts {
+		m.mounts[k] = v
+	}
+	count := len(m.mounts)
+	m.mu.Unlock()
+	writeVaultJSON(w, http.StatusOK, map[string]any{"ok": true, "count": count})
+}
+
+func (m *Manager) handleTest(w http.ResponseWriter, r *http.Request) {
+	if r.Method != http.MethodPost {
+		writeVaultJSON(w, http.StatusMethodNotAllowed, map[string]any{"error": "POST required"})
+		return
+	}
+	var spec MountSpec
+	if err := json.NewDecoder(r.Body).Decode(&spec); err != nil {
+		writeVaultJSON(w, http.StatusBadRequest, map[string]any{"error": err.Error()})
+		return
+	}
+	backend, err := m.openBackend(spec)
+	if err != nil {
+		writeVaultJSON(w, http.StatusOK, TestResult{Reachable: false, Error: err.Error()})
+		return
+	}
+	defer backend.Close()
+	writeVaultJSON(w, http.StatusOK, backend.Test(r.Context()))
+}
+
+func (m *Manager) handleList(w http.ResponseWriter, r *http.Request) {
+	if r.Method != http.MethodPost {
+		writeVaultJSON(w, http.StatusMethodNotAllowed, map[string]any{"error": "POST required"})
+		return
+	}
+	var req struct {
+		MountID string     `json:"mountId"`
+		Mount   *MountSpec `json:"mount,omitempty"`
+		Path    string     `json:"path"`
+	}
+	if err := json.NewDecoder(r.Body).Decode(&req); err != nil {
+		writeVaultJSON(w, http.StatusBadRequest, map[string]any{"error": err.Error()})
+		return
+	}
+	spec, err := m.resolveMount(req.MountID, req.Mount)
+	if err != nil {
+		writeVaultJSON(w, http.StatusNotFound, map[string]any{"error": err.Error()})
+		return
+	}
+	backend, err := m.openBackend(spec)
+	if err != nil {
+		writeVaultJSON(w, http.StatusBadRequest, map[string]any{"error": err.Error()})
+		return
+	}
+	defer backend.Close()
+
+	cleanPath := cleanVirtualPath(req.Path)
+	entries, err := backend.List(r.Context(), cleanPath)
+	if err != nil {
+		writeVaultJSON(w, http.StatusBadGateway, map[string]any{"error": err.Error()})
+		return
+	}
+	if entries == nil {
+		entries = []FileEntry{}
+	}
+	writeVaultJSON(w, http.StatusOK, ListResponse{Path: cleanPath, Entries: entries})
+}
+
+// handleStream serves any file (plain or Rclone Crypt) with full HTTP 206 Partial Content
+// Range support so AVPlayer, FFmpeg live remuxer, AsyncImage, and external players can seek instantly!
+func (m *Manager) handleStream(w http.ResponseWriter, r *http.Request) {
+	if r.Method != http.MethodGet && r.Method != http.MethodHead {
+		writeVaultJSON(w, http.StatusMethodNotAllowed, map[string]any{"error": "GET/HEAD required"})
+		return
+	}
+	mountID := strings.TrimSpace(r.URL.Query().Get("mountId"))
+	filePath := cleanVirtualPath(r.URL.Query().Get("path"))
+	spec, err := m.resolveMount(mountID, nil)
+	if err != nil {
+		writeVaultJSON(w, http.StatusNotFound, map[string]any{"error": err.Error()})
+		return
+	}
+	backend, err := m.openBackend(spec)
+	if err != nil {
+		writeVaultJSON(w, http.StatusBadRequest, map[string]any{"error": err.Error()})
+		return
+	}
+	defer backend.Close()
+
+	var rs io.ReadSeekCloser
+	var entry FileEntry
+	if rsb, ok := backend.(ReadSeekerBackend); ok {
+		rs, entry, err = rsb.OpenReadSeeker(r.Context(), filePath)
+	} else {
+		entry, err = backend.Stat(r.Context(), filePath)
+		if err == nil {
+			if entry.IsDir {
+				err = errors.New("cannot stream directory")
+			} else {
+				rs = newRangeBackedReadSeeker(r.Context(), backend, filePath, entry.Size)
+			}
+		}
+	}
+	if err != nil {
+		writeVaultJSON(w, http.StatusBadGateway, map[string]any{"error": err.Error()})
+		return
+	}
+	defer rs.Close()
+
+	if entry.MimeType != "" {
+		w.Header().Set("Content-Type", entry.MimeType)
+	}
+	w.Header().Set("Cache-Control", "no-store")
+	modTime := entry.ModTime
+	if modTime.IsZero() {
+		modTime = time.Now()
+	}
+	http.ServeContent(w, r, entry.Name, modTime, rs)
+}
+
+func (m *Manager) handleUpload(w http.ResponseWriter, r *http.Request) {
+	if r.Method != http.MethodPost && r.Method != http.MethodPut {
+		writeVaultJSON(w, http.StatusMethodNotAllowed, map[string]any{"error": "POST/PUT required"})
+		return
+	}
+	mountID := strings.TrimSpace(r.URL.Query().Get("mountId"))
+	filePath := cleanVirtualPath(r.URL.Query().Get("path"))
+	size := r.ContentLength
+	if qs := r.URL.Query().Get("size"); qs != "" {
+		if parsed, err := strconv.ParseInt(qs, 10, 64); err == nil && parsed >= 0 {
+			size = parsed
+		}
+	}
+
+	spec, err := m.resolveMount(mountID, nil)
+	if err != nil {
+		writeVaultJSON(w, http.StatusNotFound, map[string]any{"error": err.Error()})
+		return
+	}
+	backend, err := m.openBackend(spec)
+	if err != nil {
+		writeVaultJSON(w, http.StatusBadRequest, map[string]any{"error": err.Error()})
+		return
+	}
+	defer backend.Close()
+
+	if err := backend.Put(r.Context(), filePath, r.Body, size); err != nil {
+		writeVaultJSON(w, http.StatusBadGateway, map[string]any{"error": err.Error()})
+		return
+	}
+	writeVaultJSON(w, http.StatusOK, map[string]any{"ok": true, "path": filePath})
+}
+
+func (m *Manager) handleDownloadStream(w http.ResponseWriter, r *http.Request) {
+	if r.Method != http.MethodPost {
+		writeVaultJSON(w, http.StatusMethodNotAllowed, map[string]any{"error": "POST required"})
+		return
+	}
+	var req struct {
+		MountID  string     `json:"mountId"`
+		Mount    *MountSpec `json:"mount,omitempty"`
+		Path     string     `json:"path"`
+		DestPath string     `json:"destPath"`
+	}
+	if err := json.NewDecoder(r.Body).Decode(&req); err != nil {
+		writeVaultJSON(w, http.StatusBadRequest, map[string]any{"error": err.Error()})
+		return
+	}
+	destPath := strings.TrimSpace(req.DestPath)
+	if destPath == "" || !filepath.IsAbs(destPath) {
+		writeVaultJSON(w, http.StatusBadRequest, map[string]any{"error": "目标下载路径无效"})
+		return
+	}
+
+	w.Header().Set("Content-Type", "application/x-ndjson")
+	w.Header().Set("Cache-Control", "no-cache")
+	flusher, _ := w.(http.Flusher)
+	emit := func(ev DownloadEvent) {
+		b, err := json.Marshal(ev)
+		if err != nil {
+			return
+		}
+		_, _ = w.Write(append(b, '\n'))
+		if flusher != nil {
+			flusher.Flush()
+		}
+	}
+
+	spec, err := m.resolveMount(req.MountID, req.Mount)
+	if err != nil {
+		emit(DownloadEvent{Type: "error", Error: err.Error()})
+		return
+	}
+	backend, err := m.openBackend(spec)
+	if err != nil {
+		emit(DownloadEvent{Type: "error", Error: err.Error()})
+		return
+	}
+	defer backend.Close()
+
+	if err := os.MkdirAll(filepath.Dir(destPath), 0o755); err != nil {
+		emit(DownloadEvent{Type: "error", Error: fmt.Sprintf("创建下载目录失败: %v", err)})
+		return
+	}
+
+	rc, totalSize, err := backend.OpenRange(r.Context(), cleanVirtualPath(req.Path), 0, -1)
+	if err != nil {
+		emit(DownloadEvent{Type: "error", Error: err.Error()})
+		return
+	}
+	defer rc.Close()
+
+	partPath := destPath + ".part"
+	f, err := os.Create(partPath)
+	if err != nil {
+		emit(DownloadEvent{Type: "error", Error: fmt.Sprintf("创建文件失败: %v", err)})
+		return
+	}
+	cleanup := true
+	defer func() {
+		_ = f.Close()
+		if cleanup {
+			_ = os.Remove(partPath)
+		}
+	}()
+
+	buf := make([]byte, 64*1024)
+	var received int64
+	lastEmit := time.Now()
+	var lastBytes int64
+	emit(DownloadEvent{Type: "progress", TotalBytes: totalSize})
+
+	for {
+		if r.Context().Err() != nil {
+			emit(DownloadEvent{Type: "error", Error: "下载已取消"})
+			return
+		}
+		n, rErr := rc.Read(buf)
+		if n > 0 {
+			if _, wErr := f.Write(buf[:n]); wErr != nil {
+				emit(DownloadEvent{Type: "error", Error: fmt.Sprintf("写入文件失败: %v", wErr)})
+				return
+			}
+			received += int64(n)
+			now := time.Now()
+			if el := now.Sub(lastEmit); el >= 250*time.Millisecond {
+				speed := int64(float64(received-lastBytes) / el.Seconds())
+				emit(DownloadEvent{
+					Type:             "progress",
+					ReceivedBytes:    received,
+					TotalBytes:       totalSize,
+					SpeedBytesPerSec: speed,
+				})
+				lastEmit = now
+				lastBytes = received
+			}
+		}
+		if rErr != nil {
+			if errors.Is(rErr, io.EOF) {
+				break
+			}
+			emit(DownloadEvent{Type: "error", Error: fmt.Sprintf("读取中断: %v", rErr)})
+			return
+		}
+	}
+
+	if err := f.Close(); err != nil {
+		emit(DownloadEvent{Type: "error", Error: err.Error()})
+		return
+	}
+	if err := os.Rename(partPath, destPath); err != nil {
+		emit(DownloadEvent{Type: "error", Error: err.Error()})
+		return
+	}
+	cleanup = false
+	emit(DownloadEvent{Type: "done", Path: destPath, ReceivedBytes: received, TotalBytes: received})
+}
+
+func (m *Manager) handleMkdir(w http.ResponseWriter, r *http.Request) {
+	if r.Method != http.MethodPost {
+		writeVaultJSON(w, http.StatusMethodNotAllowed, map[string]any{"error": "POST required"})
+		return
+	}
+	var req struct {
+		MountID string     `json:"mountId"`
+		Mount   *MountSpec `json:"mount,omitempty"`
+		Path    string     `json:"path"`
+	}
+	if err := json.NewDecoder(r.Body).Decode(&req); err != nil {
+		writeVaultJSON(w, http.StatusBadRequest, map[string]any{"error": err.Error()})
+		return
+	}
+	spec, err := m.resolveMount(req.MountID, req.Mount)
+	if err != nil {
+		writeVaultJSON(w, http.StatusNotFound, map[string]any{"error": err.Error()})
+		return
+	}
+	backend, err := m.openBackend(spec)
+	if err != nil {
+		writeVaultJSON(w, http.StatusBadRequest, map[string]any{"error": err.Error()})
+		return
+	}
+	defer backend.Close()
+	if err := backend.Mkdir(r.Context(), cleanVirtualPath(req.Path)); err != nil {
+		writeVaultJSON(w, http.StatusBadGateway, map[string]any{"error": err.Error()})
+		return
+	}
+	writeVaultJSON(w, http.StatusOK, map[string]any{"ok": true})
+}
+
+func (m *Manager) handleRename(w http.ResponseWriter, r *http.Request) {
+	if r.Method != http.MethodPost {
+		writeVaultJSON(w, http.StatusMethodNotAllowed, map[string]any{"error": "POST required"})
+		return
+	}
+	var req struct {
+		MountID string     `json:"mountId"`
+		Mount   *MountSpec `json:"mount,omitempty"`
+		OldPath string     `json:"oldPath"`
+		NewPath string     `json:"newPath"`
+	}
+	if err := json.NewDecoder(r.Body).Decode(&req); err != nil {
+		writeVaultJSON(w, http.StatusBadRequest, map[string]any{"error": err.Error()})
+		return
+	}
+	spec, err := m.resolveMount(req.MountID, req.Mount)
+	if err != nil {
+		writeVaultJSON(w, http.StatusNotFound, map[string]any{"error": err.Error()})
+		return
+	}
+	backend, err := m.openBackend(spec)
+	if err != nil {
+		writeVaultJSON(w, http.StatusBadRequest, map[string]any{"error": err.Error()})
+		return
+	}
+	defer backend.Close()
+	if err := backend.Rename(r.Context(), cleanVirtualPath(req.OldPath), cleanVirtualPath(req.NewPath)); err != nil {
+		writeVaultJSON(w, http.StatusBadGateway, map[string]any{"error": err.Error()})
+		return
+	}
+	writeVaultJSON(w, http.StatusOK, map[string]any{"ok": true})
+}
+
+func (m *Manager) handleDelete(w http.ResponseWriter, r *http.Request) {
+	if r.Method != http.MethodPost {
+		writeVaultJSON(w, http.StatusMethodNotAllowed, map[string]any{"error": "POST required"})
+		return
+	}
+	var req struct {
+		MountID string     `json:"mountId"`
+		Mount   *MountSpec `json:"mount,omitempty"`
+		Path    string     `json:"path"`
+		IsDir   bool       `json:"isDir"`
+	}
+	if err := json.NewDecoder(r.Body).Decode(&req); err != nil {
+		writeVaultJSON(w, http.StatusBadRequest, map[string]any{"error": err.Error()})
+		return
+	}
+	spec, err := m.resolveMount(req.MountID, req.Mount)
+	if err != nil {
+		writeVaultJSON(w, http.StatusNotFound, map[string]any{"error": err.Error()})
+		return
+	}
+	backend, err := m.openBackend(spec)
+	if err != nil {
+		writeVaultJSON(w, http.StatusBadRequest, map[string]any{"error": err.Error()})
+		return
+	}
+	defer backend.Close()
+	if err := backend.Delete(r.Context(), cleanVirtualPath(req.Path), req.IsDir); err != nil {
+		writeVaultJSON(w, http.StatusBadGateway, map[string]any{"error": err.Error()})
+		return
+	}
+	writeVaultJSON(w, http.StatusOK, map[string]any{"ok": true})
+}
+
+func (m *Manager) handleTextRead(w http.ResponseWriter, r *http.Request) {
+	if r.Method != http.MethodPost {
+		writeVaultJSON(w, http.StatusMethodNotAllowed, map[string]any{"error": "POST required"})
+		return
+	}
+	var req struct {
+		MountID  string     `json:"mountId"`
+		Mount    *MountSpec `json:"mount,omitempty"`
+		Path     string     `json:"path"`
+		MaxBytes int64      `json:"maxBytes,omitempty"`
+	}
+	if err := json.NewDecoder(r.Body).Decode(&req); err != nil {
+		writeVaultJSON(w, http.StatusBadRequest, map[string]any{"error": err.Error()})
+		return
+	}
+	maxBytes := req.MaxBytes
+	if maxBytes <= 0 || maxBytes > 4*1024*1024 {
+		maxBytes = 2 * 1024 * 1024
+	}
+	spec, err := m.resolveMount(req.MountID, req.Mount)
+	if err != nil {
+		writeVaultJSON(w, http.StatusNotFound, map[string]any{"error": err.Error()})
+		return
+	}
+	backend, err := m.openBackend(spec)
+	if err != nil {
+		writeVaultJSON(w, http.StatusBadRequest, map[string]any{"error": err.Error()})
+		return
+	}
+	defer backend.Close()
+
+	rc, total, err := backend.OpenRange(r.Context(), cleanVirtualPath(req.Path), 0, maxBytes+1)
+	if err != nil {
+		writeVaultJSON(w, http.StatusBadGateway, map[string]any{"error": err.Error()})
+		return
+	}
+	defer rc.Close()
+
+	data, err := io.ReadAll(io.LimitReader(rc, maxBytes+1))
+	if err != nil {
+		writeVaultJSON(w, http.StatusBadGateway, map[string]any{"error": err.Error()})
+		return
+	}
+	truncated := int64(len(data)) > maxBytes
+	if truncated {
+		data = data[:maxBytes]
+	}
+	writeVaultJSON(w, http.StatusOK, map[string]any{
+		"content":   string(data),
+		"truncated": truncated,
+		"size":      total,
+	})
+}
+
+func (m *Manager) handleTextWrite(w http.ResponseWriter, r *http.Request) {
+	if r.Method != http.MethodPost {
+		writeVaultJSON(w, http.StatusMethodNotAllowed, map[string]any{"error": "POST required"})
+		return
+	}
+	var req struct {
+		MountID string     `json:"mountId"`
+		Mount   *MountSpec `json:"mount,omitempty"`
+		Path    string     `json:"path"`
+		Content string     `json:"content"`
+	}
+	if err := json.NewDecoder(r.Body).Decode(&req); err != nil {
+		writeVaultJSON(w, http.StatusBadRequest, map[string]any{"error": err.Error()})
+		return
+	}
+	spec, err := m.resolveMount(req.MountID, req.Mount)
+	if err != nil {
+		writeVaultJSON(w, http.StatusNotFound, map[string]any{"error": err.Error()})
+		return
+	}
+	backend, err := m.openBackend(spec)
+	if err != nil {
+		writeVaultJSON(w, http.StatusBadRequest, map[string]any{"error": err.Error()})
+		return
+	}
+	defer backend.Close()
+
+	raw := []byte(req.Content)
+	if err := backend.Put(r.Context(), cleanVirtualPath(req.Path), strings.NewReader(req.Content), int64(len(raw))); err != nil {
+		writeVaultJSON(w, http.StatusBadGateway, map[string]any{"error": err.Error()})
+		return
+	}
+	writeVaultJSON(w, http.StatusOK, map[string]any{"ok": true, "size": len(raw)})
+}
+
+func (m *Manager) handleRcloneParse(w http.ResponseWriter, r *http.Request) {
+	if r.Method != http.MethodPost {
+		writeVaultJSON(w, http.StatusMethodNotAllowed, map[string]any{"error": "POST required"})
+		return
+	}
+	var req struct {
+		Content string `json:"content"`
+	}
+	if err := json.NewDecoder(r.Body).Decode(&req); err != nil {
+		writeVaultJSON(w, http.StatusBadRequest, map[string]any{"error": err.Error()})
+		return
+	}
+	writeVaultJSON(w, http.StatusOK, ParseRcloneConf(req.Content))
+}
+
+// MARK: - Local Live-Remux HLS Serving (for MKV / TS / FLV -> AVPlayer)
+
+func (m *Manager) handleHLSRegister(w http.ResponseWriter, r *http.Request) {
+	if r.Method != http.MethodPost {
+		writeVaultJSON(w, http.StatusMethodNotAllowed, map[string]any{"error": "POST required"})
+		return
+	}
+	var req struct {
+		SessionID string `json:"sessionId"`
+		Dir       string `json:"dir"`
+	}
+	if err := json.NewDecoder(r.Body).Decode(&req); err != nil {
+		writeVaultJSON(w, http.StatusBadRequest, map[string]any{"error": err.Error()})
+		return
+	}
+	sid := strings.TrimSpace(req.SessionID)
+	dir := filepath.Clean(strings.TrimSpace(req.Dir))
+	if sid == "" || dir == "" || !filepath.IsAbs(dir) {
+		writeVaultJSON(w, http.StatusBadRequest, map[string]any{"error": "invalid hls session or dir"})
+		return
+	}
+	m.mu.Lock()
+	m.hlsDirs[sid] = dir
+	m.mu.Unlock()
+	writeVaultJSON(w, http.StatusOK, map[string]any{"ok": true})
+}
+
+func (m *Manager) handleHLSUnregister(w http.ResponseWriter, r *http.Request) {
+	if r.Method != http.MethodPost {
+		writeVaultJSON(w, http.StatusMethodNotAllowed, map[string]any{"error": "POST required"})
+		return
+	}
+	var req struct {
+		SessionID string `json:"sessionId"`
+	}
+	if err := json.NewDecoder(r.Body).Decode(&req); err != nil {
+		writeVaultJSON(w, http.StatusBadRequest, map[string]any{"error": err.Error()})
+		return
+	}
+	m.mu.Lock()
+	delete(m.hlsDirs, strings.TrimSpace(req.SessionID))
+	m.mu.Unlock()
+	writeVaultJSON(w, http.StatusOK, map[string]any{"ok": true})
+}
+
+func (m *Manager) handleHLSFile(w http.ResponseWriter, r *http.Request) {
+	if r.Method != http.MethodGet && r.Method != http.MethodHead {
+		writeVaultJSON(w, http.StatusMethodNotAllowed, map[string]any{"error": "GET/HEAD required"})
+		return
+	}
+	rel := strings.TrimPrefix(r.URL.Path, "/hls/")
+	parts := strings.SplitN(rel, "/", 2)
+	if len(parts) != 2 || parts[0] == "" || parts[1] == "" {
+		http.NotFound(w, r)
+		return
+	}
+	sid := parts[0]
+	filename := filepath.Base(parts[1])
+	if filename == "." || filename == ".." || strings.Contains(parts[1], "..") {
+		http.NotFound(w, r)
+		return
+	}
+
+	m.mu.RLock()
+	dir, ok := m.hlsDirs[sid]
+	m.mu.RUnlock()
+	if !ok {
+		http.NotFound(w, r)
+		return
+	}
+
+	fullPath := filepath.Join(dir, filename)
+	switch strings.ToLower(filepath.Ext(filename)) {
+	case ".m3u8":
+		w.Header().Set("Content-Type", "application/vnd.apple.mpegurl")
+		w.Header().Set("Cache-Control", "no-cache, no-store")
+	case ".m4s", ".mp4":
+		w.Header().Set("Content-Type", "video/iso.segment")
+	case ".ts":
+		w.Header().Set("Content-Type", "video/mp2t")
+	}
+	http.ServeFile(w, r, fullPath)
+}
+
+func writeVaultJSON(w http.ResponseWriter, code int, v any) {
+	w.Header().Set("Content-Type", "application/json")
+	w.WriteHeader(code)
+	_ = json.NewEncoder(w).Encode(v)
+}

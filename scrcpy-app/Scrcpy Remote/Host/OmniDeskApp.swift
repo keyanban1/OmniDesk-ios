@@ -32,6 +32,7 @@ struct OmniDeskApp: App {
     @StateObject private var proxyWebStore = ProxyWebStore.shared
     @StateObject private var dockerPilotStore = DockerPilotStore.shared
     @StateObject private var shellPilotStore = ShellPilotStore.shared
+    @StateObject private var vaultPilotStore = VaultPilotStore.shared
     @StateObject private var unifiedLogStore = OmniDeskLogStore.shared
     @StateObject private var appLockManager = AppLockManager.shared
     @StateObject private var schemeManager = AppSchemeManagerV2.shared
@@ -66,6 +67,7 @@ struct OmniDeskApp: App {
                     .environmentObject(proxyWebStore)
                     .environmentObject(dockerPilotStore)
                     .environmentObject(shellPilotStore)
+                    .environmentObject(vaultPilotStore)
                     .environmentObject(schemeManager)
                     .scaleEffect(showLaunchSplash ? 0.97 : 1.0)
                     .animation(.easeOut(duration: 0.36), value: showLaunchSplash)
@@ -156,6 +158,9 @@ struct OmniDeskApp: App {
                         }
                         if workspaceManager.isMounted(.shellPilot) {
                             shellPilotStore.handleForegroundResume()
+                        }
+                        if workspaceManager.isMounted(.vaultPilot) {
+                            await vaultPilotStore.handleForegroundResume()
                         }
                     }
                 default:
@@ -347,7 +352,7 @@ private struct OmniDeskLaunchSplashView: View {
                             )
                         )
 
-                    Text("LinkDesk · NodePilot · ProxyWeb · DockerPilot · ShellPilot")
+                    Text("LinkDesk · NodePilot · ProxyWeb · DockerPilot · ShellPilot · VaultPilot")
                         .font(.system(size: 13, weight: .medium, design: .rounded))
                         .foregroundColor(isDark ? Color.white.opacity(0.58) : Color.black.opacity(0.48))
                 }

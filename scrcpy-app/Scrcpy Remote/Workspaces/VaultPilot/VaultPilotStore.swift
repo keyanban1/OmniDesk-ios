@@ -1,0 +1,1023 @@
+//
+//  VaultPilotStore.swift
+//  OmniDesk
+//
+//  Central @MainActor state store for VaultPilot: manages remote storage sources
+//  (WebDAV / SFTP / SMB / FTP / S3), Rclone Crypt overlays, Keychain secrets,
+//  Go bridge mount sync, file browser state, transfer queue, and playback history.
+//
+
+import Foundation
+import Photos
+import SwiftUI
+import UIKit
+
+enum VaultBrowserSort: String, CaseIterable, Identifiable {
+    case name
+    case size
+    case date
+
+    var id: String { rawValue }
+
+    var label: String {
+        switch self {
+        case .name: return "按名称"
+        case .size: return "按大小"
+        case .date: return "按时间"
+        }
+    }
+}
+
+@MainActor
+final class VaultPilotStore: ObservableObject {
+    static let shared = VaultPilotStore()
+
+    @Published var selectedTab: VaultPilotTab = .sources
+
+    // Stored sources & crypt overlays
+    @Published var sources: [VaultSourceProfile] = []
+    @Published var crypts: [VaultCryptProfile] = []
+    @Published var testResults: [String: VaultTestResult] = [:]
+    @Published var testingIds: Set<String> = []
+
+    // Active Browser state
+    @Published var activeMountId: String? = nil
+    @Published var currentPath: String = "/"
+    @Published var entries: [VaultFileEntry] = []
+    @Published var isLoadingEntries: Bool = false
+    @Published var browserError: String? = nil
+    @Published var isGridMode: Bool = false {
+        didSet { UserDefaults.standard.set(isGridMode, forKey: Keys.isGridMode) }
+    }
+    @Published var sortBy: VaultBrowserSort = .name {
+        didSet { UserDefaults.standard.set(sortBy.rawValue, forKey: Keys.sortBy) }
+    }
+    @Published var showThumbnails: Bool = true {
+        didSet { UserDefaults.standard.set(showThumbnails, forKey: Keys.showThumbnails) }
+    }
+
+    // Transfers & Playback History
+    @Published var transfers: [VaultTransferItem] = []
+    @Published var playbackHistory: [VaultPlaybackRecord] = []
+
+    private var activeTransferTasks: [String: Task<Void, Never>] = [:]
+
+    private enum Keys {
+        static let sources = "omnidesk.vaultpilot.sources_v1"
+        static let crypts = "omnidesk.vaultpilot.crypts_v1"
+        static let transfers = "omnidesk.vaultpilot.transfers_v1"
+        static let history = "omnidesk.vaultpilot.playback_history_v1"
+        static let isGridMode = "omnidesk.vaultpilot.grid_mode"
+        static let sortBy = "omnidesk.vaultpilot.sort_by"
+        static let showThumbnails = "omnidesk.vaultpilot.show_thumbs"
+    }
+
+    private init() {
+        ensureDownloadsDir()
+        loadAll()
+    }
+
+    var downloadsDirectory: URL {
+        let docs = FileManager.default.urls(for: .documentDirectory, in: .userDomainMask).first
+            ?? FileManager.default.temporaryDirectory
+        return docs.appendingPathComponent("VaultDownloads", isDirectory: true)
+    }
+
+    private func ensureDownloadsDir() {
+        try? FileManager.default.createDirectory(at: downloadsDirectory, withIntermediateDirectories: true)
+    }
+
+    var activeTransferCount: Int {
+        transfers.filter { $0.state == .running }.count
+    }
+
+    var allMounts: [VaultMountItem] {
+        var list: [VaultMountItem] = []
+        for crypt in crypts {
+            if let src = sources.first(where: { $0.id == crypt.sourceId }) {
+                list.append(VaultMountItem(
+                    id: crypt.id,
+                    name: crypt.name,
+                    subtitle: "\(src.name) · \(crypt.basePath.isEmpty ? "/" : crypt.basePath) · Crypt",
+                    protocolType: src.protocolType,
+                    isCrypt: true,
+                    source: src,
+                    crypt: crypt
+                ))
+            }
+        }
+        for src in sources {
+            list.append(VaultMountItem(
+                id: src.id,
+                name: src.name,
+                subtitle: src.endpointSummary,
+                protocolType: src.protocolType,
+                isCrypt: false,
+                source: src,
+                crypt: nil
+            ))
+        }
+        return list
+    }
+
+    var activeMount: VaultMountItem? {
+        if let id = activeMountId, let match = allMounts.first(where: { $0.id == id }) {
+            return match
+        }
+        return allMounts.first
+    }
+
+    // MARK: - Keychain Secrets
+
+    private func sourceSecretsAccount(_ id: String) -> String { "omnidesk.vault.src.\(id)" }
+    private func cryptSecretsAccount(_ id: String) -> String { "omnidesk.vault.crypt.\(id)" }
+
+    func loadSourceSecrets(for id: String) -> VaultSourceSecrets {
+        guard let raw = KeychainStore.load(account: sourceSecretsAccount(id)),
+              let data = raw.data(using: .utf8),
+              let decoded = try? JSONDecoder().decode(VaultSourceSecrets.self, from: data) else {
+            return VaultSourceSecrets()
+        }
+        return decoded
+    }
+
+    func saveSourceSecrets(_ secrets: VaultSourceSecrets, for id: String) {
+        if let data = try? JSONEncoder().encode(secrets),
+           let raw = String(data: data, encoding: .utf8) {
+            KeychainStore.save(raw, account: sourceSecretsAccount(id))
+        }
+    }
+
+    func loadCryptSecrets(for id: String) -> VaultCryptSecrets {
+        guard let raw = KeychainStore.load(account: cryptSecretsAccount(id)),
+              let data = raw.data(using: .utf8),
+              let decoded = try? JSONDecoder().decode(VaultCryptSecrets.self, from: data) else {
+            return VaultCryptSecrets()
+        }
+        return decoded
+    }
+
+    func saveCryptSecrets(_ secrets: VaultCryptSecrets, for id: String) {
+        if let data = try? JSONEncoder().encode(secrets),
+           let raw = String(data: data, encoding: .utf8) {
+            KeychainStore.save(raw, account: cryptSecretsAccount(id))
+        }
+    }
+
+    // MARK: - CRUD for Sources & Crypt Overlays
+
+    func saveSource(_ profile: VaultSourceProfile, secrets: VaultSourceSecrets) async {
+        var updated = profile
+        updated.updatedAt = Date()
+        if let idx = sources.firstIndex(where: { $0.id == updated.id }) {
+            sources[idx] = updated
+        } else {
+            sources.insert(updated, at: 0)
+        }
+        saveSourceSecrets(secrets, for: updated.id)
+        persistSources()
+        await syncMountsToGo()
+    }
+
+    func deleteSource(id: String) async {
+        sources.removeAll { $0.id == id }
+        KeychainStore.delete(account: sourceSecretsAccount(id))
+        testResults.removeValue(forKey: id)
+        // Also remove dependent crypt overlays cleanly.
+        let orphanCryptIds = crypts.filter { $0.sourceId == id }.map { $0.id }
+        for cid in orphanCryptIds {
+            KeychainStore.delete(account: cryptSecretsAccount(cid))
+            testResults.removeValue(forKey: cid)
+        }
+        crypts.removeAll { $0.sourceId == id }
+        if activeMountId == id || orphanCryptIds.contains(activeMountId ?? "") {
+            activeMountId = allMounts.first?.id
+            currentPath = "/"
+            entries = []
+        }
+        persistSources()
+        persistCrypts()
+        await syncMountsToGo()
+    }
+
+    func saveCrypt(_ profile: VaultCryptProfile, secrets: VaultCryptSecrets) async {
+        var updated = profile
+        updated.updatedAt = Date()
+        if let idx = crypts.firstIndex(where: { $0.id == updated.id }) {
+            crypts[idx] = updated
+        } else {
+            crypts.insert(updated, at: 0)
+        }
+        saveCryptSecrets(secrets, for: updated.id)
+        persistCrypts()
+        await syncMountsToGo()
+    }
+
+    func deleteCrypt(id: String) async {
+        crypts.removeAll { $0.id == id }
+        KeychainStore.delete(account: cryptSecretsAccount(id))
+        testResults.removeValue(forKey: id)
+        if activeMountId == id {
+            activeMountId = allMounts.first?.id
+            currentPath = "/"
+            entries = []
+        }
+        persistCrypts()
+        await syncMountsToGo()
+    }
+
+    // MARK: - Go Bridge Payload & Mount Sync
+
+    func buildGoSource(_ profile: VaultSourceProfile, overrideSecrets: VaultSourceSecrets? = nil) -> VaultGoSourcePayload {
+        let sec = overrideSecrets ?? loadSourceSecrets(for: profile.id)
+        return VaultGoSourcePayload(
+            id: profile.id,
+            name: profile.name,
+            protocolType: profile.protocolType.rawValue,
+            transport: profile.transport.rawValue,
+            url: profile.url,
+            host: profile.host,
+            port: profile.port,
+            username: profile.username,
+            password: sec.password,
+            privateKey: sec.privateKey,
+            privateKeyPass: sec.privateKeyPass,
+            share: profile.share,
+            domain: profile.domain,
+            bucket: profile.bucket,
+            region: profile.region,
+            accessKey: profile.accessKey,
+            secretKey: sec.secretKey,
+            forcePathStyle: profile.forcePathStyle,
+            tlsMode: profile.tlsMode,
+            basePath: profile.basePath,
+            allowInsecureTls: profile.allowInsecureTLS
+        )
+    }
+
+    func buildGoMount(for mount: VaultMountItem) -> VaultGoMountPayload {
+        let srcPayload = buildGoSource(mount.source)
+        var cryptPayload: VaultGoCryptPayload? = nil
+        if let c = mount.crypt {
+            let csec = loadCryptSecrets(for: c.id)
+            cryptPayload = VaultGoCryptPayload(
+                id: c.id,
+                name: c.name,
+                sourceId: c.sourceId,
+                basePath: c.basePath,
+                password: csec.password,
+                salt: csec.salt,
+                filenameEncryption: c.filenameEncryption.rawValue,
+                directoryNameEncryption: c.directoryNameEncryption,
+                filenameEncoding: c.filenameEncoding
+            )
+        }
+        return VaultGoMountPayload(source: srcPayload, crypt: cryptPayload)
+    }
+
+    func syncMountsToGo() async {
+        do {
+            try BridgeClient.shared.ensureRunning()
+            var map: [String: VaultGoMountPayload] = [:]
+            for m in allMounts {
+                map[m.id] = buildGoMount(for: m)
+            }
+            struct SyncReq: Encodable {
+                let mounts: [String: VaultGoMountPayload]
+            }
+            struct SyncResp: Decodable {
+                let ok: Bool?
+            }
+            let _: SyncResp = try await BridgeClient.shared.requestEncodableJSON(
+                method: "POST",
+                path: "/_bridge/vault/mounts/sync",
+                body: SyncReq(mounts: map)
+            )
+        } catch {
+            AppLogger.shared.warn("vaultpilot", "Mount sync failed: \(error.localizedDescription)")
+        }
+    }
+
+    func handleForegroundResume() async {
+        await syncMountsToGo()
+    }
+
+    // MARK: - Testing & Importing
+
+    func testSource(_ profile: VaultSourceProfile, overrideSecrets: VaultSourceSecrets? = nil) async -> VaultTestResult {
+        testingIds.insert(profile.id)
+        defer { testingIds.remove(profile.id) }
+        do {
+            try BridgeClient.shared.ensureRunning()
+            let mount = VaultGoMountPayload(source: buildGoSource(profile, overrideSecrets: overrideSecrets), crypt: nil)
+            let res: VaultTestResult = try await BridgeClient.shared.requestEncodableJSON(
+                method: "POST",
+                path: "/_bridge/vault/test",
+                body: mount,
+                timeoutSeconds: 25
+            )
+            testResults[profile.id] = res
+            return res
+        } catch {
+            var fail = VaultTestResult()
+            fail.reachable = false
+            fail.error = error.localizedDescription
+            testResults[profile.id] = fail
+            return fail
+        }
+    }
+
+    func testCrypt(_ crypt: VaultCryptProfile, overrideSecrets: VaultCryptSecrets? = nil) async -> VaultTestResult {
+        testingIds.insert(crypt.id)
+        defer { testingIds.remove(crypt.id) }
+        guard let src = sources.first(where: { $0.id == crypt.sourceId }) else {
+            var fail = VaultTestResult()
+            fail.error = "未找到关联的底层存储源"
+            return fail
+        }
+        do {
+            try BridgeClient.shared.ensureRunning()
+            let csec = overrideSecrets ?? loadCryptSecrets(for: crypt.id)
+            let mount = VaultGoMountPayload(
+                source: buildGoSource(src),
+                crypt: VaultGoCryptPayload(
+                    id: crypt.id,
+                    name: crypt.name,
+                    sourceId: crypt.sourceId,
+                    basePath: crypt.basePath,
+                    password: csec.password,
+                    salt: csec.salt,
+                    filenameEncryption: crypt.filenameEncryption.rawValue,
+                    directoryNameEncryption: crypt.directoryNameEncryption,
+                    filenameEncoding: crypt.filenameEncoding
+                )
+            )
+            let res: VaultTestResult = try await BridgeClient.shared.requestEncodableJSON(
+                method: "POST",
+                path: "/_bridge/vault/test",
+                body: mount,
+                timeoutSeconds: 25
+            )
+            testResults[crypt.id] = res
+            return res
+        } catch {
+            var fail = VaultTestResult()
+            fail.reachable = false
+            fail.error = error.localizedDescription
+            testResults[crypt.id] = fail
+            return fail
+        }
+    }
+
+    func parseRcloneConf(_ text: String) async throws -> VaultRcloneParseResult {
+        try BridgeClient.shared.ensureRunning()
+        struct ParseReq: Encodable { let content: String }
+        return try await BridgeClient.shared.requestEncodableJSON(
+            method: "POST",
+            path: "/_bridge/vault/rclone/parse",
+            body: ParseReq(content: text)
+        )
+    }
+
+    func importRcloneParsed(_ parsed: VaultRcloneParseResult) async -> (sources: Int, crypts: Int) {
+        var sourceIDMap: [String: String] = [:]
+        var addedSources = 0
+        var addedCrypts = 0
+
+        for src in parsed.sources {
+            let proto = VaultProtocol(rawValue: src.protocolType) ?? .webdav
+            let newId = UUID().uuidString
+            sourceIDMap[src.id] = newId
+            let profile = VaultSourceProfile(
+                id: newId,
+                name: src.name.isEmpty ? proto.label : src.name,
+                protocolType: proto,
+                transport: .auto,
+                url: src.url,
+                host: src.host,
+                port: src.port,
+                username: src.username,
+                share: src.share,
+                domain: src.domain,
+                bucket: src.bucket,
+                region: src.region,
+                accessKey: src.accessKey,
+                forcePathStyle: src.forcePathStyle,
+                tlsMode: src.tlsMode,
+                allowInsecureTLS: src.allowInsecureTls
+            )
+            let secrets = VaultSourceSecrets(
+                password: src.password,
+                privateKey: src.privateKey,
+                privateKeyPass: src.privateKeyPass,
+                secretKey: src.secretKey
+            )
+            sources.insert(profile, at: 0)
+            saveSourceSecrets(secrets, for: newId)
+            addedSources += 1
+        }
+
+        for cr in parsed.crypts {
+            let mappedSourceId = sourceIDMap[cr.sourceId] ?? sources.first?.id ?? ""
+            guard !mappedSourceId.isEmpty else { continue }
+            let newCryptId = UUID().uuidString
+            let fnEnc = VaultFilenameEncryption(rawValue: cr.filenameEncryption) ?? .standard
+            let profile = VaultCryptProfile(
+                id: newCryptId,
+                name: cr.name.isEmpty ? "Rclone Crypt" : cr.name,
+                sourceId: mappedSourceId,
+                basePath: cr.basePath.isEmpty ? "/" : cr.basePath,
+                filenameEncryption: fnEnc,
+                directoryNameEncryption: cr.directoryNameEncryption,
+                filenameEncoding: cr.filenameEncoding.isEmpty ? "base32" : cr.filenameEncoding
+            )
+            let secrets = VaultCryptSecrets(password: cr.password, salt: cr.salt)
+            crypts.insert(profile, at: 0)
+            saveCryptSecrets(secrets, for: newCryptId)
+            addedCrypts += 1
+        }
+
+        persistSources()
+        persistCrypts()
+        await syncMountsToGo()
+        return (addedSources, addedCrypts)
+    }
+
+    /// One-tap import of an existing ShellPilot SSH host as a VaultPilot SFTP source.
+    func importFromShellPilotHost(_ host: ShellHostProfile) async {
+        let sec = ShellPilotStore.shared.loadHostSecrets(for: host.id)
+        var privKey = sec.inlinePrivateKey
+        var privPass = sec.inlinePassphrase
+        if privKey.isEmpty, let keyId = host.keyId, !keyId.isEmpty {
+            let ksec = ShellPilotStore.shared.loadKeySecrets(for: keyId)
+            privKey = ksec.privateKeyPEM
+            privPass = ksec.passphrase
+        }
+        let resolvedHost: String = {
+            if host.routeMode == .tailscale, !host.tailscaleHost.isEmpty {
+                return host.tailscaleHost
+            }
+            if !host.lanHost.isEmpty {
+                return host.lanHost
+            }
+            return host.tailscaleHost
+        }()
+        let transport: VaultTransportMode = {
+            switch host.routeMode {
+            case .tailscale: return .tailscale
+            case .lan: return .direct
+            case .auto: return .auto
+            }
+        }()
+        let profile = VaultSourceProfile(
+            name: "\(host.displayName) (SFTP)",
+            protocolType: .sftp,
+            transport: transport,
+            host: resolvedHost,
+            port: host.port,
+            username: host.username,
+            basePath: "/"
+        )
+        let secrets = VaultSourceSecrets(
+            password: sec.password,
+            privateKey: privKey,
+            privateKeyPass: privPass
+        )
+        await saveSource(profile, secrets: secrets)
+    }
+
+    // MARK: - Browser Operations
+
+    func openMount(_ mount: VaultMountItem, initialPath: String = "/") async {
+        activeMountId = mount.id
+        currentPath = initialPath
+        selectedTab = .browser
+        await syncMountsToGo()
+        await loadCurrentDirectory()
+    }
+
+    func loadCurrentDirectory() async {
+        guard let mount = activeMount else {
+            entries = []
+            return
+        }
+        isLoadingEntries = true
+        browserError = nil
+        defer { isLoadingEntries = false }
+
+        do {
+            try BridgeClient.shared.ensureRunning()
+            await syncMountsToGo()
+            struct ListReq: Encodable {
+                let mountId: String
+                let path: String
+            }
+            let resp: VaultListResponse = try await BridgeClient.shared.requestEncodableJSON(
+                method: "POST",
+                path: "/_bridge/vault/list",
+                body: ListReq(mountId: mount.id, path: currentPath),
+                timeoutSeconds: 30
+            )
+            currentPath = resp.path
+            entries = resp.entries
+        } catch {
+            browserError = error.localizedDescription
+        }
+    }
+
+    func navigateInto(_ dirPath: String) async {
+        currentPath = dirPath
+        await loadCurrentDirectory()
+    }
+
+    func navigateUp() async {
+        guard currentPath != "/" else { return }
+        let parent = (currentPath as NSString).deletingLastPathComponent
+        currentPath = parent.isEmpty ? "/" : parent
+        await loadCurrentDirectory()
+    }
+
+    func streamURL(mountId: String, remotePath: String) -> URL? {
+        guard BridgeClient.shared.isStarted else { return nil }
+        let base = BridgeClient.shared.baseURLString
+        var comps = URLComponents(string: "\(base)/_bridge/vault/stream")
+        comps?.queryItems = [
+            URLQueryItem(name: "mountId", value: mountId),
+            URLQueryItem(name: "path", value: remotePath),
+            URLQueryItem(name: "token", value: BridgeClient.shared.currentToken)
+        ]
+        return comps?.url
+    }
+
+    func createFolder(named name: String) async throws {
+        guard let mount = activeMount else { return }
+        let clean = name.trimmingCharacters(in: .whitespacesAndNewlines).replacingOccurrences(of: "/", with: "_")
+        guard !clean.isEmpty else { return }
+        let target = joinPath(currentPath, clean)
+        struct MkdirReq: Encodable { let mountId: String; let path: String }
+        struct OkResp: Decodable { let ok: Bool? }
+        try BridgeClient.shared.ensureRunning()
+        let _: OkResp = try await BridgeClient.shared.requestEncodableJSON(
+            method: "POST",
+            path: "/_bridge/vault/mkdir",
+            body: MkdirReq(mountId: mount.id, path: target)
+        )
+        await loadCurrentDirectory()
+    }
+
+    func renameEntry(_ entry: VaultFileEntry, to newName: String) async throws {
+        guard let mount = activeMount else { return }
+        let clean = newName.trimmingCharacters(in: .whitespacesAndNewlines).replacingOccurrences(of: "/", with: "_")
+        guard !clean.isEmpty, clean != entry.name else { return }
+        let parent = (entry.path as NSString).deletingLastPathComponent
+        let newPath = joinPath(parent.isEmpty ? "/" : parent, clean)
+        struct RenameReq: Encodable { let mountId: String; let oldPath: String; let newPath: String }
+        struct OkResp: Decodable { let ok: Bool? }
+        try BridgeClient.shared.ensureRunning()
+        let _: OkResp = try await BridgeClient.shared.requestEncodableJSON(
+            method: "POST",
+            path: "/_bridge/vault/rename",
+            body: RenameReq(mountId: mount.id, oldPath: entry.path, newPath: newPath)
+        )
+        await loadCurrentDirectory()
+    }
+
+    func deleteEntry(_ entry: VaultFileEntry) async throws {
+        guard let mount = activeMount else { return }
+        struct DelReq: Encodable { let mountId: String; let path: String; let isDir: Bool }
+        struct OkResp: Decodable { let ok: Bool? }
+        try BridgeClient.shared.ensureRunning()
+        let _: OkResp = try await BridgeClient.shared.requestEncodableJSON(
+            method: "POST",
+            path: "/_bridge/vault/delete",
+            body: DelReq(mountId: mount.id, path: entry.path, isDir: entry.isDir)
+        )
+        await loadCurrentDirectory()
+    }
+
+    func readTextFile(mountId: String, remotePath: String) async throws -> VaultTextReadResponse {
+        try BridgeClient.shared.ensureRunning()
+        struct ReadReq: Encodable { let mountId: String; let path: String }
+        return try await BridgeClient.shared.requestEncodableJSON(
+            method: "POST",
+            path: "/_bridge/vault/text/read",
+            body: ReadReq(mountId: mountId, path: remotePath),
+            timeoutSeconds: 30
+        )
+    }
+
+    func writeTextFile(mountId: String, remotePath: String, content: String) async throws {
+        try BridgeClient.shared.ensureRunning()
+        struct WriteReq: Encodable { let mountId: String; let path: String; let content: String }
+        struct OkResp: Decodable { let ok: Bool? }
+        let _: OkResp = try await BridgeClient.shared.requestEncodableJSON(
+            method: "POST",
+            path: "/_bridge/vault/text/write",
+            body: WriteReq(mountId: mountId, path: remotePath, content: content),
+            timeoutSeconds: 45
+        )
+    }
+
+    // MARK: - Downloads & Uploads (with Rclone Crypt Transparent Decrypt / Encrypt)
+
+    func localFileURL(for item: VaultTransferItem) -> URL? {
+        guard !item.localRelativePath.isEmpty else { return nil }
+        let url = downloadsDirectory.appendingPathComponent(item.localRelativePath)
+        return FileManager.default.fileExists(atPath: url.path) ? url : nil
+    }
+
+    func downloadToTempCache(mountId: String, entry: VaultFileEntry) async throws -> URL {
+        try BridgeClient.shared.ensureRunning()
+        await syncMountsToGo()
+        let cacheDir = FileManager.default.temporaryDirectory.appendingPathComponent("VaultPreviewCache", isDirectory: true)
+        try FileManager.default.createDirectory(at: cacheDir, withIntermediateDirectories: true)
+        let dest = cacheDir.appendingPathComponent("\(UUID().uuidString.prefix(8))_\(sanitizeFilename(entry.name))")
+
+        struct DLReq: Encodable { let mountId: String; let path: String; let destPath: String }
+        var errMsg: String?
+        try await BridgeClient.shared.streamNDJSONLines(
+            path: "/_bridge/vault/download-stream",
+            body: DLReq(mountId: mountId, path: entry.path, destPath: dest.path),
+            timeoutSeconds: 600
+        ) { line in
+            guard let data = line.data(using: .utf8),
+                  let ev = try? JSONDecoder().decode(VaultDownloadEvent.self, from: data) else { return }
+            if ev.type == "error" {
+                errMsg = ev.error ?? "下载预览文件失败"
+            }
+        }
+        if let errMsg {
+            throw NSError(domain: "VaultPilotStore", code: -1, userInfo: [NSLocalizedDescriptionKey: errMsg])
+        }
+        return dest
+    }
+
+    @discardableResult
+    func startDownload(mount: VaultMountItem, entry: VaultFileEntry) -> String {
+        ensureDownloadsDir()
+        let id = UUID().uuidString
+        let destURL = uniqueDestinationURL(for: sanitizeFilename(entry.name))
+        let item = VaultTransferItem(
+            id: id,
+            direction: .download,
+            filename: destURL.lastPathComponent,
+            mountId: mount.id,
+            mountName: mount.name,
+            remotePath: entry.path,
+            localRelativePath: destURL.lastPathComponent,
+            receivedBytes: 0,
+            totalBytes: max(0, entry.size),
+            state: .running
+        )
+        transfers.insert(item, at: 0)
+        persistTransfers()
+
+        let task = Task { [weak self] in
+            guard let self else { return }
+            defer { self.activeTransferTasks.removeValue(forKey: id) }
+            do {
+                try BridgeClient.shared.ensureRunning()
+                await self.syncMountsToGo()
+                struct DLReq: Encodable { let mountId: String; let path: String; let destPath: String }
+                var streamErr: String?
+                try await BridgeClient.shared.streamNDJSONLines(
+                    path: "/_bridge/vault/download-stream",
+                    body: DLReq(mountId: mount.id, path: entry.path, destPath: destURL.path),
+                    timeoutSeconds: 3600
+                ) { [weak self] line in
+                    guard let self,
+                          let data = line.data(using: .utf8),
+                          let ev = try? JSONDecoder().decode(VaultDownloadEvent.self, from: data) else { return }
+                    switch ev.type {
+                    case "progress":
+                        if let idx = self.transfers.firstIndex(where: { $0.id == id }) {
+                            if let rec = ev.receivedBytes { self.transfers[idx].receivedBytes = rec }
+                            if let tot = ev.totalBytes, tot > 0 { self.transfers[idx].totalBytes = tot }
+                            if let sp = ev.speedBytesPerSec { self.transfers[idx].speedBytesPerSec = sp }
+                        }
+                    case "error":
+                        streamErr = ev.error ?? "下载失败"
+                    default:
+                        break
+                    }
+                }
+                if Task.isCancelled {
+                    self.markTransfer(id: id, state: .cancelled, error: "已取消")
+                    return
+                }
+                if let err = streamErr {
+                    self.markTransfer(id: id, state: .failed, error: err)
+                    return
+                }
+                if let idx = self.transfers.firstIndex(where: { $0.id == id }) {
+                    if let attrs = try? FileManager.default.attributesOfItem(atPath: destURL.path),
+                       let sz = attrs[.size] as? NSNumber {
+                        self.transfers[idx].receivedBytes = sz.int64Value
+                        self.transfers[idx].totalBytes = sz.int64Value
+                    }
+                    self.transfers[idx].state = .completed
+                    self.transfers[idx].errorMessage = nil
+                    self.persistTransfers()
+                }
+            } catch is CancellationError {
+                self.markTransfer(id: id, state: .cancelled, error: "已取消")
+            } catch {
+                self.markTransfer(id: id, state: .failed, error: error.localizedDescription)
+            }
+        }
+        activeTransferTasks[id] = task
+        return id
+    }
+
+    @discardableResult
+    func startUpload(localFileURL: URL, filename: String, toMount mount: VaultMountItem, remoteDir: String) -> String {
+        let id = UUID().uuidString
+        let cleanName = sanitizeFilename(filename)
+        let remotePath = joinPath(remoteDir, cleanName)
+        let fileSize = (try? FileManager.default.attributesOfItem(atPath: localFileURL.path)[.size] as? NSNumber)?.int64Value ?? 0
+
+        let item = VaultTransferItem(
+            id: id,
+            direction: .upload,
+            filename: cleanName,
+            mountId: mount.id,
+            mountName: mount.name,
+            remotePath: remotePath,
+            receivedBytes: 0,
+            totalBytes: fileSize,
+            state: .running
+        )
+        transfers.insert(item, at: 0)
+        persistTransfers()
+
+        let task = Task { [weak self] in
+            guard let self else { return }
+            defer {
+                self.activeTransferTasks.removeValue(forKey: id)
+                if localFileURL.path.contains("VaultUploadStage") {
+                    try? FileManager.default.removeItem(at: localFileURL)
+                }
+            }
+            do {
+                try BridgeClient.shared.ensureRunning()
+                await self.syncMountsToGo()
+
+                let base = BridgeClient.shared.baseURLString
+                var comps = URLComponents(string: "\(base)/_bridge/vault/upload")
+                comps?.queryItems = [
+                    URLQueryItem(name: "mountId", value: mount.id),
+                    URLQueryItem(name: "path", value: remotePath),
+                    URLQueryItem(name: "size", value: "\(fileSize)")
+                ]
+                guard let url = comps?.url else {
+                    throw NSError(domain: "VaultPilotStore", code: -1, userInfo: [NSLocalizedDescriptionKey: "无效的上传地址"])
+                }
+                var req = URLRequest(url: url)
+                req.httpMethod = "POST"
+                req.timeoutInterval = 3600
+                req.setValue(BridgeClient.shared.currentToken, forHTTPHeaderField: "X-Bridge-Token")
+                req.setValue("application/octet-stream", forHTTPHeaderField: "Content-Type")
+
+                let cfg = URLSessionConfiguration.ephemeral
+                cfg.timeoutIntervalForRequest = 3600
+                cfg.timeoutIntervalForResource = 3600
+                let uploadSession = URLSession(configuration: cfg)
+                defer { uploadSession.finishTasksAndInvalidate() }
+
+                let (data, resp) = try await uploadSession.upload(for: req, fromFile: localFileURL)
+                let code = (resp as? HTTPURLResponse)?.statusCode ?? 0
+                guard (200..<300).contains(code) else {
+                    let msg = (try? JSONSerialization.jsonObject(with: data) as? [String: Any])?["error"] as? String
+                        ?? "HTTP \(code)"
+                    throw NSError(domain: "VaultPilotStore", code: code, userInfo: [NSLocalizedDescriptionKey: msg])
+                }
+
+                if let idx = self.transfers.firstIndex(where: { $0.id == id }) {
+                    self.transfers[idx].receivedBytes = fileSize
+                    self.transfers[idx].totalBytes = fileSize
+                    self.transfers[idx].state = .completed
+                    self.transfers[idx].errorMessage = nil
+                    self.persistTransfers()
+                }
+                if self.activeMount?.id == mount.id && self.currentPath == remoteDir {
+                    await self.loadCurrentDirectory()
+                }
+            } catch is CancellationError {
+                self.markTransfer(id: id, state: .cancelled, error: "已取消")
+            } catch {
+                self.markTransfer(id: id, state: .failed, error: error.localizedDescription)
+            }
+        }
+        activeTransferTasks[id] = task
+        return id
+    }
+
+    func cancelTransfer(id: String) {
+        activeTransferTasks.removeValue(forKey: id)?.cancel()
+        markTransfer(id: id, state: .cancelled, error: "已取消")
+    }
+
+    func deleteTransfer(id: String) {
+        cancelTransfer(id: id)
+        if let idx = transfers.firstIndex(where: { $0.id == id }) {
+            let item = transfers[idx]
+            if item.direction == .download, let local = localFileURL(for: item) {
+                try? FileManager.default.removeItem(at: local)
+            }
+            transfers.remove(at: idx)
+            persistTransfers()
+        }
+    }
+
+    func clearFinishedTransfers(deleteFiles: Bool) {
+        if deleteFiles {
+            for item in transfers where item.state != .running && item.direction == .download {
+                if let url = localFileURL(for: item) {
+                    try? FileManager.default.removeItem(at: url)
+                }
+            }
+        }
+        transfers.removeAll { $0.state != .running }
+        persistTransfers()
+    }
+
+    func saveMediaToPhotos(url: URL, isVideo: Bool) async throws {
+        let status = await PHPhotoLibrary.requestAuthorization(for: .addOnly)
+        guard status == .authorized || status == .limited else {
+            throw NSError(
+                domain: "VaultPilotStore",
+                code: 403,
+                userInfo: [NSLocalizedDescriptionKey: "未授予「照片」写入权限，请在系统设置中允许 OmniDesk 添加照片。"]
+            )
+        }
+        try await PHPhotoLibrary.shared().performChanges {
+            if isVideo {
+                PHAssetChangeRequest.creationRequestForAssetFromVideo(atFileURL: url)
+            } else {
+                PHAssetChangeRequest.creationRequestForAssetFromImage(atFileURL: url)
+            }
+        }
+    }
+
+    // MARK: - Playback Resume History
+
+    func savedPosition(mountId: String, remotePath: String) -> Double {
+        playbackHistory.first(where: { $0.mountId == mountId && $0.remotePath == remotePath })?.positionSeconds ?? 0
+    }
+
+    func recordPlayback(mount: VaultMountItem, entry: VaultFileEntry, position: Double, duration: Double) {
+        guard position.isFinite && position >= 3 else { return }
+        let rec = VaultPlaybackRecord(
+            mountId: mount.id,
+            mountName: mount.name,
+            remotePath: entry.path,
+            filename: entry.name,
+            encrypted: entry.encrypted || mount.isCrypt,
+            positionSeconds: (duration > 10 && position > duration - 8) ? 0 : position,
+            durationSeconds: max(0, duration),
+            updatedAt: Date()
+        )
+        playbackHistory.removeAll { $0.id == rec.id }
+        playbackHistory.insert(rec, at: 0)
+        if playbackHistory.count > 40 {
+            playbackHistory = Array(playbackHistory.prefix(40))
+        }
+        persistHistory()
+    }
+
+    func deletePlaybackRecord(id: String) {
+        playbackHistory.removeAll { $0.id == id }
+        persistHistory()
+    }
+
+    func clearPlaybackHistory() {
+        playbackHistory.removeAll()
+        persistHistory()
+    }
+
+    // MARK: - Backup Support (for OmniDeskBackupManager)
+
+    func replaceAllFromBackup(
+        sources newSources: [VaultSourceProfile],
+        sourceSecrets: [String: VaultSourceSecrets],
+        crypts newCrypts: [VaultCryptProfile],
+        cryptSecrets: [String: VaultCryptSecrets],
+        overwrite: Bool
+    ) async {
+        if overwrite {
+            for s in sources { KeychainStore.delete(account: sourceSecretsAccount(s.id)) }
+            for c in crypts { KeychainStore.delete(account: cryptSecretsAccount(c.id)) }
+            sources = newSources
+            crypts = newCrypts
+        } else {
+            let existingSrcIds = Set(sources.map(\.id))
+            for s in newSources where !existingSrcIds.contains(s.id) {
+                sources.append(s)
+            }
+            let existingCryptIds = Set(crypts.map(\.id))
+            for c in newCrypts where !existingCryptIds.contains(c.id) {
+                crypts.append(c)
+            }
+        }
+        for (id, sec) in sourceSecrets { saveSourceSecrets(sec, for: id) }
+        for (id, sec) in cryptSecrets { saveCryptSecrets(sec, for: id) }
+        persistSources()
+        persistCrypts()
+        await syncMountsToGo()
+    }
+
+    // MARK: - Persistence & Helpers
+
+    private func markTransfer(id: String, state: VaultTransferState, error: String?) {
+        if let idx = transfers.firstIndex(where: { $0.id == id }) {
+            if transfers[idx].state != .cancelled || state == .cancelled {
+                transfers[idx].state = state
+                transfers[idx].errorMessage = error
+                persistTransfers()
+            }
+        }
+    }
+
+    private func joinPath(_ base: String, _ name: String) -> String {
+        let cleanBase = base.isEmpty ? "/" : base
+        if cleanBase == "/" { return "/\(name)" }
+        return cleanBase.hasSuffix("/") ? "\(cleanBase)\(name)" : "\(cleanBase)/\(name)"
+    }
+
+    private func sanitizeFilename(_ raw: String) -> String {
+        let cleaned = raw.trimmingCharacters(in: .whitespacesAndNewlines)
+            .replacingOccurrences(of: "/", with: "_")
+            .replacingOccurrences(of: ":", with: "_")
+        return cleaned.isEmpty ? "file-\(Int(Date().timeIntervalSince1970))" : cleaned
+    }
+
+    private func uniqueDestinationURL(for filename: String) -> URL {
+        let base = downloadsDirectory.appendingPathComponent(filename)
+        if !FileManager.default.fileExists(atPath: base.path) { return base }
+        let ext = base.pathExtension
+        let stem = base.deletingPathExtension().lastPathComponent
+        for n in 1...999 {
+            let candidateName = ext.isEmpty ? "\(stem) (\(n))" : "\(stem) (\(n)).\(ext)"
+            let candidate = downloadsDirectory.appendingPathComponent(candidateName)
+            if !FileManager.default.fileExists(atPath: candidate.path) { return candidate }
+        }
+        return downloadsDirectory.appendingPathComponent("\(UUID().uuidString)-\(filename)")
+    }
+
+    private func loadAll() {
+        let ud = UserDefaults.standard
+        if let data = ud.data(forKey: Keys.sources),
+           let decoded = try? JSONDecoder().decode([VaultSourceProfile].self, from: data) {
+            sources = decoded
+        }
+        if let data = ud.data(forKey: Keys.crypts),
+           let decoded = try? JSONDecoder().decode([VaultCryptProfile].self, from: data) {
+            crypts = decoded
+        }
+        if let data = ud.data(forKey: Keys.transfers),
+           var decoded = try? JSONDecoder().decode([VaultTransferItem].self, from: data) {
+            for i in decoded.indices where decoded[i].state == .running {
+                decoded[i].state = .cancelled
+                decoded[i].errorMessage = "应用重启中断"
+            }
+            transfers = decoded
+        }
+        if let data = ud.data(forKey: Keys.history),
+           let decoded = try? JSONDecoder().decode([VaultPlaybackRecord].self, from: data) {
+            playbackHistory = decoded
+        }
+        isGridMode = ud.bool(forKey: Keys.isGridMode)
+        if let rawSort = ud.string(forKey: Keys.sortBy), let s = VaultBrowserSort(rawValue: rawSort) {
+            sortBy = s
+        }
+        if ud.object(forKey: Keys.showThumbnails) != nil {
+            showThumbnails = ud.bool(forKey: Keys.showThumbnails)
+        }
+        activeMountId = allMounts.first?.id
+    }
+
+    private func persistSources() {
+        if let data = try? JSONEncoder().encode(sources) {
+            UserDefaults.standard.set(data, forKey: Keys.sources)
+        }
+    }
+
+    private func persistCrypts() {
+        if let data = try? JSONEncoder().encode(crypts) {
+            UserDefaults.standard.set(data, forKey: Keys.crypts)
+        }
+    }
+
+    private func persistTransfers() {
+        let capped = Array(transfers.prefix(100))
+        if let data = try? JSONEncoder().encode(capped) {
+            UserDefaults.standard.set(data, forKey: Keys.transfers)
+        }
+    }
+
+    private func persistHistory() {
+        if let data = try? JSONEncoder().encode(playbackHistory) {
+            UserDefaults.standard.set(data, forKey: Keys.history)
+        }
+    }
+}

@@ -23,6 +23,7 @@ import (
 	"me.wsen.scrcpy-tsnet/pve/webassets"
 	"me.wsen.scrcpy-tsnet/proxyweb"
 	"me.wsen.scrcpy-tsnet/shellpilot"
+	"me.wsen.scrcpy-tsnet/vaultpilot"
 )
 
 // Config holds initialization options for the local bridge server.
@@ -57,6 +58,7 @@ type BridgeServer struct {
 	proxyWeb    *proxyweb.Relay
 	dockerPilot *dockerpilot.Manager
 	shellPilot  *shellpilot.Manager
+	vaultPilot  *vaultpilot.Manager
 }
 
 // New creates a BridgeServer with default tsnet manager and rotating file logger.
@@ -91,6 +93,7 @@ func NewWithDialer(tsMgr tsadapter.Controller, dialer tsadapter.Dialer, logger *
 	pw := proxyweb.NewRelay(dialer, logger)
 	dp := dockerpilot.NewManager(dialer, logger)
 	sp := shellpilot.NewManager(dialer, logger)
+	vp := vaultpilot.NewManager(dialer, logger)
 
 	return &BridgeServer{
 		token:       tok,
@@ -101,6 +104,7 @@ func NewWithDialer(tsMgr tsadapter.Controller, dialer tsadapter.Dialer, logger *
 		proxyWeb:    pw,
 		dockerPilot: dp,
 		shellPilot:  sp,
+		vaultPilot:  vp,
 	}, nil
 }
 
@@ -322,6 +326,9 @@ func (s *BridgeServer) Stop(ctx context.Context) error {
 	if s.shellPilot != nil {
 		s.shellPilot.Stop()
 	}
+	if s.vaultPilot != nil {
+		s.vaultPilot.Stop()
+	}
 
 	if s.tsMgr != nil {
 		if err := s.tsMgr.Stop(); err != nil && firstErr == nil {
@@ -378,6 +385,7 @@ func (s *BridgeServer) buildMux() http.Handler {
 
 	mux.Handle("/_bridge/docker/", s.requireAuth(http.StripPrefix("/_bridge/docker", s.dockerPilot)))
 	mux.Handle("/_bridge/shell/", s.requireAuth(http.StripPrefix("/_bridge/shell", s.shellPilot)))
+	mux.Handle("/_bridge/vault/", s.requireAuth(http.StripPrefix("/_bridge/vault", s.vaultPilot)))
 
 	return withLoopbackCORS(mux)
 }

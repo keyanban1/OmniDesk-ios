@@ -16,6 +16,7 @@ enum WorkspaceID: String, CaseIterable, Identifiable, Codable {
     case proxyWeb = "proxyweb"
     case dockerPilot = "dockerpilot"
     case shellPilot = "shellpilot"
+    case vaultPilot = "vaultpilot"
 
     var id: String { rawValue }
 }
@@ -28,6 +29,7 @@ enum WorkspaceLaunchBehavior: String, CaseIterable, Identifiable, Codable {
     case proxyWeb = "proxyweb"
     case dockerPilot = "dockerpilot"
     case shellPilot = "shellpilot"
+    case vaultPilot = "vaultpilot"
 
     var id: String { rawValue }
 
@@ -45,6 +47,8 @@ enum WorkspaceLaunchBehavior: String, CaseIterable, Identifiable, Codable {
             return "始终启动到 DockerPilot（容器监控）"
         case .shellPilot:
             return "始终启动到 ShellPilot（SSH 终端）"
+        case .vaultPilot:
+            return "始终启动到 VaultPilot（云盘与加密媒体）"
         }
     }
 }
@@ -144,6 +148,20 @@ struct ShellPilotWorkspaceDescriptor: WorkspaceDescriptor {
     }
 }
 
+struct VaultPilotWorkspaceDescriptor: WorkspaceDescriptor {
+    let id: WorkspaceID = .vaultPilot
+    let name: String = "VaultPilot"
+    let shortName: String = "云盘媒体"
+    let subtitle: String = "WebDAV · SFTP · SMB · FTP · S3 · Rclone Crypt 实时解密"
+    let systemImage: String = "externaldrive.fill.badge.icloud"
+    let accentColor: Color = .orange
+
+    @MainActor
+    func makeRootView() -> AnyView {
+        AnyView(VaultPilotRootView())
+    }
+}
+
 /// Concrete type-erased wrapper so SwiftUI `ForEach` works cleanly across all Swift versions.
 struct AnyWorkspaceDescriptor: Identifiable {
     let id: WorkspaceID
@@ -180,7 +198,8 @@ enum WorkspaceRegistry {
             AnyWorkspaceDescriptor(NodePilotWorkspaceDescriptor()),
             AnyWorkspaceDescriptor(ProxyWebWorkspaceDescriptor()),
             AnyWorkspaceDescriptor(DockerPilotWorkspaceDescriptor()),
-            AnyWorkspaceDescriptor(ShellPilotWorkspaceDescriptor())
+            AnyWorkspaceDescriptor(ShellPilotWorkspaceDescriptor()),
+            AnyWorkspaceDescriptor(VaultPilotWorkspaceDescriptor())
         ]
     }
 }

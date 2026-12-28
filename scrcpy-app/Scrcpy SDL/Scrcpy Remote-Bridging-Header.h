@@ -21,3 +21,6 @@
 
 // ProxyWeb lossless FFmpeg media remuxer (TS/fMP4 -> MP4)
 #import "../Scrcpy Remote/Workspaces/ProxyWeb/ProxyMediaRemuxer.h"
+
+// VaultPilot live FFmpeg HLS remuxer (MKV/TS/FLV -> HLS for AVPlayer)
+#import "../Scrcpy Remote/Workspaces/VaultPilot/VaultLiveRemuxer.h"

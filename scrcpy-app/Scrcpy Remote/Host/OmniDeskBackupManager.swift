@@ -78,6 +78,12 @@ struct OmniDeskBackupBundle: Codable {
     var shellSnippets: [ShellSnippet] = []
     var shellForwards: [ShellPortForwardProfile] = []
     var shellExtraKeys: [SSHExtraKeyItem] = []
+
+    // 6. VaultPilot (Optional for backward compatibility with older backups)
+    var vaultSources: [VaultSourceProfile]? = nil
+    var vaultSourceSecrets: [String: VaultSourceSecrets]? = nil
+    var vaultCrypts: [VaultCryptProfile]? = nil
+    var vaultCryptSecrets: [String: VaultCryptSecrets]? = nil
 }
 
 struct OmniDeskEncryptedEnvelope: Codable {
@@ -118,9 +124,10 @@ struct OmniDeskBackupSummary: Equatable {
     var shellHostCount: Int = 0
     var shellKeyCount: Int = 0
     var snippetCount: Int = 0
+    var vaultCount: Int = 0
 
     var formattedLine: String {
-        "LinkDesk \(linkDeskCount) · PVE \(pveCount) · 代理 \(proxyCount) · Docker \(dockerCount) · SSH主机 \(shellHostCount) · 密钥 \(shellKeyCount) · 片段 \(snippetCount)"
+        "LinkDesk \(linkDeskCount) · PVE \(pveCount) · 代理 \(proxyCount) · Docker \(dockerCount) · SSH主机 \(shellHostCount) · 密钥 \(shellKeyCount) · 片段 \(snippetCount) · 云盘 \(vaultCount)"
     }
 }
 
@@ -154,7 +161,8 @@ enum OmniDeskBackupManager {
             dockerCount: DockerPilotStore.shared.hosts.count,
             shellHostCount: ShellPilotStore.shared.hosts.count,
             shellKeyCount: ShellPilotStore.shared.keys.count,
-            snippetCount: ShellPilotStore.shared.snippets.count
+            snippetCount: ShellPilotStore.shared.snippets.count,
+            vaultCount: VaultPilotStore.shared.sources.count + VaultPilotStore.shared.crypts.count
         )
     }
 
@@ -239,6 +247,21 @@ enum OmniDeskBackupManager {
         bundle.shellForwards = shellStore.forwardRules
         bundle.shellExtraKeys = SSHExtraKeyStore.shared.keys
 
+        // 6. VaultPilot
+        let vaultStore = VaultPilotStore.shared
+        bundle.vaultSources = vaultStore.sources
+        var vsSec: [String: VaultSourceSecrets] = [:]
+        for s in vaultStore.sources {
+            vsSec[s.id] = vaultStore.loadSourceSecrets(for: s.id)
+        }
+        bundle.vaultSourceSecrets = vsSec
+        bundle.vaultCrypts = vaultStore.crypts
+        var vcSec: [String: VaultCryptSecrets] = [:]
+        for c in vaultStore.crypts {
+            vcSec[c.id] = vaultStore.loadCryptSecrets(for: c.id)
+        }
+        bundle.vaultCryptSecrets = vcSec
+
         let encoder = JSONEncoder()
         encoder.dateEncodingStrategy = .iso8601
         let plaintext = try encoder.encode(bundle)
@@ -262,7 +285,8 @@ enum OmniDeskBackupManager {
             dockerCount: bundle.dockerHosts.count,
             shellHostCount: bundle.shellHosts.count,
             shellKeyCount: bundle.shellKeys.count,
-            snippetCount: bundle.shellSnippets.count
+            snippetCount: bundle.shellSnippets.count,
+            vaultCount: (bundle.vaultSources?.count ?? 0) + (bundle.vaultCrypts?.count ?? 0)
         )
         AppLogger.shared.info("backup", "Exported encrypted OmniDesk backup: \(summary.formattedLine)")
         return (outURL, summary)
@@ -468,6 +492,19 @@ enum OmniDeskBackupManager {
         if !bundle.shellExtraKeys.isEmpty && (mode == .overwrite || SSHExtraKeyStore.shared.keys.isEmpty) {
             SSHExtraKeyStore.shared.keys = bundle.shellExtraKeys
             SSHExtraKeyStore.shared.save()
+        }
+
+        // 6. VaultPilot
+        if let vSources = bundle.vaultSources {
+            let vCrypts = bundle.vaultCrypts ?? []
+            await VaultPilotStore.shared.replaceAllFromBackup(
+                sources: vSources,
+                sourceSecrets: bundle.vaultSourceSecrets ?? [:],
+                crypts: vCrypts,
+                cryptSecrets: bundle.vaultCryptSecrets ?? [:],
+                overwrite: mode == .overwrite
+            )
+            summary.vaultCount = vSources.count + vCrypts.count
         }
 
         AppLogger.shared.info("backup", "Restored OmniDesk backup (\(mode.rawValue)): \(summary.formattedLine)")
