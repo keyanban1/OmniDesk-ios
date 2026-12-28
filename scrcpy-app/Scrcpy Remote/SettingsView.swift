@@ -145,17 +145,8 @@ class AppSettings: ObservableObject {
         case .light:
             return .light
         case .system:
-            var window: UIWindow?
-
-            // First try iOS 14+ method to get the window
-            if let windowScene = UIApplication.shared.connectedScenes.first as? UIWindowScene {
-                window = windowScene.windows.first
-            }
-
-            // If the above method is not available (iOS 13), try the old method
-            if window == nil {
-                window = UIApplication.shared.windows.first
-            }
+            let scenes = UIApplication.shared.connectedScenes.compactMap { $0 as? UIWindowScene }
+            let window = scenes.flatMap(\.windows).first(where: \.isKeyWindow) ?? scenes.first?.windows.first
 
             if let window = window {
                 return window.traitCollection.userInterfaceStyle == .dark ? .dark : .light
@@ -166,17 +157,8 @@ class AppSettings: ObservableObject {
     }
     
     func applyTheme() {
-        var window: UIWindow?
-
-        // First try iOS 14+ method to get the window
-        if let windowScene = UIApplication.shared.connectedScenes.first as? UIWindowScene {
-            window = windowScene.windows.first
-        }
-
-        // If the above method is not available (iOS 13), try the old method
-        if window == nil {
-            window = UIApplication.shared.windows.first
-        }
+        let scenes = UIApplication.shared.connectedScenes.compactMap { $0 as? UIWindowScene }
+        let window = scenes.flatMap(\.windows).first(where: \.isKeyWindow) ?? scenes.first?.windows.first
         
         guard let window = window else {
             return
@@ -269,7 +251,7 @@ class AppSettings: ObservableObject {
 
     // Pairing history item structure
     struct PairingHistoryItem: Codable, Identifiable {
-        let id = UUID()
+        var id = UUID()
         let hostPort: String
         let timestamp: Date
         
@@ -1861,8 +1843,8 @@ struct ADBKeysManagementView: View {
         isLoading = true
         
         DispatchQueue.global(qos: .userInitiated).async {
-            let loadedPrivateKey = adbClient.readADBPrivateKey() ?? ""
-            let loadedPublicKey = adbClient.readADBPublicKey() ?? ""
+            let loadedPrivateKey = adbClient.readADBPrivateKey()
+            let loadedPublicKey = adbClient.readADBPublicKey()
             
             DispatchQueue.main.async {
                 self.privateKey = loadedPrivateKey

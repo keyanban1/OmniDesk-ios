@@ -7,9 +7,173 @@
 //  upload from Files & Photos (auto-encrypting into Crypt), CRUD, and full media preview.
 //
 
+import ImageIO
 import PhotosUI
 import SwiftUI
 import UniformTypeIdentifiers
+
+/// Zero-RAM Transferable wrapper that copies system photo/video items directly on disk
+/// instead of loading multi-hundred-MB videos into memory via `Data.self`.
+private struct VaultPickedMediaFile: Transferable {
+    let url: URL
+    let filename: String
+
+    static var transferRepresentation: some TransferRepresentation {
+        FileRepresentation(importedContentType: .movie) { received in
+            try Self.stageCopy(from: received.file, fallbackExt: "mp4")
+        }
+        FileRepresentation(importedContentType: .image) { received in
+            try Self.stageCopy(from: received.file, fallbackExt: "jpg")
+        }
+        FileRepresentation(importedContentType: .data) { received in
+            try Self.stageCopy(from: received.file, fallbackExt: "bin")
+        }
+    }
+
+    private static func stageCopy(from source: URL, fallbackExt: String) throws -> VaultPickedMediaFile {
+        let stageDir = FileManager.default.temporaryDirectory
+            .appendingPathComponent("VaultUploadStage", isDirectory: true)
+        try FileManager.default.createDirectory(at: stageDir, withIntermediateDirectories: true)
+        let originalName = source.lastPathComponent
+        let ext = source.pathExtension.isEmpty ? fallbackExt : source.pathExtension
+        let cleanName = originalName.isEmpty
+            ? "MEDIA_\(Int(Date().timeIntervalSince1970)).\(ext)"
+            : originalName
+        let dest = stageDir.appendingPathComponent("\(UUID().uuidString.prefix(8))_\(cleanName)")
+        if FileManager.default.fileExists(atPath: dest.path) {
+            try FileManager.default.removeItem(at: dest)
+        }
+        try FileManager.default.copyItem(at: source, to: dest)
+        return VaultPickedMediaFile(url: dest, filename: cleanName)
+    }
+}
+
+/// Concurrency-limited (max 4 in-flight) + ImageIO downsampled thumbnail cache
+/// so image-heavy folders (including Rclone Crypt) never spike iOS RAM.
+final class VaultThumbnailCache {
+    static let shared = VaultThumbnailCache()
+
+    private let cache = NSCache<NSString, UIImage>()
+    private let semaphore = DispatchSemaphore(value: 4)
+    private let queue = DispatchQueue(label: "omnidesk.vault.thumbs", qos: .utility, attributes: .concurrent)
+
+    private init() {
+        cache.countLimit = 140
+        cache.totalCostLimit = 48 * 1024 * 1024
+    }
+
+    func cachedImage(for key: String) -> UIImage? {
+        cache.object(forKey: key as NSString)
+    }
+
+    func clear() {
+        cache.removeAllObjects()
+    }
+
+    func loadThumbnail(url: URL, cacheKey: String, maxPixelSize: CGFloat = 240) async -> UIImage? {
+        if let hit = cache.object(forKey: cacheKey as NSString) {
+            return hit
+        }
+        return await withCheckedContinuation { cont in
+            queue.async { [weak self] in
+                guard let self else {
+                    cont.resume(returning: nil)
+                    return
+                }
+                self.semaphore.wait()
+                defer { self.semaphore.signal() }
+
+                if let hit = self.cache.object(forKey: cacheKey as NSString) {
+                    cont.resume(returning: hit)
+                    return
+                }
+
+                var req = URLRequest(url: url, cachePolicy: .reloadIgnoringLocalCacheData, timeoutInterval: 20)
+                req.httpMethod = "GET"
+
+                let sem = DispatchSemaphore(value: 0)
+                var fetchedData: Data?
+                let task = URLSession.shared.dataTask(with: req) { data, resp, _ in
+                    if let http = resp as? HTTPURLResponse, (200..<300).contains(http.statusCode) {
+                        fetchedData = data
+                    }
+                    sem.signal()
+                }
+                task.resume()
+                _ = sem.wait(timeout: .now() + 20)
+
+                guard let data = fetchedData,
+                      let img = Self.downsample(data: data, maxPixelSize: maxPixelSize) else {
+                    cont.resume(returning: nil)
+                    return
+                }
+                let cost = Int(img.size.width * img.size.height * img.scale * img.scale * 4)
+                self.cache.setObject(img, forKey: cacheKey as NSString, cost: max(1, cost))
+                cont.resume(returning: img)
+            }
+        }
+    }
+
+    private static func downsample(data: Data, maxPixelSize: CGFloat) -> UIImage? {
+        let cfData = data as CFData
+        let sourceOpts: [CFString: Any] = [kCGImageSourceShouldCache: false]
+        guard let src = CGImageSourceCreateWithData(cfData, sourceOpts as CFDictionary) else {
+            return nil
+        }
+        let thumbOpts: [CFString: Any] = [
+            kCGImageSourceCreateThumbnailFromImageAlways: true,
+            kCGImageSourceShouldCacheImmediately: true,
+            kCGImageSourceCreateThumbnailWithTransform: true,
+            kCGImageSourceThumbnailMaxPixelSize: Int(maxPixelSize)
+        ]
+        guard let cgImg = CGImageSourceCreateThumbnailAtIndex(src, 0, thumbOpts as CFDictionary) else {
+            return UIImage(data: data)
+        }
+        return UIImage(cgImage: cgImg)
+    }
+}
+
+private struct VaultDownsampledThumbnailView: View {
+    let url: URL
+    let cacheKey: String
+    let size: CGFloat
+    let fallbackIcon: String
+    let fallbackColor: Color
+
+    @State private var image: UIImage? = nil
+
+    var body: some View {
+        Group {
+            if let image {
+                Image(uiImage: image)
+                    .resizable()
+                    .scaledToFill()
+                    .frame(width: size, height: size)
+                    .clipShape(RoundedRectangle(cornerRadius: 10, style: .continuous))
+            } else {
+                ZStack {
+                    RoundedRectangle(cornerRadius: 10, style: .continuous)
+                        .fill(fallbackColor.opacity(0.16))
+                        .frame(width: size, height: size)
+                    Image(systemName: fallbackIcon)
+                        .font(.system(size: size * 0.42, weight: .semibold))
+                        .foregroundStyle(fallbackColor)
+                }
+            }
+        }
+        .task(id: cacheKey) {
+            if let hit = VaultThumbnailCache.shared.cachedImage(for: cacheKey) {
+                image = hit
+                return
+            }
+            image = await VaultThumbnailCache.shared.loadThumbnail(
+                url: url,
+                cacheKey: cacheKey,
+                maxPixelSize: max(160, size * 3)
+            )
+        }
+    }
+}
 
 struct VaultBrowserView: View {
     @ObservedObject private var store = VaultPilotStore.shared
@@ -576,19 +740,15 @@ struct VaultBrowserView: View {
     private func thumbnailOrIcon(entry: VaultFileEntry, mount: VaultMountItem, size: CGFloat) -> some View {
         if store.showThumbnails,
            entry.kind == .image,
-           entry.size < 18 * 1024 * 1024,
+           entry.size < 25 * 1024 * 1024,
            let url = store.streamURL(mountId: mount.id, remotePath: entry.path) {
-            AsyncImage(url: url) { phase in
-                switch phase {
-                case .success(let img):
-                    img.resizable()
-                        .scaledToFill()
-                        .frame(width: size, height: size)
-                        .clipShape(RoundedRectangle(cornerRadius: 10, style: .continuous))
-                default:
-                    defaultIconBadge(entry: entry, size: size)
-                }
-            }
+            VaultDownsampledThumbnailView(
+                url: url,
+                cacheKey: "\(mount.id)::\(entry.path)::\(entry.size)",
+                size: size,
+                fallbackIcon: entry.iconName,
+                fallbackColor: entry.iconColor
+            )
         } else {
             defaultIconBadge(entry: entry, size: size)
         }
@@ -717,18 +877,16 @@ struct VaultBrowserView: View {
 
     private func handlePickedPhotos(_ items: [PhotosPickerItem]) async {
         guard let mount = store.activeMount else { return }
-        let stageDir = FileManager.default.temporaryDirectory.appendingPathComponent("VaultUploadStage", isDirectory: true)
-        try? FileManager.default.createDirectory(at: stageDir, withIntermediateDirectories: true)
         var started = 0
         for item in items {
-            if let data = try? await item.loadTransferable(type: Data.self) {
-                let ext = item.supportedContentTypes.first?.preferredFilenameExtension ?? "bin"
-                let name = "IMG_\(Int(Date().timeIntervalSince1970))_\(started + 1).\(ext)"
-                let staged = stageDir.appendingPathComponent("\(UUID().uuidString.prefix(8))_\(name)")
-                if (try? data.write(to: staged)) != nil {
-                    store.startUpload(localFileURL: staged, filename: name, toMount: mount, remoteDir: store.currentPath)
-                    started += 1
-                }
+            if let picked = try? await item.loadTransferable(type: VaultPickedMediaFile.self) {
+                store.startUpload(
+                    localFileURL: picked.url,
+                    filename: picked.filename,
+                    toMount: mount,
+                    remoteDir: store.currentPath
+                )
+                started += 1
             }
         }
         if started > 0 {

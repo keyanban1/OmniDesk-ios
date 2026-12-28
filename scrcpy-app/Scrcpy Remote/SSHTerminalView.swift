@@ -1296,7 +1296,7 @@ struct SSHTerminalView: View {
     private func toggleKeyboard() {
         guard let tv = bridge.terminalView else { return }
         if tv.isFirstResponder {
-            tv.resignFirstResponder()
+            _ = tv.resignFirstResponder()
             isKeyboardVisible = false
         } else {
             _ = tv.becomeFirstResponder()

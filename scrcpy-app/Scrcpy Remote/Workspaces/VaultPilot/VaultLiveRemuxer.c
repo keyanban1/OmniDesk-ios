@@ -2,11 +2,15 @@
 
 #include <libavcodec/avcodec.h>
 #include <libavformat/avformat.h>
+#include <libavutil/audio_fifo.h>
 #include <libavutil/avutil.h>
+#include <libavutil/channel_layout.h>
 #include <libavutil/common.h>
 #include <libavutil/dict.h>
 #include <libavutil/error.h>
 #include <libavutil/mathematics.h>
+#include <libavutil/opt.h>
+#include <libswresample/swresample.h>
 
 #include <stdbool.h>
 #include <stdio.h>
@@ -49,6 +53,263 @@ static bool is_hls_ts_compatible_audio(enum AVCodecID id) {
            id == AV_CODEC_ID_EAC3;
 }
 
+typedef struct VaultAudioTranscoder {
+    AVCodecContext *dec_ctx;
+    AVCodecContext *enc_ctx;
+    SwrContext *swr_ctx;
+    AVAudioFifo *fifo;
+    AVFrame *dec_frame;
+    AVFrame *enc_frame;
+    AVPacket *enc_pkt;
+    AVRational in_time_base;
+    int64_t next_pts;
+    bool pts_initialized;
+    bool initialized;
+} VaultAudioTranscoder;
+
+static void audio_transcoder_free(VaultAudioTranscoder *tc) {
+    if (!tc) return;
+    if (tc->enc_pkt) av_packet_free(&tc->enc_pkt);
+    if (tc->enc_frame) av_frame_free(&tc->enc_frame);
+    if (tc->dec_frame) av_frame_free(&tc->dec_frame);
+    if (tc->fifo) {
+        av_audio_fifo_free(tc->fifo);
+        tc->fifo = NULL;
+    }
+    if (tc->swr_ctx) swr_free(&tc->swr_ctx);
+    if (tc->enc_ctx) avcodec_free_context(&tc->enc_ctx);
+    if (tc->dec_ctx) avcodec_free_context(&tc->dec_ctx);
+    tc->initialized = false;
+}
+
+static int audio_transcoder_init(VaultAudioTranscoder *tc, AVStream *in_audio_st) {
+    memset(tc, 0, sizeof(*tc));
+    const AVCodec *dec = avcodec_find_decoder(in_audio_st->codecpar->codec_id);
+    const AVCodec *enc = avcodec_find_encoder(AV_CODEC_ID_AAC);
+    if (!dec || !enc) {
+        return AVERROR_DECODER_NOT_FOUND;
+    }
+
+    tc->dec_ctx = avcodec_alloc_context3(dec);
+    tc->enc_ctx = avcodec_alloc_context3(enc);
+    if (!tc->dec_ctx || !tc->enc_ctx) {
+        audio_transcoder_free(tc);
+        return AVERROR(ENOMEM);
+    }
+
+    int ret = avcodec_parameters_to_context(tc->dec_ctx, in_audio_st->codecpar);
+    if (ret < 0) {
+        audio_transcoder_free(tc);
+        return ret;
+    }
+    ret = avcodec_open2(tc->dec_ctx, dec, NULL);
+    if (ret < 0) {
+        audio_transcoder_free(tc);
+        return ret;
+    }
+
+    if (tc->dec_ctx->ch_layout.nb_channels <= 0) {
+        av_channel_layout_default(&tc->dec_ctx->ch_layout, 2);
+    }
+    int target_rate = tc->dec_ctx->sample_rate > 0 ? tc->dec_ctx->sample_rate : 48000;
+    if (target_rate != 44100 && target_rate != 48000) {
+        target_rate = 48000;
+    }
+    av_channel_layout_default(&tc->enc_ctx->ch_layout, 2);
+    tc->enc_ctx->sample_rate = target_rate;
+    tc->enc_ctx->sample_fmt = AV_SAMPLE_FMT_FLTP;
+    tc->enc_ctx->bit_rate = 192000;
+    tc->enc_ctx->time_base = (AVRational){1, target_rate};
+
+    ret = avcodec_open2(tc->enc_ctx, enc, NULL);
+    if (ret < 0) {
+        audio_transcoder_free(tc);
+        return ret;
+    }
+
+    ret = swr_alloc_set_opts2(
+        &tc->swr_ctx,
+        &tc->enc_ctx->ch_layout,
+        tc->enc_ctx->sample_fmt,
+        tc->enc_ctx->sample_rate,
+        &tc->dec_ctx->ch_layout,
+        tc->dec_ctx->sample_fmt,
+        tc->dec_ctx->sample_rate,
+        0,
+        NULL
+    );
+    if (ret < 0 || !tc->swr_ctx || swr_init(tc->swr_ctx) < 0) {
+        audio_transcoder_free(tc);
+        return ret < 0 ? ret : AVERROR_UNKNOWN;
+    }
+
+    int frame_size = tc->enc_ctx->frame_size > 0 ? tc->enc_ctx->frame_size : 1024;
+    tc->fifo = av_audio_fifo_alloc(tc->enc_ctx->sample_fmt, tc->enc_ctx->ch_layout.nb_channels, frame_size * 4);
+    tc->dec_frame = av_frame_alloc();
+    tc->enc_frame = av_frame_alloc();
+    tc->enc_pkt = av_packet_alloc();
+    if (!tc->fifo || !tc->dec_frame || !tc->enc_frame || !tc->enc_pkt) {
+        audio_transcoder_free(tc);
+        return AVERROR(ENOMEM);
+    }
+
+    tc->in_time_base = in_audio_st->time_base;
+    tc->next_pts = 0;
+    tc->pts_initialized = false;
+    tc->initialized = true;
+    return 0;
+}
+
+static int drain_encoded_audio(VaultAudioTranscoder *tc,
+                               AVFormatContext *out_ctx,
+                               int audio_out_idx,
+                               int64_t *last_dts,
+                               bool flush_all) {
+    AVStream *out_st = out_ctx->streams[audio_out_idx];
+    int frame_size = tc->enc_ctx->frame_size > 0 ? tc->enc_ctx->frame_size : 1024;
+
+    while (av_audio_fifo_size(tc->fifo) >= frame_size || (flush_all && av_audio_fifo_size(tc->fifo) > 0)) {
+        int cur_samples = av_audio_fifo_size(tc->fifo);
+        if (cur_samples > frame_size) {
+            cur_samples = frame_size;
+        }
+        av_frame_unref(tc->enc_frame);
+        tc->enc_frame->nb_samples = cur_samples;
+        if (av_channel_layout_copy(&tc->enc_frame->ch_layout, &tc->enc_ctx->ch_layout) < 0) {
+            return AVERROR(ENOMEM);
+        }
+        tc->enc_frame->format = tc->enc_ctx->sample_fmt;
+        tc->enc_frame->sample_rate = tc->enc_ctx->sample_rate;
+        if (av_frame_get_buffer(tc->enc_frame, 0) < 0) {
+            return AVERROR(ENOMEM);
+        }
+        if (av_audio_fifo_read(tc->fifo, (void **)tc->enc_frame->data, cur_samples) < cur_samples) {
+            return AVERROR_UNKNOWN;
+        }
+        tc->enc_frame->pts = tc->next_pts;
+        tc->next_pts += cur_samples;
+
+        if (avcodec_send_frame(tc->enc_ctx, tc->enc_frame) < 0) {
+            continue;
+        }
+        while (avcodec_receive_packet(tc->enc_ctx, tc->enc_pkt) == 0) {
+            av_packet_rescale_ts(tc->enc_pkt, tc->enc_ctx->time_base, out_st->time_base);
+            if (tc->enc_pkt->dts == AV_NOPTS_VALUE) {
+                tc->enc_pkt->dts = tc->enc_pkt->pts;
+            }
+            if (tc->enc_pkt->dts != AV_NOPTS_VALUE) {
+                if (last_dts[audio_out_idx] != AV_NOPTS_VALUE && tc->enc_pkt->dts <= last_dts[audio_out_idx]) {
+                    tc->enc_pkt->dts = last_dts[audio_out_idx] + 1;
+                    if (tc->enc_pkt->pts != AV_NOPTS_VALUE && tc->enc_pkt->pts < tc->enc_pkt->dts) {
+                        tc->enc_pkt->pts = tc->enc_pkt->dts;
+                    }
+                }
+                last_dts[audio_out_idx] = tc->enc_pkt->dts;
+            }
+            tc->enc_pkt->stream_index = audio_out_idx;
+            tc->enc_pkt->pos = -1;
+            int w_ret = av_interleaved_write_frame(out_ctx, tc->enc_pkt);
+            av_packet_unref(tc->enc_pkt);
+            if (w_ret < 0) {
+                return w_ret;
+            }
+        }
+    }
+
+    if (flush_all) {
+        if (avcodec_send_frame(tc->enc_ctx, NULL) == 0) {
+            while (avcodec_receive_packet(tc->enc_ctx, tc->enc_pkt) == 0) {
+                av_packet_rescale_ts(tc->enc_pkt, tc->enc_ctx->time_base, out_st->time_base);
+                if (tc->enc_pkt->dts == AV_NOPTS_VALUE) {
+                    tc->enc_pkt->dts = tc->enc_pkt->pts;
+                }
+                if (tc->enc_pkt->dts != AV_NOPTS_VALUE) {
+                    if (last_dts[audio_out_idx] != AV_NOPTS_VALUE && tc->enc_pkt->dts <= last_dts[audio_out_idx]) {
+                        tc->enc_pkt->dts = last_dts[audio_out_idx] + 1;
+                        if (tc->enc_pkt->pts != AV_NOPTS_VALUE && tc->enc_pkt->pts < tc->enc_pkt->dts) {
+                            tc->enc_pkt->pts = tc->enc_pkt->dts;
+                        }
+                    }
+                    last_dts[audio_out_idx] = tc->enc_pkt->dts;
+                }
+                tc->enc_pkt->stream_index = audio_out_idx;
+                tc->enc_pkt->pos = -1;
+                (void)av_interleaved_write_frame(out_ctx, tc->enc_pkt);
+                av_packet_unref(tc->enc_pkt);
+            }
+        }
+    }
+    return 0;
+}
+
+static int transcode_audio_packet(VaultAudioTranscoder *tc,
+                                  AVPacket *in_pkt,
+                                  AVFormatContext *out_ctx,
+                                  int audio_out_idx,
+                                  int64_t *last_dts) {
+    if (avcodec_send_packet(tc->dec_ctx, in_pkt) < 0) {
+        return 0;
+    }
+    while (avcodec_receive_frame(tc->dec_ctx, tc->dec_frame) == 0) {
+        if (!tc->pts_initialized) {
+            int64_t src_pts = tc->dec_frame->best_effort_timestamp;
+            if (src_pts == AV_NOPTS_VALUE && in_pkt) {
+                src_pts = (in_pkt->pts != AV_NOPTS_VALUE) ? in_pkt->pts : in_pkt->dts;
+            }
+            if (src_pts != AV_NOPTS_VALUE && tc->in_time_base.den > 0) {
+                int64_t scaled = av_rescale_q(src_pts, tc->in_time_base, tc->enc_ctx->time_base);
+                tc->next_pts = scaled >= 0 ? scaled : 0;
+            }
+            tc->pts_initialized = true;
+        }
+        int out_samples = (int)av_rescale_rnd(
+            swr_get_delay(tc->swr_ctx, tc->dec_ctx->sample_rate) + tc->dec_frame->nb_samples,
+            tc->enc_ctx->sample_rate,
+            tc->dec_ctx->sample_rate,
+            AV_ROUND_UP
+        );
+        if (out_samples <= 0) {
+            av_frame_unref(tc->dec_frame);
+            continue;
+        }
+        uint8_t **converted = NULL;
+        int linesize = 0;
+        if (av_samples_alloc_array_and_samples(
+                &converted,
+                &linesize,
+                tc->enc_ctx->ch_layout.nb_channels,
+                out_samples,
+                tc->enc_ctx->sample_fmt,
+                0) < 0) {
+            av_frame_unref(tc->dec_frame);
+            return AVERROR(ENOMEM);
+        }
+        int produced = swr_convert(
+            tc->swr_ctx,
+            converted,
+            out_samples,
+            (const uint8_t **)tc->dec_frame->extended_data,
+            tc->dec_frame->nb_samples
+        );
+        av_frame_unref(tc->dec_frame);
+        if (produced > 0) {
+            int need = av_audio_fifo_size(tc->fifo) + produced;
+            if (av_audio_fifo_realloc(tc->fifo, need) >= 0) {
+                av_audio_fifo_write(tc->fifo, (void **)converted, produced);
+            }
+        }
+        if (converted) {
+            av_freep(&converted[0]);
+            av_freep(&converted);
+        }
+        int d_ret = drain_encoded_audio(tc, out_ctx, audio_out_idx, last_dts, false);
+        if (d_ret < 0) {
+            return d_ret;
+        }
+    }
+    return 0;
+}
+
 int vault_live_remux_to_hls(const char *input_url,
                             const char *output_dir,
                             double start_seconds,
@@ -71,6 +332,8 @@ int vault_live_remux_to_hls(const char *input_url,
     AVDictionary *in_opts = NULL;
     AVDictionary *mux_opts = NULL;
     AVPacket *pkt = NULL;
+    VaultAudioTranscoder audio_tc;
+    memset(&audio_tc, 0, sizeof(audio_tc));
     int ret = 0;
 
     in_ctx = avformat_alloc_context();
@@ -130,9 +393,15 @@ int vault_live_remux_to_hls(const char *input_url,
         ret = AVERROR_DECODER_NOT_FOUND;
         goto cleanup;
     }
+
+    bool transcode_audio = false;
     if (audio_in_idx >= 0 && !is_hls_ts_compatible_audio(in_ctx->streams[audio_in_idx]->codecpar->codec_id)) {
-        // Unsupported audio (e.g. DTS/Opus/Vorbis): drop audio track instead of failing video playback.
-        audio_in_idx = -1;
+        // Real-time transcode DTS / Opus / FLAC / Vorbis audio track to AAC while keeping video lossless copy!
+        if (audio_transcoder_init(&audio_tc, in_ctx->streams[audio_in_idx]) == 0) {
+            transcode_audio = true;
+        } else {
+            audio_in_idx = -1;
+        }
     }
 
     if (video_in_idx < 0 && audio_in_idx < 0) {
@@ -173,13 +442,23 @@ int vault_live_remux_to_hls(const char *input_url,
             ret = AVERROR(ENOMEM);
             goto cleanup;
         }
-        ret = avcodec_parameters_copy(out_a->codecpar, in_ctx->streams[audio_in_idx]->codecpar);
-        if (ret < 0) {
-            vault_set_err(err_buf, err_buf_len, "Failed to copy audio codec parameters", ret);
-            goto cleanup;
+        if (transcode_audio) {
+            ret = avcodec_parameters_from_context(out_a->codecpar, audio_tc.enc_ctx);
+            if (ret < 0) {
+                vault_set_err(err_buf, err_buf_len, "Failed to copy transcoded AAC parameters", ret);
+                goto cleanup;
+            }
+            out_a->codecpar->codec_tag = 0;
+            out_a->time_base = audio_tc.enc_ctx->time_base;
+        } else {
+            ret = avcodec_parameters_copy(out_a->codecpar, in_ctx->streams[audio_in_idx]->codecpar);
+            if (ret < 0) {
+                vault_set_err(err_buf, err_buf_len, "Failed to copy audio codec parameters", ret);
+                goto cleanup;
+            }
+            out_a->codecpar->codec_tag = 0;
+            out_a->time_base = in_ctx->streams[audio_in_idx]->time_base;
         }
-        out_a->codecpar->codec_tag = 0;
-        out_a->time_base = in_ctx->streams[audio_in_idx]->time_base;
         audio_out_idx = out_a->index;
     }
 
@@ -209,6 +488,21 @@ int vault_live_remux_to_hls(const char *input_url,
             av_packet_unref(pkt);
             ret = 0;
             break;
+        }
+
+        if (pkt->stream_index == audio_in_idx && transcode_audio) {
+            int t_ret = transcode_audio_packet(&audio_tc, pkt, out_ctx, audio_out_idx, last_dts);
+            av_packet_unref(pkt);
+            if (t_ret < 0) {
+                if (cancel_token && cancel_token->cancelled) {
+                    ret = 0;
+                    break;
+                }
+                vault_set_err(err_buf, err_buf_len, "Failed transcoding audio packet", t_ret);
+                ret = t_ret;
+                goto cleanup;
+            }
+            continue;
         }
 
         int out_idx = -1;
@@ -268,11 +562,17 @@ int vault_live_remux_to_hls(const char *input_url,
         goto cleanup;
     }
 
+    if (transcode_audio && (!cancel_token || !cancel_token->cancelled)) {
+        (void)transcode_audio_packet(&audio_tc, NULL, out_ctx, audio_out_idx, last_dts);
+        (void)drain_encoded_audio(&audio_tc, out_ctx, audio_out_idx, last_dts, true);
+    }
+
     if (!cancel_token || !cancel_token->cancelled) {
         (void)av_write_trailer(out_ctx);
     }
 
 cleanup:
+    audio_transcoder_free(&audio_tc);
     if (pkt) av_packet_free(&pkt);
     if (in_ctx) avformat_close_input(&in_ctx);
     if (out_ctx) {

@@ -37,6 +37,112 @@ enum OmniDeskThemeSync {
     }
 }
 
+enum OmniDeskCacheManager {
+    struct CacheFootprint: Equatable {
+        var tempCacheBytes: Int64 = 0
+        var offlineDownloadsBytes: Int64 = 0
+
+        var formattedTempCache: String {
+            ByteCountFormatter.string(fromByteCount: tempCacheBytes, countStyle: .file)
+        }
+
+        var formattedOfflineDownloads: String {
+            ByteCountFormatter.string(fromByteCount: offlineDownloadsBytes, countStyle: .file)
+        }
+    }
+
+    private static let tempSubdirectories = [
+        "VaultPreviewCache",
+        "VaultHLS",
+        "VaultUploadStage",
+        "OmniDeskBackups",
+        "ShellPilotDownloads",
+        "ShellPilotLogs"
+    ]
+
+    /// Safe to run at app launch when no active uploads/previews/remux jobs exist.
+    static func cleanupStaleTempCachesOnLaunch() {
+        DispatchQueue.global(qos: .utility).async {
+            let fm = FileManager.default
+            let tmp = fm.temporaryDirectory
+            for name in tempSubdirectories {
+                let dir = tmp.appendingPathComponent(name, isDirectory: true)
+                if fm.fileExists(atPath: dir.path) {
+                    try? fm.removeItem(at: dir)
+                }
+            }
+            if let entries = try? fm.contentsOfDirectory(at: tmp, includingPropertiesForKeys: nil) {
+                for url in entries {
+                    let n = url.lastPathComponent
+                    if n == "scrcpy_ui_dump.xml" || (n.hasPrefix("docker-") && n.hasSuffix("-logs.log")) {
+                        try? fm.removeItem(at: url)
+                    }
+                }
+            }
+        }
+    }
+
+    static func measureFootprint() async -> CacheFootprint {
+        await Task.detached(priority: .utility) {
+            let fm = FileManager.default
+            let tmp = fm.temporaryDirectory
+            var tempTotal: Int64 = Int64(URLCache.shared.currentDiskUsage)
+            for name in tempSubdirectories {
+                tempTotal += directorySize(at: tmp.appendingPathComponent(name, isDirectory: true), fm: fm)
+            }
+
+            var downloadsTotal: Int64 = 0
+            if let docs = fm.urls(for: .documentDirectory, in: .userDomainMask).first {
+                downloadsTotal += directorySize(at: docs.appendingPathComponent("Downloads", isDirectory: true), fm: fm)
+                downloadsTotal += directorySize(at: docs.appendingPathComponent("VaultDownloads", isDirectory: true), fm: fm)
+            }
+            return CacheFootprint(tempCacheBytes: tempTotal, offlineDownloadsBytes: downloadsTotal)
+        }.value
+    }
+
+    static func clearTempAndMemoryCaches(skipUploadStage: Bool) async -> CacheFootprint {
+        VaultThumbnailCache.shared.clear()
+        VaultGalleryImageCache.shared.clear()
+        URLCache.shared.removeAllCachedResponses()
+
+        await Task.detached(priority: .utility) {
+            let fm = FileManager.default
+            let tmp = fm.temporaryDirectory
+            for name in tempSubdirectories {
+                if skipUploadStage && name == "VaultUploadStage" {
+                    continue
+                }
+                let dir = tmp.appendingPathComponent(name, isDirectory: true)
+                if fm.fileExists(atPath: dir.path) {
+                    try? fm.removeItem(at: dir)
+                }
+            }
+        }.value
+
+        return await measureFootprint()
+    }
+
+    private static func directorySize(at url: URL, fm: FileManager) -> Int64 {
+        guard fm.fileExists(atPath: url.path) else { return 0 }
+        guard let enumerator = fm.enumerator(
+            at: url,
+            includingPropertiesForKeys: [.isRegularFileKey, .fileSizeKey],
+            options: [.skipsHiddenFiles]
+        ) else {
+            return 0
+        }
+        var total: Int64 = 0
+        for case let fileURL as URL in enumerator {
+            guard let vals = try? fileURL.resourceValues(forKeys: [.isRegularFileKey, .fileSizeKey]),
+                  vals.isRegularFile == true else {
+                continue
+            }
+            total += Int64(vals.fileSize ?? 0)
+        }
+        return total
+    }
+}
+
 struct GlobalSettingsView: View {
     @Environment(\.dismiss) private var dismiss
     @EnvironmentObject var appSettings: AppSettings
@@ -47,6 +153,9 @@ struct GlobalSettingsView: View {
     @ObservedObject private var lockManager = AppLockManager.shared
     @ObservedObject private var keepAlive = BackgroundKeepAliveManager.shared
     @AppStorage("app_appearance") private var appearanceRaw: String = AppAppearance.system.rawValue
+    @State private var cacheFootprint = OmniDeskCacheManager.CacheFootprint()
+    @State private var isClearingCache = false
+    @State private var cacheClearNotice: String? = nil
 
     private var appVersion: String {
         let short = Bundle.main.infoDictionary?["CFBundleShortVersionString"] as? String ?? "1.0.0"
@@ -240,6 +349,61 @@ struct GlobalSettingsView: View {
                     Text("仅在存在进行中的上传或下载任务时启用混音静音保活（不打断音乐/视频播放），让 Tailscale、代理、Rclone Crypt 与 FFmpeg 封装在最小化后持续运行；任务全部结束后自动停止保活。")
                 }
 
+                // 2.7 Storage & Temporary Cache Management
+                Section {
+                    HStack {
+                        Label("临时预览与转码缓存", systemImage: "internaldrive")
+                        Spacer()
+                        Text(cacheFootprint.formattedTempCache)
+                            .font(.subheadline.monospacedDigit())
+                            .foregroundStyle(Color.secondary)
+                    }
+
+                    HStack {
+                        Label("已保存离线下载", systemImage: "arrow.down.doc")
+                        Spacer()
+                        Text(cacheFootprint.formattedOfflineDownloads)
+                            .font(.subheadline.monospacedDigit())
+                            .foregroundStyle(Color.secondary)
+                    }
+
+                    Button {
+                        Task {
+                            isClearingCache = true
+                            let beforeBytes = cacheFootprint.tempCacheBytes
+                            let skipStage = keepAlive.activeTransferCount > 0
+                            let after = await OmniDeskCacheManager.clearTempAndMemoryCaches(skipUploadStage: skipStage)
+                            cacheFootprint = after
+                            isClearingCache = false
+                            let freed = max(0, beforeBytes - after.tempCacheBytes)
+                            cacheClearNotice = freed > 0
+                                ? "已释放 \(ByteCountFormatter.string(fromByteCount: freed, countStyle: .file)) 临时缓存并清空图片内存缓存"
+                                : "临时缓存与图片内存缓存已清理完毕"
+                        }
+                    } label: {
+                        HStack(spacing: 8) {
+                            if isClearingCache {
+                                ProgressView().controlSize(.small)
+                            } else {
+                                Image(systemName: "trash")
+                            }
+                            Text(isClearingCache ? "正在清理..." : "清理临时缓存与图片内存缓存")
+                        }
+                        .foregroundStyle(Color.orange)
+                    }
+                    .disabled(isClearingCache)
+
+                    if let notice = cacheClearNotice {
+                        Text(notice)
+                            .font(.caption)
+                            .foregroundStyle(Color.green)
+                    }
+                } header: {
+                    Text("存储与缓存")
+                } footer: {
+                    Text("应用每次冷启动会自动回收上次残留的 HLS 转码切片、媒体预览与上传暂存文件；此清理不会删除您的离线下载文件或工作区配置。")
+                }
+
                 // 3. Unified Logs Center
                 Section {
                     NavigationLink {
@@ -319,6 +483,7 @@ struct GlobalSettingsView: View {
             .navigationBarTitleDisplayMode(.inline)
             .task {
                 await logStore.refreshFootprint()
+                cacheFootprint = await OmniDeskCacheManager.measureFootprint()
             }
             .toolbar {
                 ToolbarItem(placement: .topBarTrailing) {

@@ -697,7 +697,7 @@ typealias ActionConfirmationCallback = (ScrcpyAction, @escaping () -> Void) -> V
     ) {
         print("🎯 [SessionConnectionManager] Executing action on current session: \(action.name)")
         
-        guard let currentSession = currentSession else {
+        guard currentSession != nil else {
             print("❌ [SessionConnectionManager] Cannot execute action: no current session")
             errorCallback("No Active Session", "No active session found. Please connect to a device first.")
             return
@@ -880,7 +880,7 @@ typealias ActionConfirmationCallback = (ScrcpyAction, @escaping () -> Void) -> V
         }
         
         scrcpyClientWrapper?.startClient(sessionDict) { [weak self] statusCode, message in
-            guard let self = self else { return }
+            guard self != nil else { return }
             
             DispatchQueue.main.async {
                 switch statusCode.rawValue {
@@ -1345,7 +1345,7 @@ typealias ActionConfirmationCallback = (ScrcpyAction, @escaping () -> Void) -> V
                     if success {
                         print("✅ [SessionConnectionManager] VNC actions executed successfully")
                     } else {
-                        print("❌ [SessionConnectionManager] VNC actions execution failed: \(error ?? "Unknown error")")
+                        print("❌ [SessionConnectionManager] VNC actions execution failed: \(error)")
                     }
                 }
             }
@@ -1423,7 +1423,7 @@ typealias ActionConfirmationCallback = (ScrcpyAction, @escaping () -> Void) -> V
                             if success2 {
                                 print("✅ [SessionConnectionManager] All VNC actions executed successfully")
                             } else {
-                                print("❌ [SessionConnectionManager] VNC other actions failed: \(error2 ?? "Unknown error")")
+                                print("❌ [SessionConnectionManager] VNC other actions failed: \(error2)")
                             }
                         }
                     }
@@ -1450,7 +1450,7 @@ typealias ActionConfirmationCallback = (ScrcpyAction, @escaping () -> Void) -> V
     ///   - keyActions: 键动作字典数组
     ///   - completion: 完成回调
     private func executeVNCKeyActionsDirectly(_ keyActions: [[String: Any]], intervalMs: Int, completion: @escaping (Bool, String?) -> Void) {
-        guard let clientWrapper = scrcpyClientWrapper else {
+        guard scrcpyClientWrapper != nil else {
             completion(false, "No ScrcpyClientWrapper available")
             return
         }

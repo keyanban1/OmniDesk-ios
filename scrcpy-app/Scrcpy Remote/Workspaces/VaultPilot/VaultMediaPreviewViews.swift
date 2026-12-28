@@ -392,13 +392,17 @@ struct VaultImageGallerySheet: View {
             TabView(selection: $currentIndex) {
                 ForEach(Array(images.enumerated()), id: \.element.id) { idx, entry in
                     VaultZoomableImagePage(
-                        url: store.streamURL(mountId: mount.id, remotePath: entry.path)
+                        url: store.streamURL(mountId: mount.id, remotePath: entry.path),
+                        cacheKey: "\(mount.id)::\(entry.path)::\(entry.size)"
                     )
                     .tag(idx)
                 }
             }
             .tabViewStyle(.page(indexDisplayMode: .never))
             .ignoresSafeArea()
+            .onChange(of: currentIndex) { idx in
+                prefetchNeighbors(around: idx)
+            }
 
             VStack {
                 HStack(spacing: 10) {
@@ -460,6 +464,19 @@ struct VaultImageGallerySheet: View {
             if let idx = images.firstIndex(where: { $0.path == initialPath }) {
                 currentIndex = idx
             }
+            prefetchNeighbors(around: currentIndex)
+        }
+    }
+
+    private func prefetchNeighbors(around idx: Int) {
+        for neighbor in [idx - 1, idx + 1] where neighbor >= 0 && neighbor < images.count {
+            let e = images[neighbor]
+            if let u = store.streamURL(mountId: mount.id, remotePath: e.path) {
+                let key = "\(mount.id)::\(e.path)::\(e.size)"
+                Task.detached(priority: .utility) {
+                    _ = await VaultGalleryImageCache.shared.loadImage(url: u, cacheKey: key)
+                }
+            }
         }
     }
 
@@ -487,54 +504,141 @@ struct VaultImageGallerySheet: View {
     }
 }
 
+final class VaultGalleryImageCache {
+    static let shared = VaultGalleryImageCache()
+
+    private let cache = NSCache<NSString, UIImage>()
+
+    private init() {
+        cache.countLimit = 12
+        cache.totalCostLimit = 96 * 1024 * 1024
+    }
+
+    func cached(for key: String) -> UIImage? {
+        cache.object(forKey: key as NSString)
+    }
+
+    func clear() {
+        cache.removeAllObjects()
+    }
+
+    func loadImage(url: URL, cacheKey: String) async -> UIImage? {
+        if let hit = cache.object(forKey: cacheKey as NSString) {
+            return hit
+        }
+        var req = URLRequest(url: url, cachePolicy: .reloadIgnoringLocalCacheData, timeoutInterval: 30)
+        req.httpMethod = "GET"
+        guard let (data, resp) = try? await URLSession.shared.data(for: req),
+              let http = resp as? HTTPURLResponse,
+              (200..<300).contains(http.statusCode),
+              let img = UIImage(data: data) else {
+            return nil
+        }
+        let cost = Int(img.size.width * img.size.height * img.scale * img.scale * 4)
+        cache.setObject(img, forKey: cacheKey as NSString, cost: max(1, cost))
+        return img
+    }
+}
+
 private struct VaultZoomableImagePage: View {
     let url: URL?
+    let cacheKey: String
+
+    @State private var loadedImage: UIImage? = nil
+    @State private var isLoading = true
     @State private var scale: CGFloat = 1.0
     @State private var lastScale: CGFloat = 1.0
+    @State private var offset: CGSize = .zero
+    @State private var lastOffset: CGSize = .zero
 
     var body: some View {
-        ZStack {
-            if let url {
-                AsyncImage(url: url) { phase in
-                    switch phase {
-                    case .empty:
-                        ProgressView().tint(.white)
-                    case .success(let image):
-                        image
-                            .resizable()
-                            .scaledToFit()
-                            .scaleEffect(scale)
-                            .gesture(
-                                MagnificationGesture()
-                                    .onChanged { val in
-                                        scale = min(max(1.0, lastScale * val), 5.0)
+        GeometryReader { geo in
+            ZStack {
+                if let img = loadedImage {
+                    Image(uiImage: img)
+                        .resizable()
+                        .scaledToFit()
+                        .scaleEffect(scale)
+                        .offset(offset)
+                        .gesture(
+                            MagnificationGesture()
+                                .onChanged { val in
+                                    let next = min(max(1.0, lastScale * val), 5.0)
+                                    scale = next
+                                    if next <= 1.01 {
+                                        offset = .zero
+                                        lastOffset = .zero
                                     }
-                                    .onEnded { _ in
-                                        lastScale = scale
-                                    }
-                            )
-                            .onTapGesture(count: 2) {
-                                withAnimation(.spring(response: 0.28, dampingFraction: 0.8)) {
-                                    scale = scale > 1.2 ? 1.0 : 2.5
+                                }
+                                .onEnded { _ in
                                     lastScale = scale
+                                    if scale <= 1.01 {
+                                        withAnimation(.spring(response: 0.25, dampingFraction: 0.85)) {
+                                            scale = 1.0
+                                            lastScale = 1.0
+                                            offset = .zero
+                                            lastOffset = .zero
+                                        }
+                                    }
+                                }
+                        )
+                        .simultaneousGesture(
+                            DragGesture()
+                                .onChanged { val in
+                                    guard scale > 1.01 else { return }
+                                    let maxX = geo.size.width * (scale - 1.0) * 0.5
+                                    let maxY = geo.size.height * (scale - 1.0) * 0.5
+                                    let nextW = min(max(lastOffset.width + val.translation.width, -maxX), maxX)
+                                    let nextH = min(max(lastOffset.height + val.translation.height, -maxY), maxY)
+                                    offset = CGSize(width: nextW, height: nextH)
+                                }
+                                .onEnded { _ in
+                                    guard scale > 1.01 else { return }
+                                    lastOffset = offset
+                                },
+                            including: scale > 1.01 ? .all : .none
+                        )
+                        .onTapGesture(count: 2) {
+                            withAnimation(.spring(response: 0.28, dampingFraction: 0.82)) {
+                                if scale > 1.2 {
+                                    scale = 1.0
+                                    lastScale = 1.0
+                                    offset = .zero
+                                    lastOffset = .zero
+                                } else {
+                                    scale = 2.5
+                                    lastScale = 2.5
                                 }
                             }
-                    case .failure:
-                        VStack(spacing: 8) {
-                            Image(systemName: "photo.badge.exclamationmark")
-                                .font(.largeTitle)
-                                .foregroundStyle(.orange)
-                            Text("图片加载或解密失败")
-                                .font(.caption)
-                                .foregroundStyle(.white)
                         }
-                    @unknown default:
-                        EmptyView()
+                } else if isLoading {
+                    ProgressView().tint(.white)
+                } else {
+                    VStack(spacing: 8) {
+                        Image(systemName: "photo.badge.exclamationmark")
+                            .font(.largeTitle)
+                            .foregroundStyle(.orange)
+                        Text("图片加载或解密失败")
+                            .font(.caption)
+                            .foregroundStyle(.white)
                     }
                 }
             }
+            .frame(width: geo.size.width, height: geo.size.height)
+            .clipped()
         }
-        .frame(maxWidth: .infinity, maxHeight: .infinity)
+        .task(id: cacheKey) {
+            if let hit = VaultGalleryImageCache.shared.cached(for: cacheKey) {
+                loadedImage = hit
+                isLoading = false
+                return
+            }
+            isLoading = true
+            if let url {
+                loadedImage = await VaultGalleryImageCache.shared.loadImage(url: url, cacheKey: cacheKey)
+            }
+            isLoading = false
+        }
     }
 }
 

@@ -832,7 +832,20 @@ final class VaultPilotStore: ObservableObject {
                 let uploadSession = URLSession(configuration: cfg)
                 defer { uploadSession.finishTasksAndInvalidate() }
 
-                let (data, resp) = try await uploadSession.upload(for: req, fromFile: localFileURL)
+                let progressDelegate = VaultUploadProgressDelegate { [weak self] sent, total, speed in
+                    Task { @MainActor [weak self] in
+                        guard let self,
+                              let idx = self.transfers.firstIndex(where: { $0.id == id }),
+                              self.transfers[idx].state == .running else { return }
+                        self.transfers[idx].receivedBytes = sent
+                        if total > 0 {
+                            self.transfers[idx].totalBytes = total
+                        }
+                        self.transfers[idx].speedBytesPerSec = speed
+                    }
+                }
+
+                let (data, resp) = try await uploadSession.upload(for: req, fromFile: localFileURL, delegate: progressDelegate)
                 let code = (resp as? HTTPURLResponse)?.statusCode ?? 0
                 guard (200..<300).contains(code) else {
                     let msg = (try? JSONSerialization.jsonObject(with: data) as? [String: Any])?["error"] as? String
@@ -1082,6 +1095,43 @@ final class VaultPilotStore: ObservableObject {
     private func persistHistory() {
         if let data = try? JSONEncoder().encode(playbackHistory) {
             UserDefaults.standard.set(data, forKey: Keys.history)
+        }
+    }
+}
+
+private final class VaultUploadProgressDelegate: NSObject, URLSessionTaskDelegate, @unchecked Sendable {
+    private let onProgress: @Sendable (Int64, Int64, Int64) -> Void
+    private let lock = NSLock()
+    private var lastEmitTime = Date.distantPast
+    private var lastSentBytes: Int64 = 0
+
+    init(onProgress: @escaping @Sendable (Int64, Int64, Int64) -> Void) {
+        self.onProgress = onProgress
+    }
+
+    func urlSession(
+        _ session: URLSession,
+        task: URLSessionTask,
+        didSendBodyData bytesSent: Int64,
+        totalBytesSent: Int64,
+        totalBytesExpectedToSend: Int64
+    ) {
+        let now = Date()
+        let speed: Int64? = {
+            lock.lock()
+            defer { lock.unlock() }
+            let elapsed = now.timeIntervalSince(lastEmitTime)
+            if elapsed < 0.25 && totalBytesSent < totalBytesExpectedToSend {
+                return nil
+            }
+            let delta = max(0, totalBytesSent - lastSentBytes)
+            let sp = elapsed > 0 ? Int64(Double(delta) / elapsed) : 0
+            lastEmitTime = now
+            lastSentBytes = totalBytesSent
+            return sp
+        }()
+        if let speed {
+            onProgress(totalBytesSent, totalBytesExpectedToSend, speed)
         }
     }
 }

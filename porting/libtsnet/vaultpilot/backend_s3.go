@@ -26,16 +26,21 @@ import (
 // Pure-Go AWS S3 Signature Version 4 backend supporting AWS S3, Cloudflare R2,
 // MinIO, Aliyun OSS, Tencent COS, and any S3-compatible object storage over LAN or Tailscale.
 type s3Backend struct {
-	cfg       SourceConfig
-	endpoint  *url.URL
-	region    string
-	bucket    string
-	client    *http.Client
-	routeMu   sync.Mutex
-	lastRoute string
+	cfg          SourceConfig
+	endpoint     *url.URL
+	region       string
+	bucket       string
+	client       *http.Client
+	sharedClient bool
+	routeMu      sync.Mutex
+	lastRoute    string
 }
 
 func newS3Backend(cfg SourceConfig, tsDialer tsadapter.Dialer) (*s3Backend, error) {
+	return newS3BackendWithTransport(cfg, tsDialer, nil)
+}
+
+func newS3BackendWithTransport(cfg SourceConfig, tsDialer tsadapter.Dialer, sharedTr *http.Transport) (*s3Backend, error) {
 	bucket := strings.TrimSpace(cfg.Bucket)
 	if bucket == "" {
 		return nil, errors.New("S3 Bucket 不能为空")
@@ -56,29 +61,33 @@ func newS3Backend(cfg SourceConfig, tsDialer tsadapter.Dialer) (*s3Backend, erro
 	}
 
 	b := &s3Backend{
-		cfg:      cfg,
-		endpoint: u,
-		region:   region,
-		bucket:   bucket,
+		cfg:          cfg,
+		endpoint:     u,
+		region:       region,
+		bucket:       bucket,
+		sharedClient: sharedTr != nil,
 	}
-	tr := &http.Transport{
-		DialContext: func(ctx context.Context, network, addr string) (net.Conn, error) {
-			conn, route, dErr := dialWithTransport(ctx, tsDialer, addr, cfg.Transport)
-			if dErr == nil {
-				b.routeMu.Lock()
-				b.lastRoute = route
-				b.routeMu.Unlock()
-			}
-			return conn, dErr
-		},
-		TLSClientConfig: &tls.Config{
-			InsecureSkipVerify: cfg.AllowInsecureTLS,
-			MinVersion:         tls.VersionTLS12,
-		},
-		MaxIdleConns:          16,
-		MaxIdleConnsPerHost:   8,
-		IdleConnTimeout:       45 * time.Second,
-		ResponseHeaderTimeout: 25 * time.Second,
+	tr := sharedTr
+	if tr == nil {
+		tr = &http.Transport{
+			DialContext: func(ctx context.Context, network, addr string) (net.Conn, error) {
+				conn, route, dErr := dialWithTransport(ctx, tsDialer, addr, cfg.Transport)
+				if dErr == nil {
+					b.routeMu.Lock()
+					b.lastRoute = route
+					b.routeMu.Unlock()
+				}
+				return conn, dErr
+			},
+			TLSClientConfig: &tls.Config{
+				InsecureSkipVerify: cfg.AllowInsecureTLS,
+				MinVersion:         tls.VersionTLS12,
+			},
+			MaxIdleConns:          24,
+			MaxIdleConnsPerHost:   12,
+			IdleConnTimeout:       60 * time.Second,
+			ResponseHeaderTimeout: 25 * time.Second,
+		}
 	}
 	b.client = &http.Client{Transport: tr}
 	return b, nil
@@ -518,7 +527,9 @@ func (b *s3Backend) deleteKey(ctx context.Context, key string) error {
 }
 
 func (b *s3Backend) Close() error {
-	b.client.CloseIdleConnections()
+	if !b.sharedClient {
+		b.client.CloseIdleConnections()
+	}
 	return nil
 }
 

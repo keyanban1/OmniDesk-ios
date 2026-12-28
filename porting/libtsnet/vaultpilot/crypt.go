@@ -6,14 +6,17 @@ import (
 	"crypto/aes"
 	"crypto/cipher"
 	"crypto/rand"
+	"crypto/sha256"
 	"encoding/base32"
 	"encoding/base64"
+	"encoding/hex"
 	"errors"
 	"fmt"
 	"io"
 	"path"
 	"strconv"
 	"strings"
+	"sync"
 	"unicode"
 
 	"github.com/Max-Sum/base32768"
@@ -106,8 +109,40 @@ type RcloneCipher struct {
 	suffix           string // file-only suffix appended after encryption / stripped before decryption
 }
 
-// NewRcloneCipher constructs a cipher matching rclone's [crypt] remote settings.
+// Process-wide cache of derived RcloneCiphers keyed by SHA-256 of CryptConfig.
+// Eliminates repeated 16MB scrypt(N=16384) derivations on every HTTP Range chunk or thumbnail.
+var (
+	cipherCacheMu sync.RWMutex
+	cipherCache   = make(map[string]*RcloneCipher)
+)
+
+func cryptCacheKey(cfg CryptConfig) string {
+	dirEnc := true
+	if cfg.DirectoryNameEncryption != nil {
+		dirEnc = *cfg.DirectoryNameEncryption
+	}
+	h := sha256.New()
+	_, _ = fmt.Fprintf(h, "%s\x00%v\x00%s\x00%v\x00%s\x00%v\x00%s\x00%s",
+		cfg.Password, cfg.PasswordIsObscured,
+		cfg.Salt, cfg.SaltIsObscured,
+		strings.ToLower(strings.TrimSpace(cfg.FilenameEncryption)),
+		dirEnc,
+		strings.ToLower(strings.TrimSpace(cfg.FilenameEncoding)),
+		strings.TrimSpace(cfg.Suffix),
+	)
+	return hex.EncodeToString(h.Sum(nil))
+}
+
+// NewRcloneCipher constructs (or returns a cached immutable) cipher matching rclone's [crypt] settings.
 func NewRcloneCipher(cfg CryptConfig) (*RcloneCipher, error) {
+	key := cryptCacheKey(cfg)
+	cipherCacheMu.RLock()
+	if cached, ok := cipherCache[key]; ok {
+		cipherCacheMu.RUnlock()
+		return cached, nil
+	}
+	cipherCacheMu.RUnlock()
+
 	password := cfg.Password
 	if cfg.PasswordIsObscured && password != "" {
 		rev, err := RevealPassword(password)
@@ -184,6 +219,13 @@ func NewRcloneCipher(cfg CryptConfig) (*RcloneCipher, error) {
 		return nil, err
 	}
 	c.nameBlock = blk
+
+	cipherCacheMu.Lock()
+	if len(cipherCache) >= 64 {
+		cipherCache = make(map[string]*RcloneCipher)
+	}
+	cipherCache[key] = c
+	cipherCacheMu.Unlock()
 	return c, nil
 }
 

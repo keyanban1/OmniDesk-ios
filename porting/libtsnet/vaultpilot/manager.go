@@ -1,10 +1,15 @@
 package vaultpilot
 
 import (
+	"context"
+	"crypto/sha256"
+	"crypto/tls"
+	"encoding/hex"
 	"encoding/json"
 	"errors"
 	"fmt"
 	"io"
+	"net"
 	"net/http"
 	"os"
 	"path/filepath"
@@ -17,24 +22,33 @@ import (
 	"me.wsen.scrcpy-tsnet/pve/tsadapter"
 )
 
+type pooledBackendEntry struct {
+	backend  Backend
+	lastUsed time.Time
+}
+
 // Manager serves the /_bridge/vault/* HTTP endpoints for OmniDesk's VaultPilot workspace.
 type Manager struct {
 	tsDialer tsadapter.Dialer
 	logger   *applog.Logger
 	mux      *http.ServeMux
 
-	mu      sync.RWMutex
-	mounts  map[string]MountSpec
-	hlsDirs map[string]string // sessionID -> local temp HLS directory
+	mu             sync.RWMutex
+	mounts         map[string]MountSpec
+	hlsDirs        map[string]string // sessionID -> local temp HLS directory
+	httpTransports map[string]*http.Transport
+	idlePool       map[string][]pooledBackendEntry
 }
 
 // NewManager creates a VaultPilot HTTP handler sharing OmniDesk's Tailscale dialer and logger.
 func NewManager(tsDialer tsadapter.Dialer, logger *applog.Logger) *Manager {
 	m := &Manager{
-		tsDialer: tsDialer,
-		logger:   logger,
-		mounts:   make(map[string]MountSpec),
-		hlsDirs:  make(map[string]string),
+		tsDialer:       tsDialer,
+		logger:         logger,
+		mounts:         make(map[string]MountSpec),
+		hlsDirs:        make(map[string]string),
+		httpTransports: make(map[string]*http.Transport),
+		idlePool:       make(map[string][]pooledBackendEntry),
 	}
 	mux := http.NewServeMux()
 	mux.HandleFunc("/mounts/sync", m.handleMountsSync)
@@ -64,38 +78,151 @@ func (m *Manager) Stop() {
 	m.mu.Lock()
 	m.mounts = make(map[string]MountSpec)
 	m.hlsDirs = make(map[string]string)
+	oldTr := m.httpTransports
+	m.httpTransports = make(map[string]*http.Transport)
+	oldPool := m.idlePool
+	m.idlePool = make(map[string][]pooledBackendEntry)
 	m.mu.Unlock()
+
+	for _, tr := range oldTr {
+		tr.CloseIdleConnections()
+	}
+	for _, list := range oldPool {
+		for _, e := range list {
+			_ = e.backend.Close()
+		}
+	}
 }
 
-func (m *Manager) openBackend(spec MountSpec) (Backend, error) {
+func sourcePoolKey(src SourceConfig) string {
+	h := sha256.New()
+	_, _ = fmt.Fprintf(h, "%s\x00%s\x00%s\x00%s\x00%d\x00%s\x00%s\x00%s\x00%s\x00%s\x00%s\x00%v",
+		src.Protocol, src.Transport, src.URL, src.Host, src.Port,
+		src.Username, src.Password, src.PrivateKey, src.Share, src.Domain, src.BasePath, src.AllowInsecureTLS)
+	return hex.EncodeToString(h.Sum(nil))
+}
+
+func (m *Manager) sharedHTTPTransport(src SourceConfig) *http.Transport {
+	key := fmt.Sprintf("%s|%s|%v", src.Protocol, src.Transport, src.AllowInsecureTLS)
+	m.mu.RLock()
+	if tr, ok := m.httpTransports[key]; ok {
+		m.mu.RUnlock()
+		return tr
+	}
+	m.mu.RUnlock()
+
+	tr := &http.Transport{
+		DialContext: func(ctx context.Context, network, addr string) (net.Conn, error) {
+			conn, _, err := dialWithTransport(ctx, m.tsDialer, addr, src.Transport)
+			return conn, err
+		},
+		TLSClientConfig: &tls.Config{
+			InsecureSkipVerify: src.AllowInsecureTLS,
+			MinVersion:         tls.VersionTLS12,
+		},
+		MaxIdleConns:          32,
+		MaxIdleConnsPerHost:   12,
+		IdleConnTimeout:       60 * time.Second,
+		ResponseHeaderTimeout: 25 * time.Second,
+	}
+
+	m.mu.Lock()
+	if existing, ok := m.httpTransports[key]; ok {
+		m.mu.Unlock()
+		tr.CloseIdleConnections()
+		return existing
+	}
+	m.httpTransports[key] = tr
+	m.mu.Unlock()
+	return tr
+}
+
+// acquireBackend returns a ready Backend and a release callback that pools reusable
+// SFTP/SMB connections (up to 4 idle per source with 60s TTL) or closes on error.
+func (m *Manager) acquireBackend(spec MountSpec, poolable bool) (Backend, func(healthy bool), error) {
 	var base Backend
 	var err error
-	switch spec.Source.Protocol {
-	case ProtoWebDAV:
-		base, err = newWebDAVBackend(spec.Source, m.tsDialer)
-	case ProtoSFTP:
-		base, err = newSFTPBackend(spec.Source, m.tsDialer)
-	case ProtoSMB:
-		base, err = newSMBBackend(spec.Source, m.tsDialer)
-	case ProtoFTP:
-		base, err = newFTPBackend(spec.Source, m.tsDialer)
-	case ProtoS3:
-		base, err = newS3Backend(spec.Source, m.tsDialer)
-	default:
-		return nil, fmt.Errorf("不支持的存储协议: %s", spec.Source.Protocol)
+	key := sourcePoolKey(spec.Source)
+	fromPool := false
+
+	if poolable && (spec.Source.Protocol == ProtoSFTP || spec.Source.Protocol == ProtoSMB) {
+		m.mu.Lock()
+		if list := m.idlePool[key]; len(list) > 0 {
+			now := time.Now()
+			for len(list) > 0 {
+				entry := list[len(list)-1]
+				list = list[:len(list)-1]
+				if now.Sub(entry.lastUsed) <= 60*time.Second {
+					base = entry.backend
+					fromPool = true
+					break
+				}
+				_ = entry.backend.Close()
+			}
+			m.idlePool[key] = list
+		}
+		m.mu.Unlock()
 	}
-	if err != nil {
-		return nil, err
+
+	if base == nil {
+		switch spec.Source.Protocol {
+		case ProtoWebDAV:
+			if poolable {
+				base, err = newWebDAVBackendWithTransport(spec.Source, m.tsDialer, m.sharedHTTPTransport(spec.Source))
+			} else {
+				base, err = newWebDAVBackend(spec.Source, m.tsDialer)
+			}
+		case ProtoSFTP:
+			base, err = newSFTPBackend(spec.Source, m.tsDialer)
+		case ProtoSMB:
+			base, err = newSMBBackend(spec.Source, m.tsDialer)
+		case ProtoFTP:
+			base, err = newFTPBackend(spec.Source, m.tsDialer)
+		case ProtoS3:
+			if poolable {
+				base, err = newS3BackendWithTransport(spec.Source, m.tsDialer, m.sharedHTTPTransport(spec.Source))
+			} else {
+				base, err = newS3Backend(spec.Source, m.tsDialer)
+			}
+		default:
+			return nil, func(bool) {}, fmt.Errorf("不支持的存储协议: %s", spec.Source.Protocol)
+		}
+		if err != nil {
+			return nil, func(bool) {}, err
+		}
 	}
+
+	releaseBase := func(healthy bool) {
+		if !healthy || !poolable || (spec.Source.Protocol != ProtoSFTP && spec.Source.Protocol != ProtoSMB) {
+			_ = base.Close()
+			return
+		}
+		m.mu.Lock()
+		list := m.idlePool[key]
+		if len(list) < 4 {
+			m.idlePool[key] = append(list, pooledBackendEntry{backend: base, lastUsed: time.Now()})
+			m.mu.Unlock()
+			return
+		}
+		m.mu.Unlock()
+		_ = base.Close()
+	}
+	_ = fromPool
+
 	if spec.Crypt != nil {
 		cb, cErr := NewCryptBackend(base, *spec.Crypt)
 		if cErr != nil {
-			_ = base.Close()
-			return nil, fmt.Errorf("初始化 Rclone Crypt 失败: %w", cErr)
+			releaseBase(false)
+			return nil, func(bool) {}, fmt.Errorf("初始化 Rclone Crypt 失败: %w", cErr)
 		}
-		return cb, nil
+		return cb, releaseBase, nil
 	}
-	return base, nil
+	return base, releaseBase, nil
+}
+
+func (m *Manager) openBackend(spec MountSpec) (Backend, error) {
+	b, _, err := m.acquireBackend(spec, false)
+	return b, err
 }
 
 func (m *Manager) resolveMount(mountID string, inline *MountSpec) (MountSpec, error) {
@@ -173,16 +300,18 @@ func (m *Manager) handleList(w http.ResponseWriter, r *http.Request) {
 		writeVaultJSON(w, http.StatusNotFound, map[string]any{"error": err.Error()})
 		return
 	}
-	backend, err := m.openBackend(spec)
+	backend, release, err := m.acquireBackend(spec, true)
 	if err != nil {
 		writeVaultJSON(w, http.StatusBadRequest, map[string]any{"error": err.Error()})
 		return
 	}
-	defer backend.Close()
+	healthy := true
+	defer func() { release(healthy) }()
 
 	cleanPath := cleanVirtualPath(req.Path)
 	entries, err := backend.List(r.Context(), cleanPath)
 	if err != nil {
+		healthy = false
 		writeVaultJSON(w, http.StatusBadGateway, map[string]any{"error": err.Error()})
 		return
 	}
@@ -206,12 +335,13 @@ func (m *Manager) handleStream(w http.ResponseWriter, r *http.Request) {
 		writeVaultJSON(w, http.StatusNotFound, map[string]any{"error": err.Error()})
 		return
 	}
-	backend, err := m.openBackend(spec)
+	backend, release, err := m.acquireBackend(spec, true)
 	if err != nil {
 		writeVaultJSON(w, http.StatusBadRequest, map[string]any{"error": err.Error()})
 		return
 	}
-	defer backend.Close()
+	healthy := true
+	defer func() { release(healthy) }()
 
 	var rs io.ReadSeekCloser
 	var entry FileEntry
@@ -228,6 +358,7 @@ func (m *Manager) handleStream(w http.ResponseWriter, r *http.Request) {
 		}
 	}
 	if err != nil {
+		healthy = false
 		writeVaultJSON(w, http.StatusBadGateway, map[string]any{"error": err.Error()})
 		return
 	}

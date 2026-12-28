@@ -50,7 +50,7 @@ final class WebSocketSelfSignedBridge: NSObject, WKScriptMessageHandler {
     }
 
     /// Separate non-isolated delegate proxy so URLSessionDelegate methods satisfy Swift concurrency cleanly.
-    private final class SessionDelegateProxy: NSObject, URLSessionWebSocketDelegate, URLSessionTaskDelegate {
+    private final class SessionDelegateProxy: NSObject, URLSessionWebSocketDelegate, URLSessionTaskDelegate, @unchecked Sendable {
         weak var owner: WebSocketSelfSignedBridge?
         var allowSelfSignedCert: Bool
 
@@ -63,7 +63,7 @@ final class WebSocketSelfSignedBridge: NSObject, WKScriptMessageHandler {
         func urlSession(
             _ session: URLSession,
             didReceive challenge: URLAuthenticationChallenge,
-            completionHandler: @escaping (URLSession.AuthChallengeDisposition, URLCredential?) -> Void
+            completionHandler: @escaping @Sendable (URLSession.AuthChallengeDisposition, URLCredential?) -> Void
         ) {
             if challenge.protectionSpace.authenticationMethod == NSURLAuthenticationMethodServerTrust,
                allowSelfSignedCert,
@@ -296,11 +296,12 @@ final class WebSocketSelfSignedBridge: NSObject, WKScriptMessageHandler {
 
     private func receiveNextMessage(for entry: BridgedSocket) {
         let socketId = entry.id
+        let expectedTaskId = entry.task.taskIdentifier
         entry.task.receive { [weak self] result in
             Task { @MainActor [weak self] in
                 guard let self = self,
                       let liveEntry = self.socketsById[socketId],
-                      liveEntry === entry else {
+                      liveEntry.task.taskIdentifier == expectedTaskId else {
                     return
                 }
                 switch result {

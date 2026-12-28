@@ -245,9 +245,7 @@ class SessionNetworking {
         }
 
         // Track the forward
-        lock.lock()
-        activeSessionForwards[sessionId] = (host: remoteHost, port: remotePort, localPort: localPort)
-        lock.unlock()
+        recordActiveSessionForward(sessionId: sessionId, host: remoteHost, port: remotePort, localPort: localPort)
 
         print("[SessionNetworking] Started port forwarding: \(remoteHost):\(remotePort) -> 127.0.0.1:\(localPort)")
         statusUpdateCallback?("Connected via Tailscale")
@@ -260,6 +258,12 @@ class SessionNetworking {
             originalPort: String(remotePort),
             localForwardPort: localPort
         )
+    }
+
+    private func recordActiveSessionForward(sessionId: String, host: String, port: Int, localPort: Int) {
+        lock.lock()
+        activeSessionForwards[sessionId] = (host: host, port: port, localPort: localPort)
+        lock.unlock()
     }
     
     /// Wait for Tailscale connection to be established (must actually reach Running state)

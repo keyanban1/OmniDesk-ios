@@ -316,7 +316,7 @@ class AppSchemeManagerV2: ObservableObject {
     
     /// 将 URL 参数应用到已有会话配置中
     private func applyURLParametersToSession(baseSession: ScrcpySessionModel, url: URL) -> ScrcpySessionModel {
-        var session = baseSession
+        let session = baseSession
         
         // 更新会话名称以表明这是通过 URL scheme 启动的
         session.sessionName = "\(baseSession.sessionName) (URL Override)"
@@ -472,7 +472,7 @@ class AppSchemeManagerV2: ObservableObject {
     
     /// 解析 URL 为会话模型
     private func parseURLToSession(url: URL, host: String, port: String) -> ScrcpySessionModel {
-        var session = ScrcpySessionModel()
+        let session = ScrcpySessionModel()
         session.host = host
         session.port = port
         session.sessionName = "URL Scheme - \(host)"

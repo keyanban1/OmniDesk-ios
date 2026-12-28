@@ -191,7 +191,7 @@ struct VaultTransfersView: View {
             }
 
             if item.state == .running {
-                if item.totalBytes > 0 && item.direction == .download {
+                if item.totalBytes > 0 {
                     ProgressView(value: item.progress).tint(.accentColor)
                 } else {
                     ProgressView()

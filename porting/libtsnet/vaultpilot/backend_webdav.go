@@ -21,14 +21,19 @@ import (
 )
 
 type webdavBackend struct {
-	cfg       SourceConfig
-	baseURL   *url.URL
-	client    *http.Client
-	routeMu   sync.Mutex
-	lastRoute string
+	cfg           SourceConfig
+	baseURL       *url.URL
+	client        *http.Client
+	sharedClient  bool
+	routeMu       sync.Mutex
+	lastRoute     string
 }
 
 func newWebDAVBackend(cfg SourceConfig, tsDialer tsadapter.Dialer) (*webdavBackend, error) {
+	return newWebDAVBackendWithTransport(cfg, tsDialer, nil)
+}
+
+func newWebDAVBackendWithTransport(cfg SourceConfig, tsDialer tsadapter.Dialer, sharedTr *http.Transport) (*webdavBackend, error) {
 	rawURL := strings.TrimSpace(cfg.URL)
 	if rawURL == "" {
 		return nil, errors.New("WebDAV URL 不能为空")
@@ -44,27 +49,31 @@ func newWebDAVBackend(cfg SourceConfig, tsDialer tsadapter.Dialer) (*webdavBacke
 		u.Path = "/"
 	}
 	b := &webdavBackend{
-		cfg:     cfg,
-		baseURL: u,
+		cfg:          cfg,
+		baseURL:      u,
+		sharedClient: sharedTr != nil,
 	}
-	tr := &http.Transport{
-		DialContext: func(ctx context.Context, network, addr string) (net.Conn, error) {
-			conn, route, dErr := dialWithTransport(ctx, tsDialer, addr, cfg.Transport)
-			if dErr == nil {
-				b.routeMu.Lock()
-				b.lastRoute = route
-				b.routeMu.Unlock()
-			}
-			return conn, dErr
-		},
-		TLSClientConfig: &tls.Config{
-			InsecureSkipVerify: cfg.AllowInsecureTLS,
-			MinVersion:         tls.VersionTLS12,
-		},
-		MaxIdleConns:          16,
-		MaxIdleConnsPerHost:   8,
-		IdleConnTimeout:       45 * time.Second,
-		ResponseHeaderTimeout: 25 * time.Second,
+	tr := sharedTr
+	if tr == nil {
+		tr = &http.Transport{
+			DialContext: func(ctx context.Context, network, addr string) (net.Conn, error) {
+				conn, route, dErr := dialWithTransport(ctx, tsDialer, addr, cfg.Transport)
+				if dErr == nil {
+					b.routeMu.Lock()
+					b.lastRoute = route
+					b.routeMu.Unlock()
+				}
+				return conn, dErr
+			},
+			TLSClientConfig: &tls.Config{
+				InsecureSkipVerify: cfg.AllowInsecureTLS,
+				MinVersion:         tls.VersionTLS12,
+			},
+			MaxIdleConns:          24,
+			MaxIdleConnsPerHost:   12,
+			IdleConnTimeout:       60 * time.Second,
+			ResponseHeaderTimeout: 25 * time.Second,
+		}
 	}
 	b.client = &http.Client{Transport: tr}
 	return b, nil
@@ -392,7 +401,9 @@ func (b *webdavBackend) Delete(ctx context.Context, targetPath string, isDir boo
 }
 
 func (b *webdavBackend) Close() error {
-	b.client.CloseIdleConnections()
+	if !b.sharedClient {
+		b.client.CloseIdleConnections()
+	}
 	return nil
 }
 

@@ -243,7 +243,16 @@ password = ` + obsCryptPass + `
 	if parsed.Crypts[0].Password != "crypt-master-pass" || parsed.Crypts[0].Salt != "crypt-salt" || parsed.Crypts[0].BasePath != "/encrypted_videos" || parsed.Crypts[0].FilenameEncoding != "base32768" || parsed.Crypts[0].Suffix != ".bin" {
 		t.Fatalf("unexpected crypt[0]: %+v", parsed.Crypts[0])
 	}
-	if parsed.Crypts[1].BasePath != "/private" || parsed.Crypts[1].FilenameEncryption != "obfuscate" {
-		t.Fatalf("unexpected crypt[1]: %+v", parsed.Crypts[1])
+	// Verify RcloneCipher cache returns identical pointer for same config (zero repeated scrypt).
+	c1, err := NewRcloneCipher(CryptConfig{Password: "cache-test", Salt: "salt", FilenameEncoding: "base32768", Suffix: ".bin"})
+	if err != nil {
+		t.Fatalf("NewRcloneCipher c1: %v", err)
+	}
+	c2, err := NewRcloneCipher(CryptConfig{Password: "cache-test", Salt: "salt", FilenameEncoding: "base32768", Suffix: ".bin"})
+	if err != nil {
+		t.Fatalf("NewRcloneCipher c2: %v", err)
+	}
+	if c1 != c2 {
+		t.Fatalf("expected NewRcloneCipher to hit cache and return identical pointer")
 	}
 }

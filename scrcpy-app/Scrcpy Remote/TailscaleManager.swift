@@ -693,7 +693,7 @@ class TailscaleManager {
                 } else if status == -1 {
                     return nil
                 }
-                Thread.sleep(forTimeInterval: 0.5)
+                try? await Task.sleep(nanoseconds: 500_000_000)
             }
 
             guard self.getConnectionStatus() == 1 && self.isStarted() else {
@@ -706,14 +706,18 @@ class TailscaleManager {
                 return nil
             }
 
-            self.stateLock.lock()
-            self.socks5ProxyActiveCount += 1
-            self.stateLock.unlock()
+            self.incrementSocks5ProxyActiveCount()
             self.extendConnectionKeepAlive()
             self.refreshCachedStatusFromGo()
             print("[TailscaleManager] Loopback SOCKS5 proxy ready on 127.0.0.1:\(port)")
             return port
         }.value
+    }
+
+    private func incrementSocks5ProxyActiveCount() {
+        stateLock.lock()
+        socks5ProxyActiveCount += 1
+        stateLock.unlock()
     }
 
     /// Releases a SOCKS5 proxy lease; stops the loopback listener when no browser session uses it.

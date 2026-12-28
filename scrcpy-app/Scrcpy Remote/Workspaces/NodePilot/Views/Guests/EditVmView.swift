@@ -1104,7 +1104,7 @@ struct EditVmView: View {
     private func saveSystemConfig() async {
         busy = true
         defer { busy = false }
-        var params: [String: String] = [
+        let params: [String: String] = [
             "vga": draftVga,
             "bios": draftBios,
             "scsihw": draftScsiHw,

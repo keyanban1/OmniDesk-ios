@@ -51,6 +51,7 @@ struct OmniDeskApp: App {
         DebugHarnessServer.shared.start()
         #endif
         BackgroundKeepAliveManager.shared.setup()
+        OmniDeskCacheManager.cleanupStaleTempCachesOnLaunch()
 
         let skipSplash = UserDefaults.standard.bool(forKey: "omnidesk.host.skip_launch_splash")
         _showLaunchSplash = State(initialValue: !skipSplash)

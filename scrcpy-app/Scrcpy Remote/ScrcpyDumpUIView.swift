@@ -203,16 +203,22 @@ class PassThroughView: UIView {
         headerView.backgroundColor = .clear
         addSubview(headerView)
 
-        // Refresh button with icon
-        let refreshConfig = UIImage.SymbolConfiguration(pointSize: 12, weight: .medium)
-        let refreshIcon = UIImage(systemName: "arrow.clockwise", withConfiguration: refreshConfig)
-        refreshButton.setImage(refreshIcon, for: .normal)
-        refreshButton.setTitle(" " + NSLocalizedString("Refresh", comment: ""), for: .normal)
-        refreshButton.setTitleColor(.white, for: .normal)
-        refreshButton.tintColor = .white
+        // Refresh button with icon (iOS 15+ UIButton.Configuration avoids deprecated titleEdgeInsets)
+        var btnConfig = UIButton.Configuration.plain()
+        let refreshIconConfig = UIImage.SymbolConfiguration(pointSize: 12, weight: .medium)
+        btnConfig.image = UIImage(systemName: "arrow.clockwise", withConfiguration: refreshIconConfig)
+        btnConfig.imagePadding = 6
+        btnConfig.baseForegroundColor = .white
+        btnConfig.title = NSLocalizedString("Refresh", comment: "")
+        btnConfig.titleTextAttributesTransformer = UIConfigurationTextAttributesTransformer { incoming in
+            var outgoing = incoming
+            outgoing.font = UIFont.systemFont(ofSize: 14, weight: .medium)
+            return outgoing
+        }
+        btnConfig.contentInsets = .zero
+        refreshButton.configuration = btnConfig
         refreshButton.backgroundColor = .systemBlue
         refreshButton.layer.cornerRadius = 18
-        refreshButton.titleLabel?.font = .systemFont(ofSize: 14, weight: .medium)
         refreshButton.addTarget(self, action: #selector(refreshTapped), for: .touchUpInside)
         headerView.addSubview(refreshButton)
 
@@ -535,9 +541,11 @@ class PassThroughView: UIView {
         if loading {
             // Show loading indicator inside button with shorter text
             loadingIndicator.startAnimating()
-            refreshButton.setImage(nil, for: .normal)
-            refreshButton.setTitle(message ?? NSLocalizedString("Dumping...", comment: ""), for: .normal)
-            refreshButton.titleEdgeInsets = UIEdgeInsets(top: 0, left: 24, bottom: 0, right: 0)
+            var btnConfig = refreshButton.configuration ?? UIButton.Configuration.plain()
+            btnConfig.image = nil
+            btnConfig.title = message ?? NSLocalizedString("Dumping...", comment: "")
+            btnConfig.contentInsets = NSDirectionalEdgeInsets(top: 0, leading: 24, bottom: 0, trailing: 0)
+            refreshButton.configuration = btnConfig
             // Use darker blue for disabled state instead of gray
             refreshButton.backgroundColor = UIColor.systemBlue.withAlphaComponent(0.5)
             refreshButton.isEnabled = false
@@ -547,11 +555,12 @@ class PassThroughView: UIView {
         } else {
             loadingIndicator.stopAnimating()
             // Restore refresh icon
-            let refreshConfig = UIImage.SymbolConfiguration(pointSize: 12, weight: .medium)
-            let refreshIcon = UIImage(systemName: "arrow.clockwise", withConfiguration: refreshConfig)
-            refreshButton.setImage(refreshIcon, for: .normal)
-            refreshButton.setTitle(" " + NSLocalizedString("Refresh", comment: ""), for: .normal)
-            refreshButton.titleEdgeInsets = .zero
+            let refreshIconConfig = UIImage.SymbolConfiguration(pointSize: 12, weight: .medium)
+            var btnConfig = refreshButton.configuration ?? UIButton.Configuration.plain()
+            btnConfig.image = UIImage(systemName: "arrow.clockwise", withConfiguration: refreshIconConfig)
+            btnConfig.title = NSLocalizedString("Refresh", comment: "")
+            btnConfig.contentInsets = .zero
+            refreshButton.configuration = btnConfig
             refreshButton.backgroundColor = .systemBlue
             refreshButton.isEnabled = true
         }
