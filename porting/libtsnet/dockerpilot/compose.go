@@ -324,7 +324,8 @@ func (m *Manager) runSSHCommandStream(ctx context.Context, tr *sessionTransport,
 	}
 
 	var emitMu sync.Mutex
-	emit := func(raw string) {
+	var lastCRTime time.Time
+	emit := func(raw string, isCR bool) {
 		if onLine == nil {
 			return
 		}
@@ -333,29 +334,39 @@ func (m *Manager) runSSHCommandStream(ctx context.Context, tr *sessionTransport,
 			return
 		}
 		emitMu.Lock()
+		if isCR {
+			now := time.Now()
+			if now.Sub(lastCRTime) < 400*time.Millisecond {
+				emitMu.Unlock()
+				return
+			}
+			lastCRTime = now
+		}
 		onLine(clean)
 		emitMu.Unlock()
 	}
 
 	scanPipe := func(r io.Reader) {
-		scanner := bufio.NewScanner(r)
-		scanner.Buffer(make([]byte, 0, 32*1024), 256*1024)
-		scanner.Split(func(data []byte, atEOF bool) (advance int, token []byte, err error) {
-			if atEOF && len(data) == 0 {
-				return 0, nil, nil
-			}
-			for i, b := range data {
-				if b == '\n' || b == '\r' {
-					return i + 1, data[:i], nil
+		br := bufio.NewReaderSize(r, 32*1024)
+		var lineBuf []byte
+		for {
+			b, rErr := br.ReadByte()
+			if rErr != nil {
+				if len(lineBuf) > 0 {
+					emit(string(lineBuf), false)
 				}
+				return
 			}
-			if atEOF {
-				return len(data), data, nil
+			if b == '\n' || b == '\r' {
+				if len(lineBuf) > 0 {
+					emit(string(lineBuf), b == '\r')
+					lineBuf = lineBuf[:0]
+				}
+				continue
 			}
-			return 0, nil, nil
-		})
-		for scanner.Scan() {
-			emit(scanner.Text())
+			if len(lineBuf) < 64*1024 {
+				lineBuf = append(lineBuf, b)
+			}
 		}
 	}
 

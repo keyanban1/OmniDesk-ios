@@ -300,14 +300,35 @@ func (m *Manager) Overview(ctx context.Context) (OverviewResponse, error) {
 		return OverviewResponse{}, err
 	}
 
-	info, err := m.fetchInfo(ctx, tr)
-	if err != nil {
-		m.markResult(err)
-		return OverviewResponse{}, err
+	var (
+		info       dockerInfoRaw
+		infoErr    error
+		ver        dockerVersionRaw
+		containers []ContainerSummary
+		contErr    error
+		wg         sync.WaitGroup
+	)
+	wg.Add(3)
+	go func() {
+		defer wg.Done()
+		info, infoErr = m.fetchInfo(ctx, tr)
+	}()
+	go func() {
+		defer wg.Done()
+		ver, _ = m.fetchVersion(ctx, tr)
+	}()
+	go func() {
+		defer wg.Done()
+		containers, contErr = m.listContainersWithTransport(ctx, tr)
+	}()
+	wg.Wait()
+
+	if infoErr != nil {
+		m.markResult(infoErr)
+		return OverviewResponse{}, infoErr
 	}
-	ver, _ := m.fetchVersion(ctx, tr)
-	containers, err := m.listContainersWithTransport(ctx, tr)
-	if err != nil {
+	if contErr != nil {
+		err = contErr
 		m.markResult(err)
 		return OverviewResponse{}, err
 	}
@@ -2211,7 +2232,7 @@ func (m *Manager) ServeHTTP(w http.ResponseWriter, r *http.Request) {
 			return
 		}
 		res, err := m.SaveAndApplyComposeFile(r.Context(), body)
-		if err != nil {
+		if err != nil && !res.Saved {
 			writeJSON(w, http.StatusBadGateway, map[string]any{"error": err.Error(), "output": res.Output, "saved": res.Saved, "validated": res.Validated})
 			return
 		}

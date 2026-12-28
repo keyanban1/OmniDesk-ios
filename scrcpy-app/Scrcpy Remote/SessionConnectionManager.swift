@@ -516,7 +516,8 @@ typealias ActionConfirmationCallback = (ScrcpyAction, @escaping () -> Void) -> V
             return
         }
 
-        let duration = AppSettings().backgroundActiveDuration
+        let rawDuration = UserDefaults.standard.string(forKey: "settings.background_active_duration") ?? BackgroundActiveDuration.oneMinute.rawValue
+        let duration = BackgroundActiveDuration(rawValue: rawDuration) ?? .oneMinute
         guard let timeInterval = duration.seconds else {
             print("后台保持连接设置为永久，不启动断开计时器")
             return

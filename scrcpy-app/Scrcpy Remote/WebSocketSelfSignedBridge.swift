@@ -111,6 +111,7 @@ final class WebSocketSelfSignedBridge: NSObject, WKScriptMessageHandler {
     private var delegateProxy: SessionDelegateProxy? = nil
     private var socketsById: [String: BridgedSocket] = [:]
     private var socketIdByTaskId: [Int: String] = [:]
+    private var sessionGeneration: UInt64 = 0
 
     func updateRoute(useTailscale: Bool, socks5Port: Int, allowSelfSignedCert: Bool) {
         let changed = (self.useTailscale != useTailscale)
@@ -127,7 +128,7 @@ final class WebSocketSelfSignedBridge: NSObject, WKScriptMessageHandler {
     }
 
     func closeSockets(for webView: WKWebView) {
-        let matching = socketsById.values.filter { $0.webView === webView }
+        let matching = socketsById.values.filter { $0.webView === webView || $0.webView == nil }
         for entry in matching {
             entry.didSendClose = true
             entry.task.cancel(with: .goingAway, reason: nil)
@@ -141,6 +142,7 @@ final class WebSocketSelfSignedBridge: NSObject, WKScriptMessageHandler {
     }
 
     private func invalidateSession() {
+        sessionGeneration &+= 1
         for entry in socketsById.values {
             entry.didSendClose = true
             entry.task.cancel(with: .goingAway, reason: nil)
@@ -244,10 +246,13 @@ final class WebSocketSelfSignedBridge: NSObject, WKScriptMessageHandler {
         let cookieStore = webView.configuration.websiteDataStore.httpCookieStore
         let userAgent = webView.customUserAgent
         let originHeader = Self.originString(from: frameInfo.securityOrigin)
+        let expectedGen = sessionGeneration
 
-        cookieStore.getAllCookies { [weak self] allCookies in
-            Task { @MainActor [weak self] in
-                guard let self = self else { return }
+        cookieStore.getAllCookies { [weak self, weak webView] allCookies in
+            Task { @MainActor [weak self, weak webView] in
+                guard let self = self,
+                      self.sessionGeneration == expectedGen,
+                      let webView = webView else { return }
                 var request = URLRequest(url: url)
                 request.timeoutInterval = 20
 

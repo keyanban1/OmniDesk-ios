@@ -114,7 +114,7 @@ struct StorageContentView: View {
                     .pveCard()
                     .padding(.horizontal, 16)
                 } else {
-                    VStack(spacing: 10) {
+                    LazyVStack(spacing: 10) {
                         ForEach(filteredItems) { item in
                             contentCard(item)
                         }

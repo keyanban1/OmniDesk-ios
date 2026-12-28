@@ -232,11 +232,19 @@ final class ProxyWebStore: ObservableObject {
 
     // MARK: - Go Relay Lifecycle & Testing
 
+    private var applyRelayGeneration: UInt64 = 0
+
     @discardableResult
     func applyActiveProfileToRelay() async -> ProxyRelayState? {
+        applyRelayGeneration &+= 1
+        let gen = applyRelayGeneration
         isApplyingRelay = true
         relayError = nil
-        defer { isApplyingRelay = false }
+        defer {
+            if applyRelayGeneration == gen {
+                isApplyingRelay = false
+            }
+        }
 
         do {
             try BridgeClient.shared.ensureRunning()
@@ -251,10 +259,12 @@ final class ProxyWebStore: ObservableObject {
                 password: pwd,
                 allowInsecureTLS: profile.allowInsecureTLS
             )
+            guard applyRelayGeneration == gen else { return relayState }
             relayState = state
             relayError = state.lastError.isEmpty ? nil : state.lastError
             return state
         } catch {
+            guard applyRelayGeneration == gen else { return nil }
             relayError = error.localizedDescription
             AppLogger.shared.error("proxyweb", "Failed to configure relay: \(error.localizedDescription)")
             return nil
@@ -297,18 +307,42 @@ final class ProxyWebStore: ObservableObject {
     static func normalizeInputURL(_ raw: String) -> String? {
         let trimmed = raw.trimmingCharacters(in: .whitespacesAndNewlines)
         guard !trimmed.isEmpty else { return nil }
-        if trimmed.contains("://") {
-            return URL(string: trimmed)?.absoluteString
+
+        func makeURL(_ candidate: String) -> String? {
+            if let u = URL(string: candidate) {
+                return u.absoluteString
+            }
+            if let encoded = candidate.addingPercentEncoding(withAllowedCharacters: .urlFragmentAllowed),
+               let u = URL(string: encoded) {
+                return u.absoluteString
+            }
+            return nil
         }
-        // Heuristic: local/IP hosts default to http://, public domains default to https://
-        let hostCandidate = trimmed.split(separator: "/").first.map(String.init) ?? trimmed
-        let hostOnly = hostCandidate.split(separator: ":").first.map(String.init) ?? hostCandidate
-        let isLikelyLocalOrIP = hostOnly == "localhost"
+
+        if trimmed.contains("://") {
+            return makeURL(trimmed)
+        }
+        // Heuristic: local/IPv4/IPv6 hosts default to http://, public domains default to https://
+        let authority = trimmed.split(separator: "/", maxSplits: 1).first.map(String.init) ?? trimmed
+        let hostOnly: String
+        let isIPv6Literal: Bool
+        if authority.hasPrefix("["), let endIdx = authority.firstIndex(of: "]") {
+            hostOnly = String(authority[authority.index(after: authority.startIndex)..<endIdx])
+            isIPv6Literal = true
+        } else if authority.filter({ $0 == ":" }).count >= 2 {
+            // Bare IPv6 address without brackets (e.g. fd7a:115c:a1e0::1)
+            return makeURL("http://[\(authority)]" + String(trimmed.dropFirst(authority.count)))
+        } else {
+            hostOnly = authority.split(separator: ":").first.map(String.init) ?? authority
+            isIPv6Literal = false
+        }
+        let isLikelyLocalOrIP = isIPv6Literal
+            || hostOnly == "localhost"
             || hostOnly.hasSuffix(".local")
             || hostOnly.hasSuffix(".lan")
             || hostOnly.hasSuffix(".ts.net")
-            || hostOnly.split(separator: ".").allSatisfy({ Int($0) != nil })
+            || (!hostOnly.isEmpty && hostOnly.split(separator: ".").allSatisfy({ Int($0) != nil }))
         let scheme = isLikelyLocalOrIP ? "http" : "https"
-        return URL(string: "\(scheme)://\(trimmed)")?.absoluteString
+        return makeURL("\(scheme)://\(trimmed)")
     }
 }

@@ -257,7 +257,7 @@ struct ShellSFTPView: View {
             .fileImporter(
                 isPresented: $showUploadImporter,
                 allowedContentTypes: [.item],
-                allowsMultipleSelection: false
+                allowsMultipleSelection: true
             ) { result in
                 handleUploadSelection(result)
             }
@@ -794,34 +794,51 @@ struct ShellSFTPView: View {
         case .failure(let err):
             actionErrorText = err.localizedDescription
         case .success(let urls):
-            guard let url = urls.first else { return }
+            guard !urls.isEmpty else { return }
             Task {
                 isTransferring = true
-                transferStatus = "正在上传 \(url.lastPathComponent)…"
                 defer { isTransferring = false }
 
-                let granted = url.startAccessingSecurityScopedResource()
-                defer {
+                var totalUploaded = 0
+                var totalBytes: Int64 = 0
+                var lastErr: String? = nil
+
+                for (idx, url) in urls.enumerated() {
+                    let prefix = urls.count > 1 ? "(\(idx + 1)/\(urls.count)) " : ""
+                    transferStatus = "正在上传 \(prefix)\(url.lastPathComponent)…"
+                    let granted = url.startAccessingSecurityScopedResource()
+                    do {
+                        let remotePath = joinRemotePath(base: currentPath, name: url.lastPathComponent)
+                        let res = try await store.sftpUploadFileURL(
+                            host: host,
+                            remotePath: remotePath,
+                            fileURL: url,
+                            fileName: url.lastPathComponent
+                        )
+                        totalUploaded += 1
+                        totalBytes += res.written
+                    } catch {
+                        if !isCancellation(error) {
+                            lastErr = "\(url.lastPathComponent)：\(error.localizedDescription)"
+                        }
+                    }
                     if granted { url.stopAccessingSecurityScopedResource() }
                 }
-                do {
-                    let remotePath = joinRemotePath(base: currentPath, name: url.lastPathComponent)
-                    let res = try await store.sftpUploadFileURL(
-                        host: host,
-                        remotePath: remotePath,
-                        fileURL: url,
-                        fileName: url.lastPathComponent
-                    )
-                    transferStatus = "已上传 \(url.lastPathComponent) (\(ByteCountFormatter.string(fromByteCount: res.written, countStyle: .file)))"
+
+                if totalUploaded > 0 {
+                    let sizeStr = ByteCountFormatter.string(fromByteCount: totalBytes, countStyle: .file)
+                    transferStatus = urls.count == 1
+                        ? "已上传 \(urls[0].lastPathComponent) (\(sizeStr))"
+                        : "已上传 \(totalUploaded)/\(urls.count) 个文件 (\(sizeStr))"
                     await loadDirectory(path: currentPath)
                     DispatchQueue.main.asyncAfter(deadline: .now() + 2.2) {
                         transferStatus = nil
                     }
-                } catch {
+                } else {
                     transferStatus = nil
-                    if !isCancellation(error) {
-                        actionErrorText = error.localizedDescription
-                    }
+                }
+                if let lastErr {
+                    actionErrorText = lastErr
                 }
             }
         }

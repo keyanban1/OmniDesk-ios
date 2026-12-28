@@ -263,7 +263,9 @@ struct MainContentView: View {
             WebBrowserView(sessionModel: item.sessionModel)
         }
         .onReceive(NotificationCenter.default.publisher(for: .startSchemeConnection)) { notification in
-            guard let session = notification.userInfo?["session"] as? ScrcpySessionModel else {
+            let session = AppSchemeManagerV2.shared.consumePendingSchemeSession()
+                ?? (notification.userInfo?["session"] as? ScrcpySessionModel)
+            guard let session else {
                 return
             }
             selectedTab = 0
@@ -272,6 +274,10 @@ struct MainContentView: View {
         .onAppear {
             if savedSessions.isEmpty {
                 reloadSessions()
+            }
+            if let pending = AppSchemeManagerV2.shared.consumePendingSchemeSession() {
+                selectedTab = 0
+                connectToSession(ScrcpySession(sessionModel: pending))
             }
         }
         .onReceive(NotificationCenter.default.publisher(for: Notification.Name("ScrcpySessionStoreChanged"))) { _ in

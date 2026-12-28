@@ -610,11 +610,19 @@ enum SessionDeviceType: String, Codable, CaseIterable {
 class SessionManager {
     static let shared = SessionManager()
     private let keychain = KeychainSwift()
+    private let cacheLock = NSLock()
+    private var cachedSessions: [ScrcpySessionModel]? = nil
 
     private let sessionKey = "scrcpy.sessions"
 
     private init() {
         keychain.synchronizable = true
+    }
+
+    func invalidateCache() {
+        cacheLock.lock()
+        cachedSessions = nil
+        cacheLock.unlock()
     }
 
     private enum LoadResult {
@@ -623,17 +631,31 @@ class SessionManager {
         case failed(Error)
     }
 
-    private func loadSessionsResult() -> LoadResult {
+    private func loadSessionsResult(bypassCache: Bool = false) -> LoadResult {
+        if !bypassCache {
+            cacheLock.lock()
+            let hit = cachedSessions
+            cacheLock.unlock()
+            if let hit {
+                return hit.isEmpty ? .empty : .loaded(hit)
+            }
+        }
         guard let data = keychain.getData(sessionKey) else {
             if keychain.lastResultCode != errSecSuccess && keychain.lastResultCode != errSecItemNotFound {
                 let err = NSError(domain: NSOSStatusErrorDomain, code: Int(keychain.lastResultCode))
                 print("❌ [SessionManager] Keychain read error: OSStatus \(keychain.lastResultCode)")
                 return .failed(err)
             }
+            cacheLock.lock()
+            cachedSessions = []
+            cacheLock.unlock()
             return .empty
         }
         do {
             let sessions = try JSONDecoder().decode([ScrcpySessionModel].self, from: data)
+            cacheLock.lock()
+            cachedSessions = sessions
+            cacheLock.unlock()
             return .loaded(sessions)
         } catch {
             print("❌ [SessionManager] Failed to decode sessions: \(error)")
@@ -645,6 +667,9 @@ class SessionManager {
         do {
             let data = try JSONEncoder().encode(sessions)
             keychain.set(data, forKey: sessionKey)
+            cacheLock.lock()
+            cachedSessions = sessions
+            cacheLock.unlock()
         } catch {
             print("❌ [SessionManager] Failed to encode sessions: \(error)")
         }
@@ -734,6 +759,9 @@ class SessionManager {
 
     func clearSessions() {
         keychain.delete(sessionKey)
+        cacheLock.lock()
+        cachedSessions = []
+        cacheLock.unlock()
     }
 }
 

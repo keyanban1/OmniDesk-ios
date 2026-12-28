@@ -238,6 +238,11 @@ final class ProxyBrowserEngine: NSObject, ObservableObject, WKNavigationDelegate
                     var t = el.getAttribute('type') || '';
                     if (s1) report(s1, t, 'dom');
                 }
+            } catch (e) {}
+        }
+
+        function scanPerformanceEntries() {
+            try {
                 if (window.performance && performance.getEntriesByType) {
                     var entries = performance.getEntriesByType('resource') || [];
                     for (var j = 0; j < entries.length; j++) {
@@ -252,7 +257,28 @@ final class ProxyBrowserEngine: NSObject, ObservableObject, WKNavigationDelegate
         window.__omniDeskScanMedia = function() {
             seen = Object.create(null);
             scanMediaElements(document);
+            scanPerformanceEntries();
         };
+
+        // Reset dedup cache on SPA navigation so videos on newly routed views are reported cleanly.
+        try {
+            var resetSeenForSPA = function() { seen = Object.create(null); };
+            if (window.history && history.pushState) {
+                var origPush = history.pushState;
+                history.pushState = function() {
+                    resetSeenForSPA();
+                    return origPush.apply(this, arguments);
+                };
+            }
+            if (window.history && history.replaceState) {
+                var origReplace = history.replaceState;
+                history.replaceState = function() {
+                    resetSeenForSPA();
+                    return origReplace.apply(this, arguments);
+                };
+            }
+            window.addEventListener('popstate', resetSeenForSPA);
+        } catch (e) {}
 
         // 1. Hook fetch()
         if (typeof window.fetch === 'function') {
@@ -341,6 +367,7 @@ final class ProxyBrowserEngine: NSObject, ObservableObject, WKNavigationDelegate
         // 5. MutationObserver & DOM scans
         document.addEventListener('DOMContentLoaded', function() {
             scanMediaElements(document);
+            scanPerformanceEntries();
             try {
                 if (window.MutationObserver && document.documentElement) {
                     var mo = new MutationObserver(function(mutations) {
@@ -375,7 +402,10 @@ final class ProxyBrowserEngine: NSObject, ObservableObject, WKNavigationDelegate
                 }
             } catch (e) {}
         });
-        window.addEventListener('load', function() { scanMediaElements(document); });
+        window.addEventListener('load', function() {
+            scanMediaElements(document);
+            scanPerformanceEntries();
+        });
     })();
     """
 
@@ -842,11 +872,11 @@ final class ProxyBrowserEngine: NSObject, ObservableObject, WKNavigationDelegate
     func webView(_ webView: WKWebView, didStartProvisionalNavigation navigation: WKNavigation!) {
         guard let t = tab(for: webView) else { return }
         t.lastError = nil
-        t.clearSniffedMedia()
     }
 
     func webView(_ webView: WKWebView, didCommit navigation: WKNavigation!) {
         wssBridge.closeSockets(for: webView)
+        tab(for: webView)?.clearSniffedMedia()
     }
 
     func webView(_ webView: WKWebView, didFinish navigation: WKNavigation!) {

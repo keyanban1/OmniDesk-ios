@@ -695,6 +695,15 @@ class AppSchemeManagerV2: ObservableObject {
         return newOptions
     }
     
+    /// Pending deep-link session stored when LinkDesk has not mounted yet (lazy workspace container).
+    @Published var pendingSchemeSession: ScrcpySessionModel? = nil
+
+    func consumePendingSchemeSession() -> ScrcpySessionModel? {
+        let s = pendingSchemeSession
+        pendingSchemeSession = nil
+        return s
+    }
+
     /// 启动连接
     private func startConnection(with session: ScrcpySessionModel) {
         print("🚀 [AppSchemeManagerV2] Starting connection with session: \(session.sessionName)")
@@ -707,6 +716,7 @@ class AppSchemeManagerV2: ObservableObject {
                 return
             }
 
+            self.pendingSchemeSession = session
             NotificationCenter.default.post(
                 name: Notification.Name("StartSchemeConnection"),
                 object: nil,

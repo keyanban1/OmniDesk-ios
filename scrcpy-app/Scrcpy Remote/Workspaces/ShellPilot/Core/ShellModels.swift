@@ -509,12 +509,19 @@ struct ShellSFTPFileEntry: Decodable, Identifiable, Equatable {
         return ByteCountFormatter.string(fromByteCount: size, countStyle: .file)
     }
 
+    private static let dateLock = NSLock()
+    private static let shortDateFormatter: DateFormatter = {
+        let fmt = DateFormatter()
+        fmt.dateFormat = "MM-dd HH:mm"
+        return fmt
+    }()
+
     var formattedDate: String {
         guard modTime > 0 else { return "" }
         let date = Date(timeIntervalSince1970: TimeInterval(modTime))
-        let fmt = DateFormatter()
-        fmt.dateFormat = "MM-dd HH:mm"
-        return fmt.string(from: date)
+        Self.dateLock.lock()
+        defer { Self.dateLock.unlock() }
+        return Self.shortDateFormatter.string(from: date)
     }
 
     var isLikelyTextFile: Bool {

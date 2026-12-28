@@ -385,15 +385,39 @@ struct ProxyRelayState: Codable, Equatable {
     }
 }
 
+struct ProxySiteTestResult: Codable, Equatable {
+    var site: String = ""
+    var reachable: Bool = false
+    var statusCode: Int = 0
+    var latencyMs: Int = 0
+    var error: String = ""
+
+    enum CodingKeys: String, CodingKey {
+        case site, reachable, statusCode, latencyMs, error
+    }
+
+    init() {}
+
+    init(from decoder: Decoder) throws {
+        let c = try decoder.container(keyedBy: CodingKeys.self)
+        site = try c.decodeIfPresent(String.self, forKey: .site) ?? ""
+        reachable = try c.decodeIfPresent(Bool.self, forKey: .reachable) ?? false
+        statusCode = try c.decodeIfPresent(Int.self, forKey: .statusCode) ?? 0
+        latencyMs = try c.decodeIfPresent(Int.self, forKey: .latencyMs) ?? 0
+        error = try c.decodeIfPresent(String.self, forKey: .error) ?? ""
+    }
+}
+
 struct ProxyTestResult: Codable, Equatable {
     var reachable: Bool = false
     var latencyMs: Int = 0
     var usedRoute: String = ""
     var message: String = ""
     var error: String = ""
+    var sites: [ProxySiteTestResult] = []
 
     enum CodingKeys: String, CodingKey {
-        case reachable, latencyMs, usedRoute, message, error
+        case reachable, latencyMs, usedRoute, message, error, sites
     }
 
     init() {}
@@ -405,5 +429,6 @@ struct ProxyTestResult: Codable, Equatable {
         usedRoute = try c.decodeIfPresent(String.self, forKey: .usedRoute) ?? ""
         message = try c.decodeIfPresent(String.self, forKey: .message) ?? ""
         error = try c.decodeIfPresent(String.self, forKey: .error) ?? ""
+        sites = try c.decodeIfPresent([ProxySiteTestResult].self, forKey: .sites) ?? []
     }
 }

@@ -934,15 +934,20 @@ private struct ProxySniffedMediaRow: View {
         return String(format: "%02d:%02d", m, s)
     }
 
+    private static let probeGate = ProxyProbeConcurrencyGate(limit: 3)
+
     private func runProbe(force: Bool) async {
         if !force && probeResult != nil { return }
         guard let parsedURL = URL(string: media.url) else { return }
         isProbing = true
         defer { isProbing = false }
 
+        await Self.probeGate.acquire()
+        defer { Task { await Self.probeGate.release() } }
+        if Task.isCancelled { return }
+
         do {
             try BridgeClient.shared.ensureRunning()
-            _ = await ProxyWebStore.shared.applyActiveProfileToRelay()
             let cookies = await engine.collectCookieHeader(for: parsedURL, in: tab)
             let res = try await BridgeClient.shared.probeProxyWebMedia(
                 url: media.url,
@@ -956,7 +961,7 @@ private struct ProxySniffedMediaRow: View {
                 selectedVariantURL = first.url
             }
         } catch {
-            if force {
+            if !(error is CancellationError) && (error as? URLError)?.code != .cancelled {
                 var errRes = ProxyMediaProbeResult()
                 errRes.error = error.localizedDescription
                 probeResult = errRes
@@ -982,5 +987,34 @@ private struct ProxySniffedMediaRow: View {
             allowInsecureTLS: ProxyWebStore.shared.allowSelfSignedWebCert
         )
         onDownloadStarted(qualityLabel ?? media.displayTitle)
+    }
+}
+
+private actor ProxyProbeConcurrencyGate {
+    private let limit: Int
+    private var active: Int = 0
+    private var waiters: [CheckedContinuation<Void, Never>] = []
+
+    init(limit: Int) {
+        self.limit = max(1, limit)
+    }
+
+    func acquire() async {
+        if active < limit {
+            active += 1
+            return
+        }
+        await withCheckedContinuation { cont in
+            waiters.append(cont)
+        }
+    }
+
+    func release() {
+        if !waiters.isEmpty {
+            let next = waiters.removeFirst()
+            next.resume()
+        } else {
+            active = max(0, active - 1)
+        }
     }
 }

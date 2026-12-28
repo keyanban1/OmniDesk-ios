@@ -29,12 +29,14 @@ const (
 	sshFXPMkdir    byte = 14
 	sshFXPRmdir    byte = 15
 	sshFXPRealpath byte = 16
+	sshFXPStat     byte = 17
 	sshFXPRename   byte = 18
 
 	sshFXPStatus byte = 101
 	sshFXPHandle byte = 102
 	sshFXPData   byte = 103
 	sshFXPName   byte = 104
+	sshFXPAttrs  byte = 105
 
 	sshFXOk        uint32 = 0
 	sshFXEOF       uint32 = 1
@@ -325,6 +327,29 @@ func (c *sftpClient) closeHandle(handle string) {
 	}
 }
 
+func (c *sftpClient) statTarget(remotePath string) (sftpAttrs, bool) {
+	var req bytes.Buffer
+	_ = binary.Write(&req, binary.BigEndian, c.nextID())
+	appendSFTPString(&req, remotePath)
+	if err := c.writePacket(sshFXPStat, req.Bytes()); err != nil {
+		return sftpAttrs{}, false
+	}
+	pktType, payload, err := c.readPacket()
+	if err != nil || pktType != sshFXPAttrs {
+		return sftpAttrs{}, false
+	}
+	r := bytes.NewReader(payload)
+	var reqID uint32
+	if err := binary.Read(r, binary.BigEndian, &reqID); err != nil {
+		return sftpAttrs{}, false
+	}
+	attrs, err := readSFTPAttrs(r)
+	if err != nil {
+		return sftpAttrs{}, false
+	}
+	return attrs, true
+}
+
 func (c *sftpClient) ListDir(dirPath string) (string, []SFTPFileEntry, error) {
 	resolved, err := c.Realpath(dirPath)
 	if err != nil {
@@ -421,6 +446,23 @@ func (c *sftpClient) ListDir(dirPath string) (string, []SFTPFileEntry, error) {
 		}
 	}
 
+	// Resolve symlink targets (capped at 64 per directory) so symlinked directories
+	// like /bin or /var/www/current open as folders instead of triggering file download.
+	symResolved := 0
+	for i := range entries {
+		if entries[i].IsSymlink && !entries[i].IsDir && symResolved < 64 {
+			symResolved++
+			if attrs, ok := c.statTarget(entries[i].Path); ok {
+				_, targetIsDir, _ := formatPOSIXMode(attrs.mode)
+				if targetIsDir {
+					entries[i].IsDir = true
+				} else if attrs.size > 0 {
+					entries[i].Size = attrs.size
+				}
+			}
+		}
+	}
+
 	sort.Slice(entries, func(i, j int) bool {
 		if entries[i].IsDir != entries[j].IsDir {
 			return entries[i].IsDir
@@ -511,31 +553,100 @@ func (c *sftpClient) Download(remotePath string, w io.Writer, maxBytes int64) (i
 	}
 	defer c.closeHandle(handle)
 
-	const chunkSize uint32 = 32768
-	var offset uint64
-	var total int64
+	const (
+		chunkSize     uint32 = 32768
+		pipelineDepth int    = 16
+	)
 
-	for {
+	type readReqMeta struct {
+		id     uint32
+		offset uint64
+		size   uint32
+	}
+	type readResp struct {
+		pktType byte
+		payload []byte
+	}
+
+	var nextOffset uint64
+	var total int64
+	var queue []readReqMeta
+	outOfOrder := make(map[uint32]readResp)
+
+	sendOne := func() error {
+		id := c.nextID()
 		var req bytes.Buffer
-		_ = binary.Write(&req, binary.BigEndian, c.nextID())
+		_ = binary.Write(&req, binary.BigEndian, id)
 		appendSFTPString(&req, handle)
-		_ = binary.Write(&req, binary.BigEndian, offset)
+		_ = binary.Write(&req, binary.BigEndian, nextOffset)
 		_ = binary.Write(&req, binary.BigEndian, chunkSize)
 		if err := c.writePacket(sshFXPRead, req.Bytes()); err != nil {
-			return total, err
+			return err
 		}
-		rt, rp, err := c.readPacket()
+		queue = append(queue, readReqMeta{id: id, offset: nextOffset, size: chunkSize})
+		nextOffset += uint64(chunkSize)
+		return nil
+	}
+
+	readForID := func(wantID uint32) (byte, []byte, error) {
+		if cached, ok := outOfOrder[wantID]; ok {
+			delete(outOfOrder, wantID)
+			return cached.pktType, cached.payload, nil
+		}
+		for {
+			rt, rp, err := c.readPacket()
+			if err != nil {
+				return 0, nil, err
+			}
+			if len(rp) < 4 {
+				return rt, rp, nil
+			}
+			gotID := binary.BigEndian.Uint32(rp[:4])
+			if gotID == wantID {
+				return rt, rp, nil
+			}
+			outOfOrder[gotID] = readResp{pktType: rt, payload: rp}
+		}
+	}
+
+	drainRemaining := func() {
+		for len(queue) > 0 {
+			m := queue[0]
+			queue = queue[1:]
+			_, _, _ = readForID(m.id)
+		}
+	}
+
+	for {
+		// Fill sliding window (when maxBytes is small, avoid over-issuing far past cap).
+		for len(queue) < pipelineDepth {
+			if maxBytes > 0 && int64(nextOffset) > maxBytes+int64(chunkSize) {
+				break
+			}
+			if err := sendOne(); err != nil {
+				return total, err
+			}
+		}
+		if len(queue) == 0 {
+			return total, nil
+		}
+
+		meta := queue[0]
+		queue = queue[1:]
+		rt, rp, err := readForID(meta.id)
 		if err != nil {
 			return total, err
 		}
 		if rt == sshFXPStatus {
 			code, msg := parseSFTPStatus(rp)
+			drainRemaining()
 			if code == sshFXEOF {
 				return total, nil
 			}
 			return total, errors.New(msg)
 		}
 		if rt != sshFXPData {
+			drainRemaining()
 			return total, fmt.Errorf("unexpected SFTP read response %d", rt)
 		}
 		dr := bytes.NewReader(rp)
@@ -543,20 +654,29 @@ func (c *sftpClient) Download(remotePath string, w io.Writer, maxBytes int64) (i
 		_ = binary.Read(dr, binary.BigEndian, &rid)
 		_ = binary.Read(dr, binary.BigEndian, &dataLen)
 		if dataLen == 0 {
+			drainRemaining()
 			return total, nil
 		}
 		data := make([]byte, dataLen)
 		if _, err := io.ReadFull(dr, data); err != nil {
+			drainRemaining()
 			return total, err
 		}
 		if maxBytes > 0 && total+int64(len(data)) > maxBytes {
+			drainRemaining()
 			return total, fmt.Errorf("文件大小超过在线预览上限 (%d 字节)，请使用下载功能", maxBytes)
 		}
 		if _, err := w.Write(data); err != nil {
+			drainRemaining()
 			return total, err
 		}
-		offset += uint64(len(data))
 		total += int64(len(data))
+
+		// Handle short read cleanly: drain pipelined requests past the gap and resume from exact offset.
+		if dataLen < meta.size {
+			drainRemaining()
+			nextOffset = uint64(total)
+		}
 	}
 }
 
@@ -567,9 +687,26 @@ func (c *sftpClient) Upload(remotePath string, r io.Reader) (int64, error) {
 	}
 	defer c.closeHandle(handle)
 
+	const pipelineDepth = 16
 	buf := make([]byte, 32768)
 	var offset uint64
 	var total int64
+	inFlight := 0
+
+	waitOneAck := func() error {
+		rt, rp, err := c.readPacket()
+		if err != nil {
+			return err
+		}
+		inFlight--
+		if rt == sshFXPStatus {
+			code, msg := parseSFTPStatus(rp)
+			if code != sshFXOk {
+				return errors.New(msg)
+			}
+		}
+		return nil
+	}
 
 	for {
 		n, readErr := r.Read(buf)
@@ -582,23 +719,37 @@ func (c *sftpClient) Upload(remotePath string, r io.Reader) (int64, error) {
 			if err := c.writePacket(sshFXPWrite, req.Bytes()); err != nil {
 				return total, err
 			}
-			rt, rp, err := c.readPacket()
-			if err != nil {
-				return total, err
-			}
-			if rt == sshFXPStatus {
-				code, msg := parseSFTPStatus(rp)
-				if code != sshFXOk {
-					return total, errors.New(msg)
-				}
-			}
+			inFlight++
 			offset += uint64(n)
 			total += int64(n)
+
+			if inFlight >= pipelineDepth {
+				if err := waitOneAck(); err != nil {
+					for inFlight > 0 {
+						if _, _, rErr := c.readPacket(); rErr != nil {
+							break
+						}
+						inFlight--
+					}
+					return total, err
+				}
+			}
 		}
 		if readErr == io.EOF {
+			for inFlight > 0 {
+				if err := waitOneAck(); err != nil {
+					return total, err
+				}
+			}
 			return total, nil
 		}
 		if readErr != nil {
+			for inFlight > 0 {
+				if _, _, rErr := c.readPacket(); rErr != nil {
+					break
+				}
+				inFlight--
+			}
 			return total, readErr
 		}
 	}

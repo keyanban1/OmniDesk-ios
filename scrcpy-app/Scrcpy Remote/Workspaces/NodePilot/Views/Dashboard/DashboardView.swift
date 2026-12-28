@@ -4,14 +4,6 @@ struct DashboardView: View {
     @EnvironmentObject var appState: AppState
     @Binding var selectedTab: Int
     @State private var showAddServer = false
-    @State private var totpCode = ""
-
-    private var showTotpBinding: Binding<Bool> {
-        Binding(
-            get: { appState.pendingTfaChallenge != nil },
-            set: { if !$0 { appState.pendingTfaChallenge = nil } }
-        )
-    }
 
     var body: some View {
         NavigationStack {
@@ -48,21 +40,6 @@ struct DashboardView: View {
             .sheet(isPresented: $showAddServer) {
                 ServerEditView(existing: nil)
                     .environmentObject(appState)
-            }
-            .alert("Proxmox 二步验证 (TOTP)", isPresented: showTotpBinding) {
-                TextField("6 位动态验证码", text: $totpCode)
-                    .keyboardType(.numberPad)
-                Button("取消", role: .cancel) {
-                    appState.pendingTfaChallenge = nil
-                    totpCode = ""
-                }
-                Button("验证") {
-                    let code = totpCode
-                    totpCode = ""
-                    Task { await appState.submitTotp(code: code) }
-                }
-            } message: {
-                Text("请输入 \(appState.pendingTfaUsername ?? "") 的 TOTP 验证码")
             }
         }
     }
@@ -433,27 +410,33 @@ struct NodeDetailView: View {
     @State private var pendingPowerCommand: (cmd: String, label: String)?
     @State private var alertMessage: String?
 
+    private var currentNode: PveNode {
+        appState.snapshot?.nodes.first(where: { $0.node == node.node }) ?? node
+    }
+
     private var nodeStorageTotals: (used: Int64, total: Int64, ratio: Double) {
+        let live = currentNode
         let pools = (appState.snapshot?.storages ?? []).filter {
-            $0.node == node.node && $0.active && $0.total > 0
+            $0.node == live.node && $0.active && $0.total > 0
         }
         if !pools.isEmpty {
             let u = pools.reduce(Int64(0)) { $0 + $1.used }
             let t = pools.reduce(Int64(0)) { $0 + $1.total }
             return (u, t, t > 0 ? Double(u) / Double(t) : 0)
         }
-        let u = rootfsTotal > 0 ? rootfsUsed : node.disk
-        let t = rootfsTotal > 0 ? rootfsTotal : node.maxDisk
+        let u = rootfsTotal > 0 ? rootfsUsed : live.disk
+        let t = rootfsTotal > 0 ? rootfsTotal : live.maxDisk
         return (u, t, t > 0 ? Double(u) / Double(t) : 0)
     }
 
     var body: some View {
+        let live = currentNode
         let stTotals = nodeStorageTotals
         ScrollView {
             VStack(spacing: 14) {
                 HStack(spacing: 10) {
-                    RingGaugeCard(title: "CPU", subtitle: "\(node.maxCpu) 核", ratio: node.cpu, tint: .blue)
-                    RingGaugeCard(title: "内存", subtitle: "\(Formatters.bytes(node.mem))/\(Formatters.bytes(node.maxMem))", ratio: node.memRatio, tint: .teal)
+                    RingGaugeCard(title: "CPU", subtitle: "\(live.maxCpu) 核", ratio: live.cpu, tint: .blue)
+                    RingGaugeCard(title: "内存", subtitle: "\(Formatters.bytes(live.mem))/\(Formatters.bytes(live.maxMem))", ratio: live.memRatio, tint: .teal)
                     RingGaugeCard(title: "存储", subtitle: "\(Formatters.bytes(stTotals.used))/\(Formatters.bytes(stTotals.total))", ratio: stTotals.ratio, tint: .purple)
                 }
 
@@ -520,9 +503,9 @@ struct NodeDetailView: View {
                     Text("系统信息")
                         .font(.subheadline.weight(.bold))
                         .foregroundStyle(.secondary)
-                    infoRow("运行时间", Formatters.uptime(node.uptime))
+                    infoRow("运行时间", Formatters.uptime(live.uptime))
                     Divider()
-                    infoRow("根文件系统 (/)", "\(Formatters.bytes(rootfsTotal > 0 ? rootfsUsed : node.disk)) / \(Formatters.bytes(rootfsTotal > 0 ? rootfsTotal : node.maxDisk))")
+                    infoRow("根文件系统 (/)", "\(Formatters.bytes(rootfsTotal > 0 ? rootfsUsed : live.disk)) / \(Formatters.bytes(rootfsTotal > 0 ? rootfsTotal : live.maxDisk))")
                     Divider()
                     infoRow("CPU 型号", cpuModel)
                     Divider()

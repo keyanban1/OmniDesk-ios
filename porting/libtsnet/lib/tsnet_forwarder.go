@@ -782,7 +782,12 @@ func (f *TSNetForwarder) TsnetReconnect() error {
 
 // TsnetReconnectAsync reconnects to Tailscale network asynchronously
 func (f *TSNetForwarder) TsnetReconnectAsync() {
+	if !f.connectInFlight.CompareAndSwap(false, true) {
+		log.Printf("Async reconnection already in progress; skipping duplicate request")
+		return
+	}
 	go func() {
+		defer f.connectInFlight.Store(false)
 		if err := f.TsnetReconnect(); err != nil {
 			log.Printf("Async reconnection failed: %v", err)
 		}

@@ -117,6 +117,14 @@ func (f *TSNetForwarder) dialViaTsnet(ctx context.Context, network, address stri
 	f.mutex.RLock()
 	srv := f.server
 	f.mutex.RUnlock()
+	if srv == nil && f.IsStarting() {
+		waitCtx, cancel := context.WithTimeout(ctx, 8*time.Second)
+		_ = f.WaitUntilRunning(waitCtx)
+		cancel()
+		f.mutex.RLock()
+		srv = f.server
+		f.mutex.RUnlock()
+	}
 	if srv == nil {
 		return nil, errors.New("tsnet server is not running")
 	}

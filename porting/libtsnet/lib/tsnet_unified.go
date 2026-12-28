@@ -223,21 +223,32 @@ func (f *TSNetForwarder) watchUnifiedStartup(ctx context.Context, srv *tsnet.Ser
 	}
 
 	// Continue watching until node reaches Running (e.g. after user completes Safari login) or stops.
-	ticker := time.NewTicker(1 * time.Second)
-	defer ticker.Stop()
+	// Use adaptive polling (1s initially, backing off to 5s while waiting on NeedsLogin/NeedsMachineAuth)
+	// to minimize iOS battery drain when idle on a login prompt.
+	interval := 1 * time.Second
+	timer := time.NewTimer(interval)
+	defer timer.Stop()
 	for {
 		select {
 		case <-ctx.Done():
 			return
-		case <-ticker.C:
+		case <-timer.C:
 			qCtx, qCancel := context.WithTimeout(ctx, 3*time.Second)
 			cur, qErr := lc.StatusWithoutPeers(qCtx)
 			qCancel()
-			if qErr == nil && cur != nil && cur.BackendState == "Running" {
-				f.applyUnifiedRoutePrefs(ctx, srv, acceptRoutes)
-				f.notifyUnifiedRunning(srv, hostname)
-				return
+			if qErr == nil && cur != nil {
+				if cur.BackendState == "Running" {
+					f.applyUnifiedRoutePrefs(ctx, srv, acceptRoutes)
+					f.notifyUnifiedRunning(srv, hostname)
+					return
+				}
+				if cur.BackendState == "NeedsLogin" || cur.BackendState == "NeedsMachineAuth" {
+					interval = 5 * time.Second
+				} else {
+					interval = 1 * time.Second
+				}
 			}
+			timer.Reset(interval)
 		}
 	}
 }

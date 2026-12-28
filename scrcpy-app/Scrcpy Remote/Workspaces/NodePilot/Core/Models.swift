@@ -492,10 +492,17 @@ enum Formatters {
         return "\(m)分钟"
     }
 
-    static func timestamp(_ unixSeconds: Int) -> String {
-        guard unixSeconds > 0 else { return "--" }
+    private static let timestampLock = NSLock()
+    private static let timestampFormatter: DateFormatter = {
         let df = DateFormatter()
         df.dateFormat = "MM-dd HH:mm:ss"
-        return df.string(from: Date(timeIntervalSince1970: TimeInterval(unixSeconds)))
+        return df
+    }()
+
+    static func timestamp(_ unixSeconds: Int) -> String {
+        guard unixSeconds > 0 else { return "--" }
+        timestampLock.lock()
+        defer { timestampLock.unlock() }
+        return timestampFormatter.string(from: Date(timeIntervalSince1970: TimeInterval(unixSeconds)))
     }
 }

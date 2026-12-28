@@ -955,6 +955,7 @@ struct DockerResourcesView: View {
             }
             .navigationTitle("拉取 Docker 镜像")
             .navigationBarTitleDisplayMode(.inline)
+            .interactiveDismissDisabled(isPulling)
             .toolbar {
                 ToolbarItem(placement: .topBarLeading) {
                     Button(pullSucceeded ? "完成" : "取消") { showPullSheet = false }

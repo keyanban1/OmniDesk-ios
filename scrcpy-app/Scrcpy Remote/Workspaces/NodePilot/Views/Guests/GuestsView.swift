@@ -51,7 +51,7 @@ struct GuestsView: View {
                         .frame(maxWidth: .infinity)
                         .padding(.vertical, 48)
                     } else {
-                        VStack(spacing: 10) {
+                        LazyVStack(spacing: 10) {
                             ForEach(filteredGuests) { guest in
                                 guestCard(guest)
                             }

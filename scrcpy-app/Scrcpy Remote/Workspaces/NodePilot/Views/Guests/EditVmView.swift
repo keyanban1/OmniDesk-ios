@@ -1143,8 +1143,12 @@ struct EditVmView: View {
             "onboot": onBoot ? "1" : "0",
             "protection": protectionLock ? "1" : "0"
         ]
-        if !startupOrder.trimmingCharacters(in: .whitespaces).isEmpty {
-            params["startup"] = startupOrder.trimmingCharacters(in: .whitespaces)
+        var deleteKeys: [String] = []
+        let trimmedStartup = startupOrder.trimmingCharacters(in: .whitespaces)
+        if !trimmedStartup.isEmpty {
+            params["startup"] = trimmedStartup
+        } else if rawConfig["startup"] != nil {
+            deleteKeys.append("startup")
         }
         if guest.type == .qemu {
             if !vmName.trimmingCharacters(in: .whitespaces).isEmpty {
@@ -1167,11 +1171,19 @@ struct EditVmView: View {
                 params["hostname"] = vmName.trimmingCharacters(in: .whitespaces)
             }
         }
-        if !tags.trimmingCharacters(in: .whitespaces).isEmpty {
-            params["tags"] = tags.trimmingCharacters(in: .whitespaces)
+        let trimmedTags = tags.trimmingCharacters(in: .whitespaces)
+        if !trimmedTags.isEmpty {
+            params["tags"] = trimmedTags
+        } else if rawConfig["tags"] != nil {
+            deleteKeys.append("tags")
         }
         if !descriptionText.isEmpty {
             params["description"] = descriptionText
+        } else if rawConfig["description"] != nil {
+            deleteKeys.append("description")
+        }
+        if !deleteKeys.isEmpty {
+            params["delete"] = deleteKeys.joined(separator: ",")
         }
 
         do {

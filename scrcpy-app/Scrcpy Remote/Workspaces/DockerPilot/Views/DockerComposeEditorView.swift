@@ -122,6 +122,7 @@ struct DockerComposeEditorView: View {
             .task {
                 await loadFile()
             }
+            .interactiveDismissDisabled(hasUnsavedChanges || isSaving)
             .confirmationDialog("放弃未保存的修改？", isPresented: $showDiscardConfirm, titleVisibility: .visible) {
                 Button("放弃修改并关闭", role: .destructive) { dismiss() }
                 Button("继续编辑", role: .cancel) {}
@@ -405,14 +406,16 @@ struct DockerComposeEditorView: View {
                 pullBeforeUp: pullBeforeUp,
                 removeOrphans: removeOrphans
             )
-            originalYaml = draftYaml
-            if shouldSaveEnv {
-                originalEnv = draftEnv
-                envExistsOnHost = true
+            if res.saved {
+                originalYaml = draftYaml
+                if shouldSaveEnv {
+                    originalEnv = draftEnv
+                    envExistsOnHost = true
+                }
+                validationResult = DockerComposeValidateResult()
+                validationResult?.valid = true
+                validationResult?.message = "检测通过并已备份原文件为 .bak"
             }
-            validationResult = DockerComposeValidateResult()
-            validationResult?.valid = true
-            validationResult?.message = "检测通过并已备份原文件为 .bak"
 
             saveBannerSuccess = res.ok
             saveBannerMessage = res.message

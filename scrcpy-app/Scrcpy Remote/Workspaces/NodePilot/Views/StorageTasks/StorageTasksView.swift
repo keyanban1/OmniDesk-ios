@@ -51,7 +51,7 @@ struct StorageTasksView: View {
                     .foregroundStyle(.secondary)
                     .padding(.vertical, 40)
             } else {
-                VStack(spacing: 10) {
+                LazyVStack(spacing: 10) {
                     ForEach(storages) { st in
                         NavigationLink {
                             StorageContentView(storage: st)
@@ -105,7 +105,7 @@ struct StorageTasksView: View {
                     .foregroundStyle(.secondary)
                     .padding(.vertical, 40)
             } else {
-                VStack(spacing: 8) {
+                LazyVStack(spacing: 8) {
                     ForEach(tasks) { task in
                         NavigationLink {
                             TaskLogView(node: task.node, upid: task.upid, title: "\(task.type) · \(task.node)")

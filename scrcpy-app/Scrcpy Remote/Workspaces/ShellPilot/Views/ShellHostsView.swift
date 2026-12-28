@@ -150,10 +150,15 @@ struct ShellHostsView: View {
                     if !store.hosts.isEmpty {
                         Button {
                             Task {
-                                for host in store.hosts {
-                                    let res = await store.probeHost(host)
-                                    if res.reachable && host.osVendorId.isEmpty {
-                                        await store.detectHostOS(host)
+                                let allHosts = store.hosts
+                                await withTaskGroup(of: Void.self) { group in
+                                    for host in allHosts {
+                                        group.addTask {
+                                            let res = await store.probeHost(host)
+                                            if res.reachable && host.osVendorId.isEmpty {
+                                                await store.detectHostOS(host)
+                                            }
+                                        }
                                     }
                                 }
                             }

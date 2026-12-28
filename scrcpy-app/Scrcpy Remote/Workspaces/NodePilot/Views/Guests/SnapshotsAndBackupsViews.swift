@@ -182,7 +182,10 @@ struct GuestSnapshotsSectionView: View {
         } message: {
             Text("删除后将无法恢复该快照。")
         }
-        .sheet(isPresented: Binding(get: { runningTask != nil }, set: { if !$0 { runningTask = nil } })) {
+        .sheet(
+            isPresented: Binding(get: { runningTask != nil }, set: { if !$0 { runningTask = nil } }),
+            onDismiss: { Task { await loadSnapshots() } }
+        ) {
             if let t = runningTask {
                 NavigationStack {
                     TaskLogView(node: t.node, upid: t.upid, title: t.title)
@@ -191,7 +194,6 @@ struct GuestSnapshotsSectionView: View {
                             ToolbarItem(placement: .topBarTrailing) {
                                 Button("完成") {
                                     runningTask = nil
-                                    Task { await loadSnapshots() }
                                 }
                             }
                         }
@@ -470,7 +472,10 @@ struct GuestBackupsSectionView: View {
                 Text("将永久删除 \(item.fileName)，无法恢复。")
             }
         }
-        .sheet(isPresented: Binding(get: { runningTask != nil }, set: { if !$0 { runningTask = nil } })) {
+        .sheet(
+            isPresented: Binding(get: { runningTask != nil }, set: { if !$0 { runningTask = nil } }),
+            onDismiss: { Task { await loadBackups() } }
+        ) {
             if let t = runningTask {
                 NavigationStack {
                     TaskLogView(node: t.node, upid: t.upid, title: t.title)
@@ -479,7 +484,6 @@ struct GuestBackupsSectionView: View {
                             ToolbarItem(placement: .topBarTrailing) {
                                 Button("完成") {
                                     runningTask = nil
-                                    Task { await loadBackups() }
                                 }
                             }
                         }

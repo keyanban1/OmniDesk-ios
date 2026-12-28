@@ -634,7 +634,7 @@ func (m *Manager) ServeHTTP(w http.ResponseWriter, r *http.Request) {
 		}
 		var buf bytes.Buffer
 		err := m.withSFTP(r.Context(), req.Host, func(sc *sftpClient) error {
-			_, dErr := sc.Download(req.Path, &buf, 512*1024)
+			_, dErr := sc.Download(req.Path, &buf, 2*1024*1024)
 			return dErr
 		})
 		if err != nil {

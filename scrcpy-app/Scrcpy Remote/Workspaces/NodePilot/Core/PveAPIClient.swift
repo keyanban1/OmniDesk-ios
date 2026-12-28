@@ -165,17 +165,24 @@ final class PveAPIClient {
     func fetchNodeIsos(node: String, storages: [PveStorage]) async -> [String] {
         if demoMode { return DemoClusterStore.shared.nodeIsos(node: node) }
         let isoStorages = storages.filter { $0.node == node && $0.active && $0.content.contains("iso") }
-        var results: [String] = []
-        for st in isoStorages {
-            if let arr = try? await getArray("/nodes/\(node)/storage/\(st.storage)/content?content=iso") {
-                for item in arr {
-                    if let volid = item["volid"] as? String, !volid.isEmpty {
-                        results.append(volid)
+        return await withTaskGroup(of: [String].self) { group in
+            for st in isoStorages {
+                group.addTask { [self] in
+                    guard let arr = try? await getArray("/nodes/\(node)/storage/\(st.storage)/content?content=iso") else {
+                        return []
+                    }
+                    return arr.compactMap { item -> String? in
+                        guard let volid = item["volid"] as? String, !volid.isEmpty else { return nil }
+                        return volid
                     }
                 }
             }
+            var results: [String] = []
+            for await batch in group {
+                results.append(contentsOf: batch)
+            }
+            return results.sorted()
         }
-        return results.sorted()
     }
 
     func fetchNodeBridges(node: String) async -> [String] {
@@ -569,14 +576,16 @@ final class PveAPIClient {
     func fetchGuestBackups(node: String, vmid: Int, storages: [PveStorage]) async -> [PveBackupItem] {
         if demoMode { return DemoClusterStore.shared.fetchBackups(node: node, vmid: vmid) }
         let backupStorages = storages.filter { $0.node == node && $0.active && $0.content.contains("backup") }
-        var items: [PveBackupItem] = []
-        for st in backupStorages {
-            if let arr = try? await getArray("/nodes/\(node)/storage/\(st.storage)/content?content=backup&vmid=\(vmid)") {
-                for d in arr {
-                    let volid = d["volid"] as? String ?? ""
-                    guard !volid.isEmpty else { continue }
-                    items.append(
-                        PveBackupItem(
+        return await withTaskGroup(of: [PveBackupItem].self) { group in
+            for st in backupStorages {
+                group.addTask { [self] in
+                    guard let arr = try? await getArray("/nodes/\(node)/storage/\(st.storage)/content?content=backup&vmid=\(vmid)") else {
+                        return []
+                    }
+                    return arr.compactMap { d -> PveBackupItem? in
+                        let volid = d["volid"] as? String ?? ""
+                        guard !volid.isEmpty else { return nil }
+                        return PveBackupItem(
                             volid: volid,
                             storage: st.storage,
                             size: Self.asInt64(d["size"]),
@@ -585,11 +594,15 @@ final class PveAPIClient {
                             notes: d["notes"] as? String ?? "",
                             isProtected: Self.asInt(d["protected"]) == 1
                         )
-                    )
+                    }
                 }
             }
+            var items: [PveBackupItem] = []
+            for await batch in group {
+                items.append(contentsOf: batch)
+            }
+            return items.sorted { $0.ctime > $1.ctime }
         }
-        return items.sorted { $0.ctime > $1.ctime }
     }
 
     func createBackup(

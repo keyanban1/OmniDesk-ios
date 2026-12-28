@@ -298,10 +298,45 @@ func (r *Relay) TestUpstream(ctx context.Context, cfg RelayConfig) TestResult {
 
 	start := time.Now()
 	sites := r.testSites(ctx, probeCfg)
-	latency := time.Since(start).Milliseconds()
+	wallMs := time.Since(start).Milliseconds()
+
+	// Use fastest reachable site latency so a single blocked/timed-out site doesn't inflate latency to ~8000ms.
+	anySiteOK := false
+	bestSiteMs := int64(0)
+	firstErr := ""
+	for _, s := range sites {
+		if s.Reachable {
+			anySiteOK = true
+			if s.LatencyMs > 0 && (bestSiteMs == 0 || s.LatencyMs < bestSiteMs) {
+				bestSiteMs = s.LatencyMs
+			}
+		} else if firstErr == "" && s.Error != "" {
+			firstErr = s.Error
+		}
+	}
+	latency := bestSiteMs
+	if latency <= 0 {
+		latency = wallMs
+	}
 	if latency < 1 {
 		latency = 1
 	}
+
+	// For HTTP proxies, raw TCP connect alone does not verify proxy auth/CONNECT; require at least one site probe to pass.
+	if normalized.Mode == ModeHTTP && !anySiteOK {
+		errMsg := fmt.Sprintf("HTTP 代理握手/隧道验证失败（百度%s，Google%s）", siteState(sites, "www.baidu.com"), siteState(sites, "www.google.com"))
+		if firstErr != "" {
+			errMsg += "：" + firstErr
+		}
+		return TestResult{
+			Reachable: false,
+			LatencyMs: latency,
+			UsedRoute: usedRoute,
+			Sites:     sites,
+			Error:     errMsg,
+		}
+	}
+
 	return TestResult{
 		Reachable: true,
 		LatencyMs: latency,

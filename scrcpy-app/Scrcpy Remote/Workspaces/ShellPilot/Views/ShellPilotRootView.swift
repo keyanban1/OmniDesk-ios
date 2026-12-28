@@ -34,6 +34,17 @@ struct ShellPilotRootView: View {
             ShellQuickAuthSheet(request: req)
                 .environmentObject(shellStore)
         }
+        .alert(
+            "提示",
+            isPresented: Binding(
+                get: { shellStore.errorMessage != nil },
+                set: { if !$0 { shellStore.errorMessage = nil } }
+            )
+        ) {
+            Button("好", role: .cancel) {}
+        } message: {
+            Text(shellStore.errorMessage ?? "")
+        }
         .task {
             await shellStore.bootstrapIfNeeded()
         }

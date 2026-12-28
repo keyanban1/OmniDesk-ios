@@ -45,6 +45,7 @@ final class DockerPilotStore: ObservableObject {
     private var pendingRefreshAfterTailscale: Bool = false
     private var inFlightOverviewTask: Task<Void, Never>? = nil
     private var inFlightResourcesTask: Task<Void, Never>? = nil
+    private var hostGeneration: UInt64 = 0
 
     nonisolated static func isCancellationError(_ error: Error) -> Bool {
         if error is CancellationError { return true }
@@ -276,13 +277,22 @@ final class DockerPilotStore: ObservableObject {
 
     func selectHost(id: String) async {
         guard activeHostId != id else { return }
+        hostGeneration &+= 1
+        inFlightOverviewTask?.cancel()
+        inFlightOverviewTask = nil
+        inFlightResourcesTask?.cancel()
+        inFlightResourcesTask = nil
         activeHostId = id
         persistHosts()
         hostInfo = nil
         containers = []
+        composeProjects = []
         images = []
         volumes = []
+        bindMounts = []
         networks = []
+        composeFilter = .all
+        status = DockerConnectionStatus()
         errorMessage = nil
         await connectActiveHost()
     }
@@ -689,6 +699,7 @@ final class DockerPilotStore: ObservableObject {
 
     private func performRefreshResources() async {
         guard activeHost != nil else { return }
+        let gen = hostGeneration
         isLoadingResources = true
         defer { isLoadingResources = false }
 
@@ -711,45 +722,73 @@ final class DockerPilotStore: ObservableObject {
             try BridgeClient.shared.ensureRunning()
             if !status.configured {
                 await connectActiveHost()
-                if !status.connected {
+                if !status.connected || hostGeneration != gen {
                     return
                 }
             }
         } catch {
-            if Self.isCancellationError(error) { return }
+            if Self.isCancellationError(error) || hostGeneration != gen { return }
             if !shouldSuppressTransientTailscaleError {
                 self.errorMessage = error.localizedDescription
             }
             return
         }
 
+        async let imagesResult: Result<ImagesResp, Error> = {
+            do {
+                let res: ImagesResp = try await BridgeClient.shared.requestRawJSON(method: "GET", path: "/_bridge/docker/images")
+                return .success(res)
+            } catch {
+                return .failure(error)
+            }
+        }()
+        async let volumesResult: Result<VolumesResp, Error> = {
+            do {
+                let res: VolumesResp = try await BridgeClient.shared.requestRawJSON(method: "GET", path: "/_bridge/docker/volumes")
+                return .success(res)
+            } catch {
+                return .failure(error)
+            }
+        }()
+        async let networksResult: Result<NetworksResp, Error> = {
+            do {
+                let res: NetworksResp = try await BridgeClient.shared.requestRawJSON(method: "GET", path: "/_bridge/docker/networks")
+                return .success(res)
+            } catch {
+                return .failure(error)
+            }
+        }()
+
+        let (imgRes, volRes, netRes) = await (imagesResult, volumesResult, networksResult)
+        guard hostGeneration == gen else { return }
+
         var firstError: String? = nil
 
-        do {
-            let i: ImagesResp = try await BridgeClient.shared.requestRawJSON(method: "GET", path: "/_bridge/docker/images")
+        switch imgRes {
+        case .success(let i):
             self.images = i.images
-        } catch {
+        case .failure(let error):
             if !Self.isCancellationError(error) {
                 AppLogger.shared.error("docker", "Images refresh failed: \(error.localizedDescription)")
                 firstError = firstError ?? error.localizedDescription
             }
         }
 
-        do {
-            let v: VolumesResp = try await BridgeClient.shared.requestRawJSON(method: "GET", path: "/_bridge/docker/volumes")
+        switch volRes {
+        case .success(let v):
             self.volumes = v.volumes
             self.bindMounts = v.bindMounts
-        } catch {
+        case .failure(let error):
             if !Self.isCancellationError(error) {
                 AppLogger.shared.error("docker", "Volumes refresh failed: \(error.localizedDescription)")
                 firstError = firstError ?? error.localizedDescription
             }
         }
 
-        do {
-            let n: NetworksResp = try await BridgeClient.shared.requestRawJSON(method: "GET", path: "/_bridge/docker/networks")
+        switch netRes {
+        case .success(let n):
             self.networks = n.networks
-        } catch {
+        case .failure(let error):
             if !Self.isCancellationError(error) {
                 AppLogger.shared.error("docker", "Networks refresh failed: \(error.localizedDescription)")
                 firstError = firstError ?? error.localizedDescription
@@ -1007,6 +1046,10 @@ final class DockerPilotStore: ObservableObject {
             operationLogs[idx].output = line
         } else {
             operationLogs[idx].output += "\n" + line
+        }
+        // Cap per-entry streaming log size to 64 KB so long image pulls never bloat RAM.
+        if operationLogs[idx].output.count > 65_536 {
+            operationLogs[idx].output = "…(已截断较早日志)…\n" + String(operationLogs[idx].output.suffix(50_000))
         }
     }
 

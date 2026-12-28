@@ -1636,10 +1636,16 @@ final class ShellPilotStore: ObservableObject {
                         priv = ks.privateKeyPEM
                         pass = ks.passphrase
                     }
-                case .inlineKey:
-                    authType = "private_key"
-                    priv = secretsOverride.inlinePrivateKey
-                    pass = secretsOverride.inlinePassphrase
+                    case .inlineKey:
+                        authType = "private_key"
+                        priv = secretsOverride.inlinePrivateKey
+                        pass = secretsOverride.inlinePassphrase
+                }
+                var jumpPayload: ShellHostConfigPayload? = nil
+                if let jid = host.jumpHostId,
+                   jid != host.id,
+                   let jumpProfile = hosts.first(where: { $0.id == jid }) {
+                    jumpPayload = try? buildPayload(for: jumpProfile, trustChangedHostKey: true)
                 }
                 payload = ShellHostConfigPayload(
                     id: host.id,
@@ -1655,7 +1661,7 @@ final class ShellPilotStore: ObservableObject {
                     passphrase: pass,
                     expectedFingerprint: "",
                     trustChangedHostKey: true,
-                    jumpHost: nil
+                    jumpHost: jumpPayload
                 )
             } else {
                 payload = try buildPayload(for: host, trustChangedHostKey: true)
@@ -1805,24 +1811,53 @@ final class ShellPilotStore: ObservableObject {
         return base
     }
 
+    private var activeSFTPTransfers: Int = 0
+
+    private func beginSFTPTransfer() {
+        activeSFTPTransfers += 1
+        BackgroundKeepAliveManager.shared.updateTransferActivity(shellCount: activeSFTPTransfers)
+    }
+
+    private func endSFTPTransfer() {
+        activeSFTPTransfers = max(0, activeSFTPTransfers - 1)
+        BackgroundKeepAliveManager.shared.updateTransferActivity(shellCount: activeSFTPTransfers)
+    }
+
     func sftpDownloadToTemp(host: ShellHostProfile, remotePath: String, fileName: String) async throws -> URL {
-        try BridgeClient.shared.ensureRunning()
-        let payload = try buildPayload(for: host, trustChangedHostKey: true)
-        let safeName = Self.sanitizeTempFileName(fileName)
-        let tempDir = FileManager.default.temporaryDirectory.appendingPathComponent("ShellPilotDownloads", isDirectory: true)
-        try? FileManager.default.createDirectory(at: tempDir, withIntermediateDirectories: true)
-        let dstURL = tempDir.appendingPathComponent(safeName)
-        try await BridgeClient.shared.downloadRawToFile(
-            method: "POST",
-            path: "/_bridge/shell/sftp/download",
-            body: ShellSFTPPathRequest(host: payload, path: remotePath),
-            destinationURL: dstURL,
-            timeoutSeconds: 3600
-        )
-        return dstURL
+        beginSFTPTransfer()
+        defer { endSFTPTransfer() }
+        do {
+            try BridgeClient.shared.ensureRunning()
+            let payload = try buildPayload(for: host, trustChangedHostKey: true)
+            let safeName = Self.sanitizeTempFileName(fileName)
+            let tempDir = FileManager.default.temporaryDirectory.appendingPathComponent("ShellPilotDownloads", isDirectory: true)
+            try? FileManager.default.createDirectory(at: tempDir, withIntermediateDirectories: true)
+            let dstURL = tempDir.appendingPathComponent(safeName)
+            try await BridgeClient.shared.downloadRawToFile(
+                method: "POST",
+                path: "/_bridge/shell/sftp/download",
+                body: ShellSFTPPathRequest(host: payload, path: remotePath),
+                destinationURL: dstURL,
+                timeoutSeconds: 3600
+            )
+            BackgroundKeepAliveManager.shared.notifyTransferCompleted(
+                title: "SFTP 下载完成",
+                body: "\(safeName)（\(host.displayName)）"
+            )
+            return dstURL
+        } catch {
+            BackgroundKeepAliveManager.shared.notifyTransferCompleted(
+                title: "SFTP 下载失败",
+                body: "\(fileName)：\(error.localizedDescription)",
+                isError: true
+            )
+            throw error
+        }
     }
 
     func sftpUploadFile(host: ShellHostProfile, remotePath: String, fileData: Data, fileName: String) async throws -> ShellSFTPUploadResponse {
+        beginSFTPTransfer()
+        defer { endSFTPTransfer() }
         try BridgeClient.shared.ensureRunning()
         let payload = try buildPayload(for: host, trustChangedHostKey: true)
         return try await BridgeClient.shared.uploadMultipartJSON(
@@ -1835,15 +1870,31 @@ final class ShellPilotStore: ObservableObject {
     }
 
     func sftpUploadFileURL(host: ShellHostProfile, remotePath: String, fileURL: URL, fileName: String) async throws -> ShellSFTPUploadResponse {
-        try BridgeClient.shared.ensureRunning()
-        let payload = try buildPayload(for: host, trustChangedHostKey: true)
-        return try await BridgeClient.shared.uploadMultipartFileJSON(
-            path: "/_bridge/shell/sftp/upload",
-            meta: ShellSFTPPathRequest(host: payload, path: remotePath),
-            fileURL: fileURL,
-            fileName: fileName,
-            timeoutSeconds: 3600
-        )
+        beginSFTPTransfer()
+        defer { endSFTPTransfer() }
+        do {
+            try BridgeClient.shared.ensureRunning()
+            let payload = try buildPayload(for: host, trustChangedHostKey: true)
+            let res: ShellSFTPUploadResponse = try await BridgeClient.shared.uploadMultipartFileJSON(
+                path: "/_bridge/shell/sftp/upload",
+                meta: ShellSFTPPathRequest(host: payload, path: remotePath),
+                fileURL: fileURL,
+                fileName: fileName,
+                timeoutSeconds: 3600
+            )
+            BackgroundKeepAliveManager.shared.notifyTransferCompleted(
+                title: "SFTP 上传完成",
+                body: "\(fileName)（\(host.displayName)）"
+            )
+            return res
+        } catch {
+            BackgroundKeepAliveManager.shared.notifyTransferCompleted(
+                title: "SFTP 上传失败",
+                body: "\(fileName)：\(error.localizedDescription)",
+                isError: true
+            )
+            throw error
+        }
     }
 
     // MARK: - Port Forwarding Bridge API
