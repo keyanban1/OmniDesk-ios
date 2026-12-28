@@ -16,6 +16,7 @@ import (
 	"strings"
 	"unicode"
 
+	"github.com/Max-Sum/base32768"
 	"golang.org/x/crypto/nacl/secretbox"
 	"golang.org/x/crypto/scrypt"
 )
@@ -101,7 +102,8 @@ type RcloneCipher struct {
 	nameBlock        cipher.Block
 	filenameEnc      string // "standard" | "obfuscate" | "off"
 	dirNameEnc       bool
-	filenameEncoding string // "base32" | "base64"
+	filenameEncoding string // "base32" | "base64" | "base32768"
+	suffix           string // file-only suffix appended after encryption / stripped before decryption
 }
 
 // NewRcloneCipher constructs a cipher matching rclone's [crypt] remote settings.
@@ -154,6 +156,23 @@ func NewRcloneCipher(cfg CryptConfig) (*RcloneCipher, error) {
 	}
 	if c.filenameEncoding == "" {
 		c.filenameEncoding = "base32"
+	}
+
+	rawSuffix := strings.TrimSpace(cfg.Suffix)
+	if c.filenameEnc == "off" {
+		if rawSuffix == "" {
+			c.suffix = ".bin"
+		} else if strings.EqualFold(rawSuffix, "none") {
+			c.suffix = ""
+		} else {
+			c.suffix = rawSuffix
+		}
+	} else {
+		if rawSuffix == "" || strings.EqualFold(rawSuffix, "none") {
+			c.suffix = ""
+		} else {
+			c.suffix = rawSuffix
+		}
 	}
 
 	copy(c.dataKey[:], keyBuf[0:32])
@@ -210,19 +229,21 @@ func (c *RcloneCipher) EncryptSegment(segment string, isDir bool) string {
 	if isDir && !c.dirNameEnc {
 		return segment
 	}
+	var out string
 	switch c.filenameEnc {
 	case "off":
-		if isDir {
-			return segment
-		}
-		return segment + ".bin"
+		out = segment
 	case "obfuscate":
-		return c.obfuscateSegment(segment)
+		out = c.obfuscateSegment(segment)
 	default: // "standard"
 		padded := pkcs7Pad([]byte(segment), aes.BlockSize)
 		enc := emeEncrypt(c.nameBlock, c.nameTweak[:], padded)
-		return c.encodeName(enc)
+		out = c.encodeName(enc)
 	}
+	if !isDir && c.suffix != "" {
+		out += c.suffix
+	}
+	return out
 }
 
 // DecryptSegment decrypts a single path segment. Returns (plaintext, ok).
@@ -233,19 +254,23 @@ func (c *RcloneCipher) DecryptSegment(segment string, isDir bool) (string, bool)
 	if isDir && !c.dirNameEnc {
 		return segment, true
 	}
+	work := segment
+	if !isDir && c.suffix != "" {
+		if !strings.HasSuffix(work, c.suffix) {
+			return "", false
+		}
+		work = strings.TrimSuffix(work, c.suffix)
+		if work == "" {
+			return "", false
+		}
+	}
 	switch c.filenameEnc {
 	case "off":
-		if isDir {
-			return segment, true
-		}
-		if strings.HasSuffix(segment, ".bin") {
-			return strings.TrimSuffix(segment, ".bin"), true
-		}
-		return segment, false
+		return work, true
 	case "obfuscate":
-		return c.deobfuscateSegment(segment)
+		return c.deobfuscateSegment(work)
 	default: // "standard"
-		raw, err := c.decodeName(segment)
+		raw, err := c.decodeName(work)
 		if err != nil || len(raw) == 0 || len(raw)%aes.BlockSize != 0 {
 			return "", false
 		}
@@ -277,6 +302,8 @@ func (c *RcloneCipher) encodeName(raw []byte) string {
 	switch c.filenameEncoding {
 	case "base64":
 		return base64.RawURLEncoding.EncodeToString(raw)
+	case "base32768":
+		return base32768.SafeEncoding.EncodeToString(raw)
 	default:
 		return strings.ToLower(rcloneBase32Encoding.EncodeToString(raw))
 	}
@@ -286,6 +313,8 @@ func (c *RcloneCipher) decodeName(encoded string) ([]byte, error) {
 	switch c.filenameEncoding {
 	case "base64":
 		return base64.RawURLEncoding.DecodeString(encoded)
+	case "base32768":
+		return base32768.SafeEncoding.DecodeString(encoded)
 	default:
 		return rcloneBase32Encoding.DecodeString(strings.ToUpper(encoded))
 	}

@@ -41,11 +41,18 @@ func TestRcloneCryptFilenameModes(t *testing.T) {
 		name     string
 		enc      string
 		encoding string
+		suffix   string
+		wantEnd  string
 	}{
-		{"standard-base32", "standard", "base32"},
-		{"standard-base64", "standard", "base64"},
-		{"obfuscate", "obfuscate", "base32"},
-		{"off", "off", "base32"},
+		{"standard-base32", "standard", "base32", "", ""},
+		{"standard-base64", "standard", "base64", "", ""},
+		{"standard-base32768", "standard", "base32768", "", ""},
+		{"standard-base32768-custom-suffix", "standard", "base32768", ".mp4", ".mp4"},
+		{"obfuscate", "obfuscate", "base32", "", ""},
+		{"obfuscate-custom-suffix", "obfuscate", "base32", ".enc", ".enc"},
+		{"off-default-bin", "off", "base32", "", ".bin"},
+		{"off-none-suffix", "off", "base32", "none", ""},
+		{"off-custom-suffix", "off", "base32", ".dat", ".dat"},
 	}
 
 	samples := []string{
@@ -63,6 +70,7 @@ func TestRcloneCryptFilenameModes(t *testing.T) {
 				Salt:               "vault-salt-456",
 				FilenameEncryption: tc.enc,
 				FilenameEncoding:   tc.encoding,
+				Suffix:             tc.suffix,
 			})
 			if err != nil {
 				t.Fatalf("NewRcloneCipher: %v", err)
@@ -72,9 +80,24 @@ func TestRcloneCryptFilenameModes(t *testing.T) {
 				if tc.enc != "off" && enc == name {
 					t.Fatalf("expected encrypted name to differ from plaintext %q", name)
 				}
+				if tc.wantEnd != "" && !strings.HasSuffix(enc, tc.wantEnd) {
+					t.Fatalf("expected suffix %q on %q", tc.wantEnd, enc)
+				}
+				if tc.enc == "off" && tc.suffix == "none" && enc != name {
+					t.Fatalf("expected unmodified filename when off+none, got %q", enc)
+				}
 				dec, ok := c.DecryptSegment(enc, false)
 				if !ok || dec != name {
 					t.Fatalf("roundtrip failed for %q -> %q -> %q (ok=%v)", name, enc, dec, ok)
+				}
+				// Directory segments must NOT receive file suffix.
+				dirEnc := c.EncryptSegment(name, true)
+				if tc.wantEnd != "" && strings.HasSuffix(dirEnc, tc.wantEnd) && !strings.HasSuffix(name, tc.wantEnd) {
+					t.Fatalf("directory name should not have file suffix %q: %q", tc.wantEnd, dirEnc)
+				}
+				dirDec, dirOK := c.DecryptSegment(dirEnc, true)
+				if !dirOK || dirDec != name {
+					t.Fatalf("directory roundtrip failed for %q -> %q -> %q", name, dirEnc, dirDec)
 				}
 			}
 		})
@@ -184,6 +207,8 @@ pass = ` + obsPass + `
 type = crypt
 remote = nas_dav:/encrypted_videos
 filename_encryption = standard
+filename_encoding = base32768
+suffix = .bin
 directory_name_encryption = true
 password = ` + obsCryptPass + `
 password2 = ` + obsCryptSalt + `
@@ -215,7 +240,7 @@ password = ` + obsCryptPass + `
 	if len(parsed.Crypts) != 2 {
 		t.Fatalf("expected 2 crypts, got %d: %+v", len(parsed.Crypts), parsed.Crypts)
 	}
-	if parsed.Crypts[0].Password != "crypt-master-pass" || parsed.Crypts[0].Salt != "crypt-salt" || parsed.Crypts[0].BasePath != "/encrypted_videos" {
+	if parsed.Crypts[0].Password != "crypt-master-pass" || parsed.Crypts[0].Salt != "crypt-salt" || parsed.Crypts[0].BasePath != "/encrypted_videos" || parsed.Crypts[0].FilenameEncoding != "base32768" || parsed.Crypts[0].Suffix != ".bin" {
 		t.Fatalf("unexpected crypt[0]: %+v", parsed.Crypts[0])
 	}
 	if parsed.Crypts[1].BasePath != "/private" || parsed.Crypts[1].FilenameEncryption != "obfuscate" {

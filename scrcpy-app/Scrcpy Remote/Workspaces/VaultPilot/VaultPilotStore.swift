@@ -269,7 +269,8 @@ final class VaultPilotStore: ObservableObject {
                 salt: csec.salt,
                 filenameEncryption: c.filenameEncryption.rawValue,
                 directoryNameEncryption: c.directoryNameEncryption,
-                filenameEncoding: c.filenameEncoding
+                filenameEncoding: c.filenameEncoding,
+                suffix: c.suffix
             )
         }
         return VaultGoMountPayload(source: srcPayload, crypt: cryptPayload)
@@ -349,7 +350,8 @@ final class VaultPilotStore: ObservableObject {
                     salt: csec.salt,
                     filenameEncryption: crypt.filenameEncryption.rawValue,
                     directoryNameEncryption: crypt.directoryNameEncryption,
-                    filenameEncoding: crypt.filenameEncoding
+                    filenameEncoding: crypt.filenameEncoding,
+                    suffix: crypt.suffix
                 )
             )
             let res: VaultTestResult = try await BridgeClient.shared.requestEncodableJSON(
@@ -429,7 +431,8 @@ final class VaultPilotStore: ObservableObject {
                 basePath: cr.basePath.isEmpty ? "/" : cr.basePath,
                 filenameEncryption: fnEnc,
                 directoryNameEncryption: cr.directoryNameEncryption,
-                filenameEncoding: cr.filenameEncoding.isEmpty ? "base32" : cr.filenameEncoding
+                filenameEncoding: cr.filenameEncoding.isEmpty ? "base32" : cr.filenameEncoding,
+                suffix: cr.suffix
             )
             let secrets = VaultCryptSecrets(password: cr.password, salt: cr.salt)
             crypts.insert(profile, at: 0)

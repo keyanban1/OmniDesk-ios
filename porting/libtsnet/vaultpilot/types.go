@@ -59,7 +59,8 @@ type CryptConfig struct {
 	SaltIsObscured          bool   `json:"saltIsObscured,omitempty"`          // Auto-detected if true
 	FilenameEncryption      string `json:"filenameEncryption,omitempty"`      // standard | obfuscate | off
 	DirectoryNameEncryption *bool  `json:"directoryNameEncryption,omitempty"` // default true
-	FilenameEncoding        string `json:"filenameEncoding,omitempty"`        // base32 | base64 (default base32)
+	FilenameEncoding        string `json:"filenameEncoding,omitempty"`        // base32 | base64 | base32768 (default base32)
+	Suffix                  string `json:"suffix,omitempty"`                  // Optional encrypted file suffix (off defaults to ".bin"; "none" disables; custom e.g. ".bin"/".mp4"/".enc")
 }
 
 // MountSpec combines a base storage source with an optional Rclone Crypt overlay.

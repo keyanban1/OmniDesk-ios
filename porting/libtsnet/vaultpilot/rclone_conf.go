@@ -231,6 +231,7 @@ func ParseRcloneConf(raw string) RcloneParseResult {
 			FilenameEncryption:      fnEnc,
 			DirectoryNameEncryption: &dirEnc,
 			FilenameEncoding:        fnEncoding,
+			Suffix:                  strings.TrimSpace(kv["suffix"]),
 		}
 		result.Crypts = append(result.Crypts, cryptCfg)
 	}

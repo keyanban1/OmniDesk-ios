@@ -170,8 +170,48 @@ struct VaultCryptProfile: Codable, Identifiable, Equatable {
     var basePath: String = "/"
     var filenameEncryption: VaultFilenameEncryption = .standard
     var directoryNameEncryption: Bool = true
-    var filenameEncoding: String = "base32" // base32 | base64
+    var filenameEncoding: String = "base32" // base32 | base64 | base32768
+    var suffix: String = ""                 // Optional encrypted file suffix (e.g. ".bin", ".mp4", ".enc", "none")
     var updatedAt: Date = Date()
+
+    enum CodingKeys: String, CodingKey {
+        case id, name, sourceId, basePath, filenameEncryption, directoryNameEncryption, filenameEncoding, suffix, updatedAt
+    }
+
+    init(
+        id: String = UUID().uuidString,
+        name: String,
+        sourceId: String,
+        basePath: String = "/",
+        filenameEncryption: VaultFilenameEncryption = .standard,
+        directoryNameEncryption: Bool = true,
+        filenameEncoding: String = "base32",
+        suffix: String = "",
+        updatedAt: Date = Date()
+    ) {
+        self.id = id
+        self.name = name
+        self.sourceId = sourceId
+        self.basePath = basePath
+        self.filenameEncryption = filenameEncryption
+        self.directoryNameEncryption = directoryNameEncryption
+        self.filenameEncoding = filenameEncoding
+        self.suffix = suffix
+        self.updatedAt = updatedAt
+    }
+
+    init(from decoder: Decoder) throws {
+        let c = try decoder.container(keyedBy: CodingKeys.self)
+        id = try c.decodeIfPresent(String.self, forKey: .id) ?? UUID().uuidString
+        name = try c.decodeIfPresent(String.self, forKey: .name) ?? ""
+        sourceId = try c.decodeIfPresent(String.self, forKey: .sourceId) ?? ""
+        basePath = try c.decodeIfPresent(String.self, forKey: .basePath) ?? "/"
+        filenameEncryption = try c.decodeIfPresent(VaultFilenameEncryption.self, forKey: .filenameEncryption) ?? .standard
+        directoryNameEncryption = try c.decodeIfPresent(Bool.self, forKey: .directoryNameEncryption) ?? true
+        filenameEncoding = try c.decodeIfPresent(String.self, forKey: .filenameEncoding) ?? "base32"
+        suffix = try c.decodeIfPresent(String.self, forKey: .suffix) ?? ""
+        updatedAt = try c.decodeIfPresent(Date.self, forKey: .updatedAt) ?? Date()
+    }
 }
 
 struct VaultCryptSecrets: Codable, Equatable {
@@ -455,6 +495,7 @@ struct VaultGoCryptPayload: Codable {
     var filenameEncryption: String
     var directoryNameEncryption: Bool
     var filenameEncoding: String
+    var suffix: String
 }
 
 struct VaultGoMountPayload: Codable {
@@ -524,9 +565,10 @@ struct VaultRcloneParseCrypt: Decodable, Identifiable {
     var filenameEncryption: String = "standard"
     var directoryNameEncryption: Bool = true
     var filenameEncoding: String = "base32"
+    var suffix: String = ""
 
     enum CodingKeys: String, CodingKey {
-        case id, name, sourceId, basePath, password, salt, filenameEncryption, directoryNameEncryption, filenameEncoding
+        case id, name, sourceId, basePath, password, salt, filenameEncryption, directoryNameEncryption, filenameEncoding, suffix
     }
 
     init(from decoder: Decoder) throws {
@@ -540,6 +582,7 @@ struct VaultRcloneParseCrypt: Decodable, Identifiable {
         filenameEncryption = try c.decodeIfPresent(String.self, forKey: .filenameEncryption) ?? "standard"
         directoryNameEncryption = try c.decodeIfPresent(Bool.self, forKey: .directoryNameEncryption) ?? true
         filenameEncoding = try c.decodeIfPresent(String.self, forKey: .filenameEncoding) ?? "base32"
+        suffix = try c.decodeIfPresent(String.self, forKey: .suffix) ?? ""
     }
 }
 

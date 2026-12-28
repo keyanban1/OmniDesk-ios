@@ -194,6 +194,22 @@ struct VaultSourcesView: View {
                             .padding(.horizontal, 6)
                             .padding(.vertical, 2)
                             .background(Color.purple.opacity(0.14), in: Capsule())
+                        if crypt.filenameEncryption == .standard && crypt.filenameEncoding != "base32" {
+                            Text(crypt.filenameEncoding.uppercased())
+                                .font(.system(size: 9.5, weight: .bold, design: .rounded))
+                                .foregroundStyle(.indigo)
+                                .padding(.horizontal, 6)
+                                .padding(.vertical, 2)
+                                .background(Color.indigo.opacity(0.14), in: Capsule())
+                        }
+                        if !crypt.suffix.isEmpty {
+                            Text(crypt.suffix)
+                                .font(.system(size: 9.5, weight: .semibold, design: .monospaced))
+                                .foregroundStyle(.secondary)
+                                .padding(.horizontal, 6)
+                                .padding(.vertical, 2)
+                                .background(AppTheme.cardElevated, in: Capsule())
+                        }
                     }
                     Text("\(backingSource?.name ?? "未绑定源") · \(crypt.basePath.isEmpty ? "/" : crypt.basePath)")
                         .font(.caption.monospaced())
@@ -849,6 +865,7 @@ struct VaultCryptEditorSheet: View {
     @State private var filenameEncryption: VaultFilenameEncryption = .standard
     @State private var directoryNameEncryption: Bool = true
     @State private var filenameEncoding: String = "base32"
+    @State private var suffix: String = ""
 
     @State private var isTesting = false
     @State private var testResult: VaultTestResult? = nil
@@ -883,7 +900,7 @@ struct VaultCryptEditorSheet: View {
                     Text("100% 兼容官方 Rclone Crypt 64KB 分块实时解密规范，看片拖动进度条直接按分块解密，无需下载整部视频。")
                 }
 
-                Section("文件名加密选项") {
+                Section {
                     Picker("文件名加密模式", selection: $filenameEncryption) {
                         ForEach(VaultFilenameEncryption.allCases) { m in
                             Text(m.label).tag(m)
@@ -894,8 +911,22 @@ struct VaultCryptEditorSheet: View {
                         Picker("文件名编码", selection: $filenameEncoding) {
                             Text("Base32（Rclone 默认）").tag("base32")
                             Text("Base64").tag("base64")
+                            Text("Base32768（短路径 Unicode）").tag("base32768")
                         }
                     }
+                    TextField(
+                        filenameEncryption == .off
+                            ? "加密后缀名（默认 .bin，填 none 表示无后缀）"
+                            : "加密后缀名（可选，如 .bin / .enc / .mp4，留空无后缀）",
+                        text: $suffix
+                    )
+                    .textInputAutocapitalization(.never)
+                    .autocorrectionDisabled()
+                    .font(.subheadline.monospaced())
+                } header: {
+                    Text("文件名与后缀选项")
+                } footer: {
+                    Text("Base32768 使用 Rclone 官方 SafeEncoding，可大幅缩短加密文件名长度。加密后缀仅作用于文件（不作用于目录）；Off 模式默认使用 .bin，Standard / Obfuscate 模式留空则不加后缀。")
                 }
 
                 Section {
@@ -948,6 +979,7 @@ struct VaultCryptEditorSheet: View {
                     filenameEncryption = c.filenameEncryption
                     directoryNameEncryption = c.directoryNameEncryption
                     filenameEncoding = c.filenameEncoding
+                    suffix = c.suffix
                     let sec = store.loadCryptSecrets(for: c.id)
                     password = sec.password
                     salt = sec.salt
@@ -977,7 +1009,8 @@ struct VaultCryptEditorSheet: View {
             basePath: basePath.trimmingCharacters(in: .whitespacesAndNewlines).isEmpty ? "/" : basePath.trimmingCharacters(in: .whitespacesAndNewlines),
             filenameEncryption: filenameEncryption,
             directoryNameEncryption: directoryNameEncryption,
-            filenameEncoding: filenameEncoding
+            filenameEncoding: filenameEncoding,
+            suffix: suffix.trimmingCharacters(in: .whitespacesAndNewlines)
         )
         return (profile, VaultCryptSecrets(password: password, salt: salt))
     }
@@ -1074,7 +1107,9 @@ struct VaultRcloneImportSheet: View {
                                     .foregroundStyle(.purple)
                                 VStack(alignment: .leading, spacing: 2) {
                                     Text(c.name).font(.subheadline.weight(.semibold))
-                                    Text("Crypt (\(c.filenameEncryption)) · 路径 \(c.basePath)")
+                                    let encDetail = c.filenameEncryption == "standard" ? "\(c.filenameEncryption)/\(c.filenameEncoding)" : c.filenameEncryption
+                                    let sufDetail = c.suffix.isEmpty ? "" : " · 后缀 \(c.suffix)"
+                                    Text("Crypt (\(encDetail)\(sufDetail)) · 路径 \(c.basePath)")
                                         .font(.caption2.monospaced())
                                         .foregroundStyle(.secondary)
                                 }
