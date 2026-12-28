@@ -24,8 +24,8 @@ enum ShellPilotTab: Int, Hashable {
 
 final class ShellPilotTerminalView: TerminalView {
     private static let backspaceSentinel = "\u{200B}"
-    nonisolated(unsafe) private let emptyKeyboardInputView = UIView(frame: .zero)
-    var isSuppressingSentinelSend: Bool = false
+    private let emptyKeyboardInputView = UIView(frame: .zero)
+    nonisolated(unsafe) var isSuppressingSentinelSend: Bool = false
 
     /// When true, `inputView` returns a zero-size dummy view so UIKit selection handles
     /// and Copy/Paste menus can remain active without raising the iOS software keyboard.

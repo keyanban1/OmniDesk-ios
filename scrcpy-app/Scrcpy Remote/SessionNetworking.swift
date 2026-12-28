@@ -260,7 +260,7 @@ class SessionNetworking {
         )
     }
 
-    private func recordActiveSessionForward(sessionId: String, host: String, port: Int, localPort: Int) {
+    private func recordActiveSessionForward(sessionId: UUID, host: String, port: Int, localPort: Int) {
         lock.lock()
         activeSessionForwards[sessionId] = (host: host, port: port, localPort: localPort)
         lock.unlock()
