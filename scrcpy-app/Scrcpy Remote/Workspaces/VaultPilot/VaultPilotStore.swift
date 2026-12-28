@@ -62,6 +62,7 @@ final class VaultPilotStore: ObservableObject {
 
     private var activeTransferTasks: [String: Task<Void, Never>] = [:]
     private var inFlightListTask: Task<Void, Never>? = nil
+    private var inFlightListKey: String? = nil
 
     nonisolated static func isCancellationError(_ error: Error) -> Bool {
         if error is CancellationError { return true }
@@ -508,21 +509,27 @@ final class VaultPilotStore: ObservableObject {
     }
 
     func loadCurrentDirectory() async {
-        guard activeMount != nil else {
+        guard let targetMountId = activeMount?.id else {
             entries = []
             return
         }
-        // Run inside an unstructured Task so SwiftUI's .refreshable gesture/layout cancellation
-        // never aborts the in-flight URLSession request with URLError.cancelled (-999).
-        if let existing = inFlightListTask {
+        let targetPath = currentPath
+        let reqKey = "\(targetMountId)::\(targetPath)"
+        // Coalesce duplicate requests for the same (mount, path); run in an unstructured Task
+        // so SwiftUI's .refreshable gesture/layout cancellation never aborts URLSession (-999).
+        if let existing = inFlightListTask, inFlightListKey == reqKey {
             await existing.value
             return
         }
-        let targetMountId = activeMount?.id
-        let targetPath = currentPath
+        inFlightListKey = reqKey
         let task = Task { @MainActor [weak self] in
             guard let self else { return }
-            defer { self.inFlightListTask = nil }
+            defer {
+                if self.inFlightListKey == reqKey {
+                    self.inFlightListTask = nil
+                    self.inFlightListKey = nil
+                }
+            }
             await self.performLoadDirectory(expectedMountId: targetMountId, expectedPath: targetPath)
         }
         inFlightListTask = task
