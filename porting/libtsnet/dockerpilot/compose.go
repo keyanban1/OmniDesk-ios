@@ -231,6 +231,10 @@ func validateComposeService(svc string) (string, error) {
 }
 
 func (m *Manager) runSSHCommand(ctx context.Context, tr *sessionTransport, cmd string) (string, error) {
+	return m.runSSHCommandWithStdin(ctx, tr, cmd, "")
+}
+
+func (m *Manager) runSSHCommandWithStdin(ctx context.Context, tr *sessionTransport, cmd string, stdinData string) (string, error) {
 	client, err := tr.ensureSSHClient(ctx)
 	if err != nil {
 		return "", err
@@ -250,6 +254,10 @@ func (m *Manager) runSSHCommand(ctx context.Context, tr *sessionTransport, cmd s
 	}
 	defer session.Close()
 
+	if stdinData != "" {
+		session.Stdin = strings.NewReader(stdinData)
+	}
+
 	type execResult struct {
 		out []byte
 		err error
@@ -267,6 +275,19 @@ func (m *Manager) runSSHCommand(ctx context.Context, tr *sessionTransport, cmd s
 	case res := <-done:
 		return string(res.out), res.err
 	}
+}
+
+func (m *Manager) writeRemoteTempFile(ctx context.Context, tr *sessionTransport, filePath string, content string) error {
+	cmd := fmt.Sprintf(`sh -c 'set -e; umask 077; cat > "$1"' _ %s`, shellQuote(filePath))
+	out, err := m.runSSHCommandWithStdin(ctx, tr, cmd, content)
+	if err != nil {
+		msg := strings.TrimSpace(out)
+		if msg != "" {
+			return fmt.Errorf("%s (%w)", msg, err)
+		}
+		return err
+	}
+	return nil
 }
 
 // runSSHCommandStream executes a command over SSH and streams stdout/stderr lines in real time.
@@ -923,22 +944,26 @@ func (m *Manager) ValidateComposeFile(ctx context.Context, req ComposeValidateRe
 		return ComposeValidateResult{}, errors.New("Compose 项目目录路径无效: " + err.Error())
 	}
 
-	yamlB64 := base64.StdEncoding.EncodeToString([]byte(req.Content))
+	// Transfer draft YAML and optional .env over a single SSH stdin stream (head -c <yamlLen> + cat)
+	// to avoid leaking secrets in /proc/cmdline, bypass Linux E2BIG limits, and keep it to 1 round-trip.
+	stdinPayload := req.Content
+	yamlLen := len(req.Content)
 	envSection := ""
 	envFlag := ""
 	if req.IncludeEnv {
-		envB64 := base64.StdEncoding.EncodeToString([]byte(req.EnvContent))
+		stdinPayload += req.EnvContent
 		envSection = fmt.Sprintf(`TMP_ENV=%s/.omnidesk-validate-$$.env
-printf '%%s' %s | base64 -d > "$TMP_ENV"`, shellQuote(workDir), shellQuote(envB64))
+cat > "$TMP_ENV"`, shellQuote(workDir))
 		envFlag = `--env-file "$TMP_ENV" `
 	}
 
-	script := fmt.Sprintf(`set -e
+	innerScript := fmt.Sprintf(`set -e
+umask 077
 TMP_YAML=%s/.omnidesk-validate-$$.yml
 TMP_ENV=""
 cleanup() { rm -f "$TMP_YAML" "$TMP_ENV" 2>/dev/null || true; }
 trap cleanup EXIT
-printf '%%s' %s | base64 -d > "$TMP_YAML"
+head -c %d > "$TMP_YAML"
 %s
 cd -- %s
 if docker compose version >/dev/null 2>&1; then
@@ -950,17 +975,18 @@ else
   exit 127
 fi`,
 		shellQuote(workDir),
-		shellQuote(yamlB64),
+		yamlLen,
 		envSection,
 		shellQuote(workDir),
 		envFlag,
 		envFlag,
 	)
+	script := "sh -c " + shellQuote(innerScript)
 
 	execCtx, cancel := context.WithTimeout(ctx, 25*time.Second)
 	defer cancel()
 
-	out, runErr := m.runSSHCommand(execCtx, tr, script)
+	out, runErr := m.runSSHCommandWithStdin(execCtx, tr, script, stdinPayload)
 	trimmed := strings.TrimSpace(out)
 	if len(trimmed) > 4096 {
 		trimmed = trimmed[len(trimmed)-4096:]
@@ -1031,39 +1057,52 @@ func (m *Manager) SaveAndApplyComposeFile(ctx context.Context, req ComposeSaveRe
 		}, fmt.Errorf("校验未通过: %s", valRes.Message)
 	}
 
-	// 2. Backup (.bak) and write files preserving existing inode permissions.
-	yamlB64 := base64.StdEncoding.EncodeToString([]byte(req.Content))
+	// 2. Write staged temp files via single SSH stdin stream (no CLI secret exposure / no E2BIG),
+	// back up existing files to .bak, preserve permissions, and atomically rename into place.
 	backupFile := composeFile + ".bak"
-	envWriteBlock := ""
+	stdinPayload := req.Content
+	yamlLen := len(req.Content)
+	envCommitBlock := ""
 	if req.SaveEnv {
+		stdinPayload += req.EnvContent
 		envPath := path.Join(workDir, ".env")
-		envB64 := base64.StdEncoding.EncodeToString([]byte(req.EnvContent))
-		envWriteBlock = fmt.Sprintf(`ENV_TARGET=%s
+		envCommitBlock = fmt.Sprintf(`
+ENV_TARGET=%s
 TMP_ENV=%s/.omnidesk-save-$$.env
-printf '%%s' %s | base64 -d > "$TMP_ENV"
-if [ -f "$ENV_TARGET" ]; then cp -p "$ENV_TARGET" "${ENV_TARGET}.bak" 2>/dev/null || cp "$ENV_TARGET" "${ENV_TARGET}.bak"; fi
-cat "$TMP_ENV" > "$ENV_TARGET"`,
-			shellQuote(envPath), shellQuote(workDir), shellQuote(envB64))
+cat > "$TMP_ENV"
+if [ -f "$ENV_TARGET" ]; then
+  cp -p "$ENV_TARGET" "${ENV_TARGET}.bak" 2>/dev/null || cp "$ENV_TARGET" "${ENV_TARGET}.bak"
+  chmod --reference="$ENV_TARGET" "$TMP_ENV" 2>/dev/null || true
+else
+  chmod 600 "$TMP_ENV" 2>/dev/null || true
+fi
+mv -f "$TMP_ENV" "$ENV_TARGET"`, shellQuote(envPath), shellQuote(workDir))
 	}
 
-	saveScript := fmt.Sprintf(`set -e
+	innerSaveScript := fmt.Sprintf(`set -e
+umask 077
 TARGET=%s
 TMP_YAML=%s/.omnidesk-save-$$.yml
 TMP_ENV=""
 cleanup() { rm -f "$TMP_YAML" "$TMP_ENV" 2>/dev/null || true; }
 trap cleanup EXIT
-printf '%%s' %s | base64 -d > "$TMP_YAML"
-if [ -f "$TARGET" ]; then cp -p "$TARGET" "${TARGET}.bak" 2>/dev/null || cp "$TARGET" "${TARGET}.bak"; fi
-cat "$TMP_YAML" > "$TARGET"
-%s`,
+head -c %d > "$TMP_YAML"
+if [ -f "$TARGET" ]; then
+  cp -p "$TARGET" "${TARGET}.bak" 2>/dev/null || cp "$TARGET" "${TARGET}.bak"
+  chmod --reference="$TARGET" "$TMP_YAML" 2>/dev/null || true
+else
+  chmod 644 "$TMP_YAML" 2>/dev/null || true
+fi
+mv -f "$TMP_YAML" "$TARGET"%s`,
 		shellQuote(composeFile),
 		shellQuote(workDir),
-		shellQuote(yamlB64),
-		envWriteBlock,
+		yamlLen,
+		envCommitBlock,
 	)
+	saveScript := "sh -c " + shellQuote(innerSaveScript)
 
-	saveCtx, saveCancel := context.WithTimeout(ctx, 20*time.Second)
-	saveOut, saveErr := m.runSSHCommand(saveCtx, tr, saveScript)
+	saveCtx, saveCancel := context.WithTimeout(ctx, 25*time.Second)
+	saveOut, saveErr := m.runSSHCommandWithStdin(saveCtx, tr, saveScript, stdinPayload)
 	saveCancel()
 	if saveErr != nil {
 		msg := strings.TrimSpace(saveOut)
@@ -1094,21 +1133,33 @@ cat "$TMP_YAML" > "$TARGET"
 		}, nil
 	}
 
-	// 3. Apply container updates (optional pull + up -d [--remove-orphans]).
+	// 3. Apply container updates via POSIX sh -c (avoids zsh $DC word-splitting failures).
 	upFlags := "up -d"
 	if req.RemoveOrphans {
 		upFlags += " --remove-orphans"
 	}
 	fileFlag := "-f " + shellQuote(composeFile)
-	var applyChain string
+	var v2Chain, v1Chain string
 	if req.PullBeforeUp {
-		applyChain = fmt.Sprintf(`$DC %s pull && $DC %s %s`, fileFlag, fileFlag, upFlags)
+		v2Chain = fmt.Sprintf(`docker compose %s pull && docker compose %s %s`, fileFlag, fileFlag, upFlags)
+		v1Chain = fmt.Sprintf(`docker-compose %s pull && docker-compose %s %s`, fileFlag, fileFlag, upFlags)
 	} else {
-		applyChain = fmt.Sprintf(`$DC %s %s`, fileFlag, upFlags)
+		v2Chain = fmt.Sprintf(`docker compose %s %s`, fileFlag, upFlags)
+		v1Chain = fmt.Sprintf(`docker-compose %s %s`, fileFlag, upFlags)
 	}
 
-	applyScript := fmt.Sprintf(`cd -- %s && if docker compose version >/dev/null 2>&1; then DC="docker compose"; elif command -v docker-compose >/dev/null 2>&1; then DC="docker-compose"; else echo "未找到 docker compose 或 docker-compose 命令" >&2; exit 127; fi; %s`,
-		shellQuote(workDir), applyChain)
+	innerApplyScript := fmt.Sprintf(`set -e
+cd -- %s
+if docker compose version >/dev/null 2>&1; then
+  %s
+elif command -v docker-compose >/dev/null 2>&1; then
+  %s
+else
+  echo "未找到 docker compose 或 docker-compose 命令" >&2
+  exit 127
+fi`,
+		shellQuote(workDir), v2Chain, v1Chain)
+	applyScript := "sh -c " + shellQuote(innerApplyScript)
 
 	applyCtx, applyCancel := context.WithTimeout(ctx, 4*time.Minute)
 	applyOut, applyErr := m.runSSHCommand(applyCtx, tr, applyScript)

@@ -260,7 +260,9 @@ struct StorageContentView: View {
         do {
             items = try await appState.pveAPI.fetchStorageContent(node: storage.node, storage: storage.storage)
         } catch {
-            alertMessage = "加载存储内容失败：\(error.localizedDescription)"
+            if !(error is CancellationError) && (error as? URLError)?.code != .cancelled {
+                alertMessage = "加载存储内容失败：\(error.localizedDescription)"
+            }
         }
         loading = false
     }

@@ -981,7 +981,9 @@ struct EditVmView: View {
                 newNicBridge = firstBr
             }
         } catch {
-            alertMessage = "读取配置失败：\(error.localizedDescription)"
+            if !(error is CancellationError) && (error as? URLError)?.code != .cancelled {
+                alertMessage = "读取配置失败：\(error.localizedDescription)"
+            }
         }
         loading = false
     }

@@ -117,6 +117,8 @@ struct DockerHostDetailView: View {
             while !Task.isCancelled {
                 try? await Task.sleep(nanoseconds: 5_000_000_000)
                 if Task.isCancelled { break }
+                guard WorkspaceManager.shared.activeWorkspace == .dockerPilot,
+                      UIApplication.shared.applicationState == .active else { continue }
                 if !store.isDaemonBusy {
                     await reloadMetrics(showSpinner: false)
                 }

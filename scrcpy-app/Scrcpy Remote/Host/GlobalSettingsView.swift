@@ -55,6 +55,7 @@ enum OmniDeskCacheManager {
         "VaultPreviewCache",
         "VaultHLS",
         "VaultUploadStage",
+        "ProxyMediaStage",
         "OmniDeskBackups",
         "ShellPilotDownloads",
         "ShellPilotLogs"

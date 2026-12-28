@@ -216,7 +216,9 @@ struct GuestSnapshotsSectionView: View {
         do {
             snapshots = try await appState.pveAPI.fetchSnapshots(node: guest.node, type: guest.type, vmid: guest.vmid)
         } catch {
-            alertMessage = "加载快照失败：\(error.localizedDescription)"
+            if !(error is CancellationError) && (error as? URLError)?.code != .cancelled {
+                alertMessage = "加载快照失败：\(error.localizedDescription)"
+            }
         }
         loading = false
     }

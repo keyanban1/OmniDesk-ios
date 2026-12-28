@@ -28,15 +28,17 @@ type routeCandidate struct {
 // sessionTransport encapsulates an active connection to a single Docker host
 // (either SSH-tunneled unix socket or direct Remote API over LAN/Tailscale).
 type sessionTransport struct {
-	mu          sync.Mutex
-	cfg         HostConfig
-	dialer      tsadapter.Dialer
-	logger      *applog.Logger
-	activeRoute string
-	activeHost  string
-	latencyMs   int64
-	sshClient   *ssh.Client
-	httpClient  *http.Client
+	mu              sync.Mutex
+	connectMu       sync.Mutex
+	cfg             HostConfig
+	dialer          tsadapter.Dialer
+	logger          *applog.Logger
+	activeRoute     string
+	activeHost      string
+	latencyMs       int64
+	sshClient       *ssh.Client
+	keepaliveCancel context.CancelFunc
+	httpClient      *http.Client
 }
 
 func newSessionTransport(cfg HostConfig, dialer tsadapter.Dialer, logger *applog.Logger) *sessionTransport {
@@ -51,6 +53,10 @@ func newSessionTransport(cfg HostConfig, dialer tsadapter.Dialer, logger *applog
 func (t *sessionTransport) close() {
 	t.mu.Lock()
 	defer t.mu.Unlock()
+	if t.keepaliveCancel != nil {
+		t.keepaliveCancel()
+		t.keepaliveCancel = nil
+	}
 	if t.httpClient != nil {
 		if tr, ok := t.httpClient.Transport.(*http.Transport); ok {
 			tr.CloseIdleConnections()
@@ -275,14 +281,23 @@ func (t *sessionTransport) buildSSHClientConfig() (*ssh.ClientConfig, error) {
 }
 
 // ensureSSHClient returns a live pooled *ssh.Client, reconnecting if closed.
+// Uses connectMu double-checked locking so concurrent requests share a single handshake
+// without closing each other's active clients.
 func (t *sessionTransport) ensureSSHClient(ctx context.Context) (*ssh.Client, error) {
 	t.mu.Lock()
 	existing := t.sshClient
 	t.mu.Unlock()
-
 	if existing != nil {
-		// Quick liveness check via keepalive request? Avoid overhead on every call;
-		// caller retries once on broken-pipe/EOF dial error.
+		return existing, nil
+	}
+
+	t.connectMu.Lock()
+	defer t.connectMu.Unlock()
+
+	t.mu.Lock()
+	existing = t.sshClient
+	t.mu.Unlock()
+	if existing != nil {
 		return existing, nil
 	}
 
@@ -296,19 +311,44 @@ func (t *sessionTransport) ensureSSHClient(ctx context.Context) (*ssh.Client, er
 		return nil, err
 	}
 
+	// Enforce handshake deadline & ctx cancellation on rawConn (ssh.NewClientConn ignores sshCfg.Timeout).
+	handshakeDeadline := time.Now().Add(15 * time.Second)
+	if dl, ok := ctx.Deadline(); ok && dl.Before(handshakeDeadline) {
+		handshakeDeadline = dl
+	}
+	_ = rawConn.SetDeadline(handshakeDeadline)
+	handshakeDone := make(chan struct{})
+	go func() {
+		select {
+		case <-ctx.Done():
+			_ = rawConn.Close()
+		case <-handshakeDone:
+		}
+	}()
+
 	c, chans, reqs, err := ssh.NewClientConn(rawConn, cand.target, sshCfg)
+	close(handshakeDone)
 	if err != nil {
 		_ = rawConn.Close()
 		return nil, fmt.Errorf("SSH 握手/认证失败 (%s via %s): %w", cand.target, cand.route, err)
 	}
+	_ = rawConn.SetDeadline(time.Time{})
 	client := ssh.NewClient(c, chans, reqs)
 
+	kaCtx, kaCancel := context.WithCancel(context.Background())
+
 	t.mu.Lock()
+	if t.keepaliveCancel != nil {
+		t.keepaliveCancel()
+	}
 	if t.sshClient != nil {
 		_ = t.sshClient.Close()
 	}
 	t.sshClient = client
+	t.keepaliveCancel = kaCancel
 	t.mu.Unlock()
+
+	go t.runSSHKeepalive(kaCtx, client)
 
 	if t.logger != nil {
 		t.logger.Info("docker", "SSH connected to %s via %s (%dms), socket=%s", cand.target, cand.route, lat, t.cfg.SocketPath)
@@ -316,10 +356,58 @@ func (t *sessionTransport) ensureSSHClient(ctx context.Context) (*ssh.Client, er
 	return client, nil
 }
 
+func (t *sessionTransport) runSSHKeepalive(ctx context.Context, client *ssh.Client) {
+	ticker := time.NewTicker(25 * time.Second)
+	defer ticker.Stop()
+
+	waitCh := make(chan error, 1)
+	go func() {
+		waitCh <- client.Wait()
+	}()
+
+	failures := 0
+	for {
+		select {
+		case <-ctx.Done():
+			return
+		case <-waitCh:
+			t.invalidateSSHClient(client)
+			return
+		case <-ticker.C:
+			resCh := make(chan error, 1)
+			go func() {
+				_, _, err := client.SendRequest("keepalive@openssh.com", true, nil)
+				resCh <- err
+			}()
+			select {
+			case err := <-resCh:
+				if err != nil {
+					failures++
+					if failures >= 2 {
+						t.invalidateSSHClient(client)
+						return
+					}
+				} else {
+					failures = 0
+				}
+			case <-time.After(10 * time.Second):
+				t.invalidateSSHClient(client)
+				return
+			case <-ctx.Done():
+				return
+			}
+		}
+	}
+}
+
 func (t *sessionTransport) invalidateSSHClient(bad *ssh.Client) {
 	t.mu.Lock()
 	defer t.mu.Unlock()
 	if t.sshClient == bad && bad != nil {
+		if t.keepaliveCancel != nil {
+			t.keepaliveCancel()
+			t.keepaliveCancel = nil
+		}
 		_ = t.sshClient.Close()
 		t.sshClient = nil
 	}

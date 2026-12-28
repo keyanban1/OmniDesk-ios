@@ -103,7 +103,12 @@ final class ProxyDownloadManager: NSObject, ObservableObject, WKDownloadDelegate
                 guard let self else { return }
                 self.cleanupActive(id: id)
                 if let idx = self.items.firstIndex(where: { $0.id == id }) {
+                    let item = self.items[idx]
+                    if let partial = self.fileURL(for: item) {
+                        try? FileManager.default.removeItem(at: partial)
+                    }
                     self.items[idx].state = .cancelled
+                    self.items[idx].statusText = nil
                     self.items[idx].errorMessage = "已取消"
                     self.persistHistory()
                 }
@@ -157,9 +162,12 @@ final class ProxyDownloadManager: NSObject, ObservableObject, WKDownloadDelegate
             ext: targetExt
         )
         let finalDestURL = uniqueDestinationURL(for: rawTitle)
-        let stagingURL: URL = isHLS
-            ? downloadsDirectory.appendingPathComponent(".hls_staging_\(id).ts")
-            : finalDestURL
+        // Always stage into a separate tmp directory so Go never writes directly to finalDestURL
+        // (preventing in-place FFmpeg truncation when a direct URL turns out to be MPEG-TS/HLS).
+        let stageDir = FileManager.default.temporaryDirectory
+            .appendingPathComponent("ProxyMediaStage", isDirectory: true)
+        try? FileManager.default.createDirectory(at: stageDir, withIntermediateDirectories: true)
+        let stagingURL = stageDir.appendingPathComponent("stage_\(id).\(isHLS ? "ts" : "part")")
 
         let item = ProxyDownloadItem(
             id: id,
@@ -276,7 +284,7 @@ final class ProxyDownloadManager: NSObject, ObservableObject, WKDownloadDelegate
             }
 
             var outputURL = finalDestURL
-            let needsRemux = (finished.needsRemux ?? false) || (stagingURL != finalDestURL)
+            let needsRemux = (finished.needsRemux ?? false) || (kind == "hls")
 
             if needsRemux {
                 if let idx = items.firstIndex(where: { $0.id == id }) {
@@ -291,6 +299,14 @@ final class ProxyDownloadManager: NSObject, ObservableObject, WKDownloadDelegate
                     let msg = String(cString: errBuf)
                     return (code, msg)
                 }.value
+
+                // Check cancellation after blocking remux returns so cancelled downloads never flip back to .completed
+                if Task.isCancelled || !items.contains(where: { $0.id == id && $0.state == .downloading }) {
+                    try? FileManager.default.removeItem(at: finalDestURL)
+                    try? FileManager.default.removeItem(at: stagingURL)
+                    markMediaCancelled(id: id)
+                    return
+                }
 
                 if remuxResult.0 != 0 {
                     // Never lose the downloaded stream: fall back to keeping the merged .ts file.
@@ -308,6 +324,10 @@ final class ProxyDownloadManager: NSObject, ObservableObject, WKDownloadDelegate
                 } else {
                     try? FileManager.default.removeItem(at: stagingURL)
                 }
+            } else {
+                // Direct file download (no remux needed): move atomically from staging tmp into Downloads
+                try? FileManager.default.removeItem(at: finalDestURL)
+                try FileManager.default.moveItem(at: stagingURL, to: finalDestURL)
             }
 
             var finalSize = finished.receivedBytes ?? 0
@@ -511,9 +531,14 @@ final class ProxyDownloadManager: NSObject, ObservableObject, WKDownloadDelegate
         guard let id = downloadIdByTask[ObjectIdentifier(download)] else { return }
         cleanupActive(id: id)
         if let idx = items.firstIndex(where: { $0.id == id }) {
+            let item = items[idx]
+            if let partial = fileURL(for: item) {
+                try? FileManager.default.removeItem(at: partial)
+            }
             if items[idx].state != .cancelled {
                 let failedName = items[idx].filename
                 items[idx].state = .failed
+                items[idx].statusText = nil
                 items[idx].errorMessage = error.localizedDescription
                 persistHistory()
                 BackgroundKeepAliveManager.shared.notifyTransferCompleted(
@@ -584,6 +609,7 @@ final class ProxyDownloadManager: NSObject, ObservableObject, WKDownloadDelegate
     }
 
     private func loadHistory() {
+        sweepOrphanedStagingFiles()
         guard let data = UserDefaults.standard.data(forKey: Self.storageKey),
               var decoded = try? JSONDecoder().decode([ProxyDownloadItem].self, from: data) else {
             return
@@ -591,9 +617,26 @@ final class ProxyDownloadManager: NSObject, ObservableObject, WKDownloadDelegate
         // Any download interrupted by app termination transitions to cancelled/failed cleanly.
         for i in decoded.indices where decoded[i].state == .downloading {
             decoded[i].state = .cancelled
+            decoded[i].statusText = nil
             decoded[i].errorMessage = "应用重启中断"
         }
         items = decoded
+    }
+
+    private func sweepOrphanedStagingFiles() {
+        let dir = downloadsDirectory
+        DispatchQueue.global(qos: .utility).async {
+            let fm = FileManager.default
+            guard let entries = try? fm.contentsOfDirectory(at: dir, includingPropertiesForKeys: nil) else {
+                return
+            }
+            for url in entries {
+                let name = url.lastPathComponent
+                if name.hasPrefix(".hls_dl_") || name.hasPrefix(".hls_staging_") || name.hasSuffix(".part") {
+                    try? fm.removeItem(at: url)
+                }
+            }
+        }
     }
 
     private func persistHistory() {

@@ -860,6 +860,19 @@ struct GuestDetailView: View {
         var prevOut: Int64?
         var prevTime: Date?
         while !Task.isCancelled {
+            let active = WorkspaceManager.shared.activeWorkspace == .nodePilot
+                && UIApplication.shared.applicationState == .active
+                && currentGuest.isRunning
+            if !active {
+                if !currentGuest.isRunning {
+                    liveNetRate = nil
+                    prevIn = nil
+                    prevOut = nil
+                    prevTime = nil
+                }
+                try? await Task.sleep(nanoseconds: 2_000_000_000)
+                continue
+            }
             if let st = try? await appState.pveAPI.fetchGuestCurrentStatus(node: guest.node, type: guest.type, vmid: guest.vmid) {
                 let now = Date()
                 liveNetIn = st.netIn

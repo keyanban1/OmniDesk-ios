@@ -8,6 +8,7 @@ import (
 func TestSanitizeAndClear(t *testing.T) {
 	dir := t.TempDir()
 	logger := New(dir)
+	defer logger.Close()
 
 	logger.Info("proxy", "Auth PVEAPIToken=root@pam!ios=super-secret-uuid and tskey-auth-12345")
 	logger.Error("ws", "connect /ws?vncticket=PVEVNC:abc&token=bridge999")

@@ -1268,7 +1268,11 @@ func (m *Manager) serveExecWebSocket(w http.ResponseWriter, r *http.Request) {
 	fmt.Fprintf(&reqBuf, "Connection: Upgrade\r\n")
 	fmt.Fprintf(&reqBuf, "Upgrade: tcp\r\n")
 	if tr.cfg.Mode == "remote_api" && strings.TrimSpace(tr.cfg.AuthHeaderName) != "" && tr.cfg.AuthHeaderValue != "" {
-		fmt.Fprintf(&reqBuf, "%s: %s\r\n", strings.TrimSpace(tr.cfg.AuthHeaderName), tr.cfg.AuthHeaderValue)
+		cleanName := strings.NewReplacer("\r", "", "\n", "").Replace(strings.TrimSpace(tr.cfg.AuthHeaderName))
+		cleanVal := strings.NewReplacer("\r", "", "\n", "").Replace(tr.cfg.AuthHeaderValue)
+		if cleanName != "" {
+			fmt.Fprintf(&reqBuf, "%s: %s\r\n", cleanName, cleanVal)
+		}
 	}
 	fmt.Fprintf(&reqBuf, "Content-Length: %d\r\n\r\n", len(startBody))
 	reqBuf.Write(startBody)
@@ -1301,10 +1305,19 @@ func (m *Manager) serveExecWebSocket(w http.ResponseWriter, r *http.Request) {
 
 	done := make(chan struct{})
 	var closeOnce sync.Once
+	var wsWriteMu sync.Mutex
 	finish := func() {
 		closeOnce.Do(func() {
 			close(done)
 			_ = rawConn.Close()
+			wsWriteMu.Lock()
+			_ = ws.WriteControl(
+				websocket.CloseMessage,
+				websocket.FormatCloseMessage(websocket.CloseNormalClosure, "exec ended"),
+				time.Now().Add(time.Second),
+			)
+			wsWriteMu.Unlock()
+			_ = ws.Close()
 		})
 	}
 
@@ -1315,7 +1328,10 @@ func (m *Manager) serveExecWebSocket(w http.ResponseWriter, r *http.Request) {
 		for {
 			n, readErr := br.Read(buf)
 			if n > 0 {
-				if writeErr := ws.WriteMessage(websocket.BinaryMessage, buf[:n]); writeErr != nil {
+				wsWriteMu.Lock()
+				writeErr := ws.WriteMessage(websocket.BinaryMessage, buf[:n])
+				wsWriteMu.Unlock()
+				if writeErr != nil {
 					return
 				}
 			}

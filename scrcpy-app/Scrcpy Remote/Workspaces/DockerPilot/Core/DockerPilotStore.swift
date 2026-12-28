@@ -98,9 +98,15 @@ final class DockerPilotStore: ObservableObject {
         lastTailscaleRunning = nowRunning
 
         guard nowRunning else { return }
+        guard hasBootstrapped, WorkspaceManager.shared.activeWorkspace == .dockerPilot else {
+            if becameOnline && hasBootstrapped {
+                pendingRefreshAfterTailscale = true
+            }
+            return
+        }
         guard activeHost != nil, !isApplyingHost else { return }
 
-        if becameOnline || pendingRefreshAfterTailscale || !status.connected {
+        if becameOnline || pendingRefreshAfterTailscale {
             pendingRefreshAfterTailscale = false
             AppLogger.shared.info("docker", "Tailscale is online; refreshing DockerPilot active host")
             let _: [String: Bool]? = try? await BridgeClient.shared.requestRawJSON(

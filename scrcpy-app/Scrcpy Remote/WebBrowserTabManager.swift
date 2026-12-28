@@ -268,12 +268,23 @@ final class WebBrowserTabManager: NSObject, ObservableObject, WKNavigationDelega
             guard let self = self else { return }
 
             if #available(iOS 17.0, *) {
-                let proxyPort = await TailscaleManager.shared.acquireSocks5Proxy { [weak self] msg in
-                    Task { @MainActor [weak self] in
-                        self?.routeStatusMessage = msg
+                let alreadyHadLease = self.hasAcquiredSocks5Lease
+                let proxyPort: Int?
+                if alreadyHadLease && self.activeSocks5Port > 0 {
+                    proxyPort = self.activeSocks5Port
+                } else {
+                    proxyPort = await TailscaleManager.shared.acquireSocks5Proxy { [weak self] msg in
+                        Task { @MainActor [weak self] in
+                            self?.routeStatusMessage = msg
+                        }
                     }
                 }
-                if Task.isCancelled { return }
+                if Task.isCancelled {
+                    if !alreadyHadLease, let p = proxyPort, p > 0 {
+                        TailscaleManager.shared.releaseSocks5Proxy()
+                    }
+                    return
+                }
 
                 guard let port = proxyPort, port > 0 else {
                     self.isPreparingRoute = false
@@ -340,12 +351,23 @@ final class WebBrowserTabManager: NSObject, ObservableObject, WKNavigationDelega
             guard let self = self else { return }
 
             if #available(iOS 17.0, *) {
-                let proxyPort = await TailscaleManager.shared.acquireSocks5Proxy { [weak self] msg in
-                    Task { @MainActor [weak self] in
-                        self?.routeStatusMessage = msg
+                let alreadyHadLease = self.hasAcquiredSocks5Lease
+                let proxyPort: Int?
+                if alreadyHadLease && self.activeSocks5Port > 0 {
+                    proxyPort = self.activeSocks5Port
+                } else {
+                    proxyPort = await TailscaleManager.shared.acquireSocks5Proxy { [weak self] msg in
+                        Task { @MainActor [weak self] in
+                            self?.routeStatusMessage = msg
+                        }
                     }
                 }
-                if Task.isCancelled { return }
+                if Task.isCancelled {
+                    if !alreadyHadLease, let p = proxyPort, p > 0 {
+                        TailscaleManager.shared.releaseSocks5Proxy()
+                    }
+                    return
+                }
 
                 guard let port = proxyPort, port > 0 else {
                     self.isPreparingRoute = false

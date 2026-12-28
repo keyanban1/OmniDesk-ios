@@ -144,7 +144,7 @@ func (r *Relay) newMediaHTTPClient(allowInsecureTLS bool, headerTimeout time.Dur
 			return r.dialTargetViaConfig(ctx, cfg, host, port)
 		},
 		TLSClientConfig: &tls.Config{
-			InsecureSkipVerify: allowInsecureTLS || cfg.AllowInsecureTLS,
+			InsecureSkipVerify: allowInsecureTLS,
 			MinVersion:         tls.VersionTLS12,
 		},
 		MaxIdleConns:          24,
@@ -185,7 +185,7 @@ func hostMatchesCookieOrigin(targetHost, originHost string) bool {
 	if th == "" || oh == "" {
 		return false
 	}
-	return th == oh || strings.HasSuffix(th, "."+oh) || strings.HasSuffix(oh, "."+th)
+	return th == oh || strings.HasSuffix(th, "."+oh)
 }
 
 func applyMediaHeaders(req *http.Request, referer, userAgent, cookies, originHost string) {
@@ -906,12 +906,30 @@ func downloadBytesWithRetry(
 		if err != nil {
 			lastErr = err
 		} else {
-			data, rErr := io.ReadAll(resp.Body)
-			_ = resp.Body.Close()
-			if resp.StatusCode >= 200 && resp.StatusCode < 300 && rErr == nil {
-				return data, nil
+			const maxSegmentBytes int64 = 64 * 1024 * 1024
+			if byteRange != nil && byteRange.Length > 0 && resp.StatusCode == http.StatusOK {
+				// Origin ignored Range header; refuse oversized full-file responses to prevent OOM.
+				if resp.ContentLength < 0 || resp.ContentLength > maxSegmentBytes {
+					_ = resp.Body.Close()
+					return nil, fmt.Errorf("服务器忽略 Range 请求返回完整文件 (HTTP 200)，已中止以防内存溢出")
+				}
 			}
-			if rErr != nil {
+			limited := io.LimitReader(resp.Body, maxSegmentBytes+1)
+			data, rErr := io.ReadAll(limited)
+			_ = resp.Body.Close()
+			if int64(len(data)) > maxSegmentBytes {
+				lastErr = fmt.Errorf("单个分片超过 64MB 安全上限")
+			} else if resp.StatusCode >= 200 && resp.StatusCode < 300 && rErr == nil {
+				if byteRange != nil && byteRange.Length > 0 && resp.StatusCode == http.StatusOK {
+					start := byteRange.Offset
+					end := byteRange.Offset + byteRange.Length
+					if start >= 0 && end <= int64(len(data)) {
+						return data[start:end], nil
+					}
+					return nil, fmt.Errorf("Range 偏移超出响应范围")
+				}
+				return data, nil
+			} else if rErr != nil {
 				lastErr = rErr
 			} else {
 				lastErr = fmt.Errorf("HTTP %d", resp.StatusCode)

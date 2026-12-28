@@ -199,7 +199,7 @@ func (m *Manager) GenerateED25519Key(req KeygenRequest) (KeygenResult, error) {
 }
 
 // withSFTP opens an SFTP client, preferring any live connected terminal SSH session
-// for the same host before falling back to the short-lived SFTP SSH pool.
+// for the same host before falling back to the safe checkout/checkin SSH pool.
 func (m *Manager) withSFTP(ctx context.Context, cfg HostConfig, fn func(*sftpClient) error) error {
 	if live := m.getLiveTerminalClient(cfg); live != nil {
 		if client, err := newSFTPClient(live); err == nil {
@@ -211,27 +211,33 @@ func (m *Manager) withSFTP(ctx context.Context, cfg HostConfig, fn func(*sftpCli
 
 	key := hostPoolKey(cfg)
 	for attempt := 0; attempt < 2; attempt++ {
-		chain := m.pool.get(key)
+		chain := m.pool.checkout(key)
+		fromPool := chain != nil
 		if chain == nil {
 			var err error
 			chain, err = dialSSHChain(ctx, cfg, m.dialer, m.logger, false, 0)
 			if err != nil {
 				return err
 			}
-			m.pool.put(key, chain)
 		}
 
 		client, err := newSFTPClient(chain.client)
 		if err != nil {
-			m.pool.evict(key)
-			if attempt == 1 {
-				return err
+			chain.Close()
+			if fromPool && attempt == 0 {
+				continue
 			}
-			continue
+			return err
 		}
 		opErr := fn(client)
 		client.Close()
-		return opErr
+		if opErr != nil {
+			// Discard potentially broken SSH connection instead of returning it to pool.
+			chain.Close()
+			return opErr
+		}
+		m.pool.checkin(key, chain)
+		return nil
 	}
 	return errors.New("SFTP 会话建立失败")
 }
@@ -245,16 +251,21 @@ func (m *Manager) DetectOS(ctx context.Context, cfg HostConfig) (OSInfo, error) 
 		}
 	}
 	key := hostPoolKey(cfg)
-	chain := m.pool.get(key)
+	chain := m.pool.checkout(key)
 	if chain == nil {
 		var err error
 		chain, err = dialSSHChain(ctx, cfg, m.dialer, m.logger, false, 0)
 		if err != nil {
 			return OSInfo{}, err
 		}
-		m.pool.put(key, chain)
 	}
-	return detectHostOS(ctx, chain.client), nil
+	info := detectHostOS(ctx, chain.client)
+	if info.VendorID == "" {
+		chain.Close()
+	} else {
+		m.pool.checkin(key, chain)
+	}
+	return info, nil
 }
 
 // MARK: - Interactive WebSocket SSH Terminal
@@ -391,6 +402,14 @@ func (m *Manager) serveTerminalWebSocket(w http.ResponseWriter, r *http.Request)
 			close(done)
 			_ = stdin.Close()
 			_ = session.Close()
+			wsWriteMu.Lock()
+			_ = ws.WriteControl(
+				websocket.CloseMessage,
+				websocket.FormatCloseMessage(websocket.CloseNormalClosure, "ssh session closed"),
+				time.Now().Add(time.Second),
+			)
+			wsWriteMu.Unlock()
+			_ = ws.Close()
 		})
 	}
 
@@ -652,20 +671,25 @@ func (m *Manager) ServeHTTP(w http.ResponseWriter, r *http.Request) {
 			writeJSON(w, http.StatusBadRequest, map[string]any{"error": err.Error()})
 			return
 		}
-		var buf bytes.Buffer
+		fileName := path.Base(req.Path)
+		lw := &lazyDownloadWriter{
+			w:        w,
+			fileName: fileName,
+		}
 		err := m.withSFTP(r.Context(), req.Host, func(sc *sftpClient) error {
-			_, dErr := sc.Download(req.Path, &buf, 200*1024*1024)
+			_, dErr := sc.Download(req.Path, lw, 0)
 			return dErr
 		})
 		if err != nil {
-			writeJSON(w, http.StatusBadGateway, map[string]any{"error": err.Error()})
+			if !lw.started {
+				writeJSON(w, http.StatusBadGateway, map[string]any{"error": err.Error()})
+			}
 			return
 		}
-		fileName := path.Base(req.Path)
-		w.Header().Set("Content-Type", "application/octet-stream")
-		w.Header().Set("Content-Disposition", fmt.Sprintf("attachment; filename=%q", fileName))
-		w.WriteHeader(http.StatusOK)
-		_, _ = w.Write(buf.Bytes())
+		if !lw.started {
+			// Empty file (0 bytes) — still emit HTTP 200 attachment headers cleanly.
+			lw.ensureHeaders()
+		}
 		return
 
 	case p == "sftp/upload" && r.Method == http.MethodPost:
@@ -763,4 +787,25 @@ func writeJSON(w http.ResponseWriter, status int, payload any) {
 	w.Header().Set("Content-Type", "application/json; charset=utf-8")
 	w.WriteHeader(status)
 	_ = json.NewEncoder(w).Encode(payload)
+}
+
+type lazyDownloadWriter struct {
+	w        http.ResponseWriter
+	fileName string
+	started  bool
+}
+
+func (lw *lazyDownloadWriter) ensureHeaders() {
+	if lw.started {
+		return
+	}
+	lw.started = true
+	lw.w.Header().Set("Content-Type", "application/octet-stream")
+	lw.w.Header().Set("Content-Disposition", fmt.Sprintf("attachment; filename=%q", lw.fileName))
+	lw.w.WriteHeader(http.StatusOK)
+}
+
+func (lw *lazyDownloadWriter) Write(p []byte) (int, error) {
+	lw.ensureHeaders()
+	return lw.w.Write(p)
 }

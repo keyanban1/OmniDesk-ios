@@ -666,52 +666,80 @@ class TailscaleManager {
     /// Ensures Tailscale is connected and starts (or reuses) the loopback SOCKS5 proxy
     /// backed by `tsnet.Server.Dial`. Must be awaited asynchronously; never blocks main thread.
     func acquireSocks5Proxy(statusCallback: ((String) -> Void)? = nil) async -> Int? {
-        return await Task.detached(priority: .userInitiated) { [weak self] () -> Int? in
-            guard let self = self else { return nil }
+        if Task.isCancelled { return nil }
 
-            guard self.isConfigurationValid() else {
-                statusCallback?(NSLocalizedString("Tailscale is not configured", comment: ""))
-                return nil
-            }
+        guard self.isConfigurationValid() else {
+            statusCallback?(NSLocalizedString("Tailscale is not configured", comment: ""))
+            return nil
+        }
 
-            if self.isAuthKeyExpired() && self.canAutoRegenerateAuthKey() {
-                statusCallback?(NSLocalizedString("Regenerating expired auth key...", comment: ""))
-                _ = self.ensureAuthKeyValid()
-            }
+        if self.isAuthKeyExpired() && self.canAutoRegenerateAuthKey() {
+            statusCallback?(NSLocalizedString("Regenerating expired auth key...", comment: ""))
+            _ = await Task.detached(priority: .userInitiated) { [weak self] in
+                self?.ensureAuthKeyValid() ?? false
+            }.value
+            if Task.isCancelled { return nil }
+        }
 
-            statusCallback?(NSLocalizedString("Connecting to Tailscale...", comment: ""))
-            guard self.ensureConnected() else {
-                return nil
-            }
-
-            // Wait up to 25 seconds for tsnet to reach connected state
-            for _ in 0..<50 {
-                let status = self.getConnectionStatus()
-                let started = self.isStarted()
-                if status == 1 && started {
-                    break
-                } else if status == -1 {
-                    return nil
-                }
-                try? await Task.sleep(nanoseconds: 500_000_000)
-            }
-
-            guard self.getConnectionStatus() == 1 && self.isStarted() else {
-                return nil
-            }
-
-            statusCallback?(NSLocalizedString("Starting local Tailscale proxy...", comment: ""))
-            let port = Int(tsnet_start_socks5_proxy())
-            guard port > 0 else {
-                return nil
-            }
-
-            self.incrementSocks5ProxyActiveCount()
-            self.extendConnectionKeepAlive()
-            self.refreshCachedStatusFromGo()
-            print("[TailscaleManager] Loopback SOCKS5 proxy ready on 127.0.0.1:\(port)")
-            return port
+        statusCallback?(NSLocalizedString("Connecting to Tailscale...", comment: ""))
+        let connected = await Task.detached(priority: .userInitiated) { [weak self] in
+            self?.ensureConnected() ?? false
         }.value
+        guard connected, !Task.isCancelled else {
+            return nil
+        }
+
+        // Wait up to 25 seconds for tsnet to reach connected state, honoring cancellation & needsLogin
+        for _ in 0..<50 {
+            if Task.isCancelled { return nil }
+            let needsLogin = await MainActor.run { UnifiedTailscaleStore.shared.needsLogin }
+            if needsLogin {
+                statusCallback?(NSLocalizedString("Tailscale 需要登录，请前往 Tailscale 设置完成认证", comment: ""))
+                return nil
+            }
+            let status = self.getConnectionStatus()
+            let started = self.isStarted()
+            if status == 1 && started {
+                break
+            } else if status == -1 {
+                return nil
+            }
+            try? await Task.sleep(nanoseconds: 500_000_000)
+        }
+
+        guard !Task.isCancelled, self.getConnectionStatus() == 1 && self.isStarted() else {
+            return nil
+        }
+
+        statusCallback?(NSLocalizedString("Starting local Tailscale proxy...", comment: ""))
+        let port = await Task.detached(priority: .userInitiated) {
+            Int(tsnet_start_socks5_proxy())
+        }.value
+        guard port > 0 else {
+            return nil
+        }
+
+        if Task.isCancelled {
+            // Cancelled before acquiring lease; stop loopback proxy if no other active leases exist
+            if self.hasZeroSocks5ProxyLeases() {
+                DispatchQueue.global(qos: .utility).async {
+                    tsnet_stop_socks5_proxy()
+                }
+            }
+            return nil
+        }
+
+        self.incrementSocks5ProxyActiveCount()
+        self.extendConnectionKeepAlive()
+        self.refreshCachedStatusFromGo()
+        print("[TailscaleManager] Loopback SOCKS5 proxy ready on 127.0.0.1:\(port)")
+        return port
+    }
+
+    private func hasZeroSocks5ProxyLeases() -> Bool {
+        stateLock.lock()
+        defer { stateLock.unlock() }
+        return socks5ProxyActiveCount == 0
     }
 
     private func incrementSocks5ProxyActiveCount() {

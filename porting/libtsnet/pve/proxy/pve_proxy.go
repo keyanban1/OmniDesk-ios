@@ -102,7 +102,7 @@ func (p *PVEProxy) ServeHTTP(w http.ResponseWriter, req *http.Request) {
 // All other query parameters (port, vncticket, etc.) are forwarded verbatim to upstream,
 // except the local bridge "token" parameter which is stripped.
 func (p *PVEProxy) ServeWebSocket(w http.ResponseWriter, req *http.Request) {
-	route, targetURL, _, cfg, err := p.router.Active()
+	route, targetURL, cfg, dialFn, tlsCfg, err := p.router.ActiveDialSnapshot()
 	if err != nil {
 		writeJSONError(w, http.StatusServiceUnavailable, err.Error())
 		return
@@ -133,8 +133,8 @@ func (p *PVEProxy) ServeWebSocket(w http.ResponseWriter, req *http.Request) {
 	injectPVEAuth(upstreamHeaders, cfg.Auth, http.MethodGet)
 
 	dialer := &websocket.Dialer{
-		NetDialContext:   p.router.DialContextForActive(),
-		TLSClientConfig:  p.router.TLSConfig(),
+		NetDialContext:   dialFn,
+		TLSClientConfig:  tlsCfg,
 		HandshakeTimeout: 15 * time.Second,
 		ReadBufferSize:   32 * 1024,
 		WriteBufferSize:  32 * 1024,
@@ -171,21 +171,77 @@ func (p *PVEProxy) ServeWebSocket(w http.ResponseWriter, req *http.Request) {
 	}
 	defer clientConn.Close()
 
-	// Bidirectional pump with synchronized shutdown.
+	// Bidirectional pump with synchronized shutdown, write serialization, and keepalive deadlines.
 	var closeOnce sync.Once
+	done := make(chan struct{})
 	closeBoth := func() {
 		closeOnce.Do(func() {
+			close(done)
 			_ = clientConn.Close()
 			_ = upstreamConn.Close()
 		})
 	}
 
+	var clientWriteMu sync.Mutex
+	var upstreamWriteMu sync.Mutex
+
+	const wsIdleReadTimeout = 90 * time.Second
+	const wsWriteTimeout = 20 * time.Second
+	const wsPingInterval = 25 * time.Second
+
+	_ = clientConn.SetReadDeadline(time.Now().Add(wsIdleReadTimeout))
+	clientConn.SetPongHandler(func(string) error {
+		_ = clientConn.SetReadDeadline(time.Now().Add(wsIdleReadTimeout))
+		return nil
+	})
+	_ = upstreamConn.SetReadDeadline(time.Now().Add(wsIdleReadTimeout))
+	upstreamConn.SetPongHandler(func(string) error {
+		_ = upstreamConn.SetReadDeadline(time.Now().Add(wsIdleReadTimeout))
+		return nil
+	})
+
+	go func() {
+		select {
+		case <-req.Context().Done():
+			closeBoth()
+		case <-done:
+		}
+	}()
+
+	go func() {
+		ticker := time.NewTicker(wsPingInterval)
+		defer ticker.Stop()
+		for {
+			select {
+			case <-done:
+				return
+			case <-ticker.C:
+				clientWriteMu.Lock()
+				_ = clientConn.SetWriteDeadline(time.Now().Add(wsWriteTimeout))
+				err1 := clientConn.WriteMessage(websocket.PingMessage, nil)
+				clientWriteMu.Unlock()
+				if err1 != nil {
+					closeBoth()
+					return
+				}
+				upstreamWriteMu.Lock()
+				_ = upstreamConn.SetWriteDeadline(time.Now().Add(wsWriteTimeout))
+				err2 := upstreamConn.WriteMessage(websocket.PingMessage, nil)
+				upstreamWriteMu.Unlock()
+				if err2 != nil {
+					closeBoth()
+					return
+				}
+			}
+		}
+	}()
+
 	errCh := make(chan error, 2)
 	go func() {
-		errCh <- pumpWS(upstreamConn, clientConn)
+		errCh <- pumpWS(upstreamConn, &upstreamWriteMu, clientConn, wsIdleReadTimeout, wsWriteTimeout)
 	}()
 	go func() {
-		errCh <- pumpWS(clientConn, upstreamConn)
+		errCh <- pumpWS(clientConn, &clientWriteMu, upstreamConn, wsIdleReadTimeout, wsWriteTimeout)
 	}()
 
 	<-errCh
@@ -193,14 +249,19 @@ func (p *PVEProxy) ServeWebSocket(w http.ResponseWriter, req *http.Request) {
 	<-errCh
 }
 
-func pumpWS(dst, src *websocket.Conn) error {
+func pumpWS(dst *websocket.Conn, dstMu *sync.Mutex, src *websocket.Conn, readTimeout, writeTimeout time.Duration) error {
 	for {
+		_ = src.SetReadDeadline(time.Now().Add(readTimeout))
 		msgType, data, err := src.ReadMessage()
 		if err != nil {
 			return err
 		}
-		if err := dst.WriteMessage(msgType, data); err != nil {
-			return err
+		dstMu.Lock()
+		_ = dst.SetWriteDeadline(time.Now().Add(writeTimeout))
+		wErr := dst.WriteMessage(msgType, data)
+		dstMu.Unlock()
+		if wErr != nil {
+			return wErr
 		}
 	}
 }

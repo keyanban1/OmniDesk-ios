@@ -723,7 +723,17 @@ struct ConsoleWebView: UIViewRepresentable {
     }
 
     static func dismantleUIView(_ uiView: WKWebView, coordinator: Coordinator) {
+        uiView.evaluateJavaScript("""
+        try {
+            if (window.rfb && typeof window.rfb.disconnect === 'function') { window.rfb.disconnect(); }
+            if (window.ws && typeof window.ws.close === 'function') { window.ws.close(); }
+            if (window.pingTimer) { clearInterval(window.pingTimer); window.pingTimer = null; }
+        } catch (e) {}
+        """, completionHandler: nil)
+        uiView.stopLoading()
+        uiView.navigationDelegate = nil
         uiView.configuration.userContentController.removeScriptMessageHandler(forName: "pveConsole")
+        uiView.loadHTMLString("", baseURL: nil)
     }
 
     final class Coordinator: NSObject, WKScriptMessageHandler, WKNavigationDelegate {

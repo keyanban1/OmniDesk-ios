@@ -21,12 +21,40 @@ final class BridgeClient {
     private(set) var port: Int = 0
     private(set) var token: String = ""
     private let session: URLSession
+    private let longSession: URLSession
 
     init() {
-        let cfg = URLSessionConfiguration.default
+        let cfg = URLSessionConfiguration.ephemeral
         cfg.timeoutIntervalForRequest = 35
         cfg.timeoutIntervalForResource = 60
+        cfg.urlCache = nil
+        cfg.requestCachePolicy = .reloadIgnoringLocalCacheData
         self.session = URLSession(configuration: cfg)
+
+        let longCfg = URLSessionConfiguration.ephemeral
+        longCfg.timeoutIntervalForRequest = 300
+        longCfg.timeoutIntervalForResource = 3600
+        longCfg.urlCache = nil
+        longCfg.requestCachePolicy = .reloadIgnoringLocalCacheData
+        self.longSession = URLSession(configuration: longCfg)
+    }
+
+    private func sessionFor(timeoutSeconds: TimeInterval?) -> URLSession {
+        if let t = timeoutSeconds, t > 60 {
+            return longSession
+        }
+        return session
+    }
+
+    private func shouldRetryBridgeDisconnect(_ error: Error, method: String, allowRecoveryRetry: Bool) -> Bool {
+        guard allowRecoveryRetry, let urlErr = error as? URLError else { return false }
+        if urlErr.code == .cannotConnectToHost {
+            return true
+        }
+        if urlErr.code == .networkConnectionLost && method.uppercased() == "GET" {
+            return true
+        }
+        return false
     }
 
     var isStarted: Bool {
@@ -397,10 +425,11 @@ final class BridgeClient {
 
         let data: Data
         let response: URLResponse
+        let activeSession = sessionFor(timeoutSeconds: timeoutSeconds)
         do {
-            (data, response) = try await session.data(for: req)
+            (data, response) = try await activeSession.data(for: req)
         } catch {
-            if allowRecoveryRetry && isLocalBridgeDisconnectError(error) {
+            if shouldRetryBridgeDisconnect(error, method: method, allowRecoveryRetry: allowRecoveryRetry) {
                 AppLogger.shared.warn("bridge", "Loopback socket disconnected on \(method) \(path); recovering and retrying")
                 try ensureRunning()
                 return try await requestRawData(
@@ -469,10 +498,11 @@ final class BridgeClient {
 
         let data: Data
         let response: URLResponse
+        let activeSession = sessionFor(timeoutSeconds: timeoutSeconds)
         do {
-            (data, response) = try await session.data(for: req)
+            (data, response) = try await activeSession.data(for: req)
         } catch {
-            if allowRecoveryRetry && isLocalBridgeDisconnectError(error) {
+            if shouldRetryBridgeDisconnect(error, method: "POST", allowRecoveryRetry: allowRecoveryRetry) {
                 AppLogger.shared.warn("bridge", "Loopback socket disconnected on multipart POST \(path); recovering and retrying")
                 try ensureRunning()
                 return try await uploadMultipartJSON(
@@ -498,6 +528,158 @@ final class BridgeClient {
             throw BridgeError.httpError(status, msg)
         }
         return try JSONDecoder().decode(T.self, from: data)
+    }
+
+    /// Streams a local file to a Go multipart endpoint using a disk-staged temporary body file,
+    /// avoiding loading the entire payload into RAM.
+    func uploadMultipartFileJSON<T: Decodable, B: Encodable>(
+        path: String,
+        meta: B,
+        fileURL: URL,
+        fileName: String,
+        timeoutSeconds: TimeInterval = 3600,
+        allowRecoveryRetry: Bool = true
+    ) async throws -> T {
+        guard isStarted, let url = URL(string: "\(baseURLString)\(path)") else {
+            throw BridgeError.notStarted
+        }
+        let boundary = "OmniDeskBoundary-\(UUID().uuidString)"
+        let metaData = try JSONEncoder().encode(meta)
+        let safeFileName = fileName.replacingOccurrences(of: "\"", with: "_")
+
+        let stageDir = FileManager.default.temporaryDirectory.appendingPathComponent("ShellPilotDownloads", isDirectory: true)
+        try? FileManager.default.createDirectory(at: stageDir, withIntermediateDirectories: true)
+        let stagedBodyURL = stageDir.appendingPathComponent("multipart-\(UUID().uuidString).tmp")
+        defer { try? FileManager.default.removeItem(at: stagedBodyURL) }
+
+        try await Task.detached(priority: .utility) {
+            FileManager.default.createFile(atPath: stagedBodyURL.path, contents: nil)
+            let outHandle = try FileHandle(forWritingTo: stagedBodyURL)
+            defer { try? outHandle.close() }
+
+            func writeString(_ s: String) throws {
+                if let d = s.data(using: .utf8) {
+                    try outHandle.write(contentsOf: d)
+                }
+            }
+
+            try writeString("--\(boundary)\r\n")
+            try writeString("Content-Disposition: form-data; name=\"meta\"\r\n")
+            try writeString("Content-Type: application/json\r\n\r\n")
+            try outHandle.write(contentsOf: metaData)
+            try writeString("\r\n")
+
+            try writeString("--\(boundary)\r\n")
+            try writeString("Content-Disposition: form-data; name=\"file\"; filename=\"\(safeFileName)\"\r\n")
+            try writeString("Content-Type: application/octet-stream\r\n\r\n")
+
+            let inHandle = try FileHandle(forReadingFrom: fileURL)
+            defer { try? inHandle.close() }
+            while true {
+                let chunk = try inHandle.read(upToCount: 256 * 1024) ?? Data()
+                if chunk.isEmpty { break }
+                try outHandle.write(contentsOf: chunk)
+            }
+            try writeString("\r\n--\(boundary)--\r\n")
+        }.value
+
+        var req = URLRequest(url: url)
+        req.httpMethod = "POST"
+        req.timeoutInterval = timeoutSeconds
+        req.setValue(currentToken, forHTTPHeaderField: "X-Bridge-Token")
+        req.setValue("multipart/form-data; boundary=\(boundary)", forHTTPHeaderField: "Content-Type")
+
+        let data: Data
+        let response: URLResponse
+        do {
+            (data, response) = try await longSession.upload(for: req, fromFile: stagedBodyURL)
+        } catch {
+            if shouldRetryBridgeDisconnect(error, method: "POST", allowRecoveryRetry: allowRecoveryRetry) {
+                AppLogger.shared.warn("bridge", "Loopback socket disconnected on file upload POST \(path); recovering and retrying")
+                try ensureRunning()
+                return try await uploadMultipartFileJSON(
+                    path: path,
+                    meta: meta,
+                    fileURL: fileURL,
+                    fileName: fileName,
+                    timeoutSeconds: timeoutSeconds,
+                    allowRecoveryRetry: false
+                )
+            }
+            throw error
+        }
+
+        let status = (response as? HTTPURLResponse)?.statusCode ?? 0
+        guard (200..<300).contains(status) else {
+            if let obj = try? JSONSerialization.jsonObject(with: data) as? [String: Any],
+               let errMsg = obj["error"] as? String,
+               !errMsg.isEmpty {
+                throw BridgeError.httpError(status, errMsg)
+            }
+            let msg = String(data: data, encoding: .utf8) ?? "Unknown error"
+            throw BridgeError.httpError(status, msg)
+        }
+        return try JSONDecoder().decode(T.self, from: data)
+    }
+
+    /// Streams a Go binary download directly to a local file without buffering the body in RAM.
+    func downloadRawToFile<B: Encodable>(
+        method: String,
+        path: String,
+        body: B,
+        destinationURL: URL,
+        timeoutSeconds: TimeInterval = 3600,
+        allowRecoveryRetry: Bool = true
+    ) async throws {
+        guard isStarted, let url = URL(string: "\(baseURLString)\(path)") else {
+            throw BridgeError.notStarted
+        }
+        var req = URLRequest(url: url)
+        req.httpMethod = method
+        req.timeoutInterval = timeoutSeconds
+        req.setValue(currentToken, forHTTPHeaderField: "X-Bridge-Token")
+        req.setValue("application/json", forHTTPHeaderField: "Content-Type")
+        req.httpBody = try JSONEncoder().encode(body)
+
+        let tmpURL: URL
+        let response: URLResponse
+        do {
+            (tmpURL, response) = try await longSession.download(for: req)
+        } catch {
+            if shouldRetryBridgeDisconnect(error, method: method, allowRecoveryRetry: allowRecoveryRetry) {
+                AppLogger.shared.warn("bridge", "Loopback socket disconnected on download \(method) \(path); recovering and retrying")
+                try ensureRunning()
+                try await downloadRawToFile(
+                    method: method,
+                    path: path,
+                    body: body,
+                    destinationURL: destinationURL,
+                    timeoutSeconds: timeoutSeconds,
+                    allowRecoveryRetry: false
+                )
+                return
+            }
+            throw error
+        }
+
+        let status = (response as? HTTPURLResponse)?.statusCode ?? 0
+        guard (200..<300).contains(status) else {
+            let errData = (try? Data(contentsOf: tmpURL, options: .mappedIfSafe).prefix(8192)) ?? Data()
+            try? FileManager.default.removeItem(at: tmpURL)
+            if let obj = try? JSONSerialization.jsonObject(with: Data(errData)) as? [String: Any],
+               let errMsg = obj["error"] as? String,
+               !errMsg.isEmpty {
+                throw BridgeError.httpError(status, errMsg)
+            }
+            let msg = String(data: Data(errData), encoding: .utf8) ?? "Unknown error"
+            throw BridgeError.httpError(status, msg)
+        }
+
+        let fm = FileManager.default
+        if fm.fileExists(atPath: destinationURL.path) {
+            try? fm.removeItem(at: destinationURL)
+        }
+        try fm.moveItem(at: tmpURL, to: destinationURL)
     }
 
     func requestEncodableJSON<T: Decodable, B: Encodable>(
@@ -541,14 +723,20 @@ final class BridgeClient {
         streamCfg.timeoutIntervalForRequest = timeoutSeconds
         streamCfg.timeoutIntervalForResource = max(timeoutSeconds, 360)
         let streamSession = URLSession(configuration: streamCfg)
-        defer { streamSession.finishTasksAndInvalidate() }
+        defer {
+            if Task.isCancelled {
+                streamSession.invalidateAndCancel()
+            } else {
+                streamSession.finishTasksAndInvalidate()
+            }
+        }
 
         let bytes: URLSession.AsyncBytes
         let response: URLResponse
         do {
             (bytes, response) = try await streamSession.bytes(for: req)
         } catch {
-            if allowRecoveryRetry && isLocalBridgeDisconnectError(error) {
+            if shouldRetryBridgeDisconnect(error, method: "POST", allowRecoveryRetry: allowRecoveryRetry) {
                 AppLogger.shared.warn("bridge", "Loopback socket disconnected on stream POST \(path); recovering and retrying")
                 try ensureRunning()
                 try await streamNDJSONLines(
@@ -608,10 +796,11 @@ final class BridgeClient {
 
         let data: Data
         let response: URLResponse
+        let activeSession = sessionFor(timeoutSeconds: timeoutSeconds)
         do {
-            (data, response) = try await session.data(for: req)
+            (data, response) = try await activeSession.data(for: req)
         } catch {
-            if allowRecoveryRetry && isLocalBridgeDisconnectError(error) {
+            if shouldRetryBridgeDisconnect(error, method: method, allowRecoveryRetry: allowRecoveryRetry) {
                 AppLogger.shared.warn("bridge", "Loopback socket disconnected on \(method) \(path); recovering and retrying")
                 try ensureRunning()
                 return try await requestRawJSON(

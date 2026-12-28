@@ -6,15 +6,46 @@ enum KeychainStore {
 
     static func save(_ value: String, account: String) {
         guard let data = value.data(using: .utf8) else { return }
-        delete(account: account)
-        let query: [String: Any] = [
+        let searchQuery: [String: Any] = [
+            kSecClass as String: kSecClassGenericPassword,
+            kSecAttrService as String: service,
+            kSecAttrAccount as String: account
+        ]
+        let attributesToUpdate: [String: Any] = [
+            kSecValueData as String: data,
+            kSecAttrAccessible as String: kSecAttrAccessibleAfterFirstUnlockThisDeviceOnly
+        ]
+        let updateStatus = SecItemUpdate(searchQuery as CFDictionary, attributesToUpdate as CFDictionary)
+        if updateStatus == errSecSuccess {
+            return
+        }
+        if updateStatus != errSecItemNotFound {
+            // Accessibility class change on existing item may require delete-then-add only if add succeeds
+            let addQuery: [String: Any] = [
+                kSecClass as String: kSecClassGenericPassword,
+                kSecAttrService as String: service,
+                kSecAttrAccount as String: account,
+                kSecValueData as String: data,
+                kSecAttrAccessible as String: kSecAttrAccessibleAfterFirstUnlockThisDeviceOnly
+            ]
+            SecItemDelete(searchQuery as CFDictionary)
+            let retryStatus = SecItemAdd(addQuery as CFDictionary, nil)
+            if retryStatus != errSecSuccess {
+                AppLogger.shared.error("keychain", "SecItemAdd failed for \(account): OSStatus \(retryStatus)")
+            }
+            return
+        }
+        let addQuery: [String: Any] = [
             kSecClass as String: kSecClassGenericPassword,
             kSecAttrService as String: service,
             kSecAttrAccount as String: account,
             kSecValueData as String: data,
-            kSecAttrAccessible as String: kSecAttrAccessibleAfterFirstUnlock
+            kSecAttrAccessible as String: kSecAttrAccessibleAfterFirstUnlockThisDeviceOnly
         ]
-        SecItemAdd(query as CFDictionary, nil)
+        let addStatus = SecItemAdd(addQuery as CFDictionary, nil)
+        if addStatus != errSecSuccess {
+            AppLogger.shared.error("keychain", "SecItemAdd failed for \(account): OSStatus \(addStatus)")
+        }
     }
 
     static func load(account: String) -> String? {

@@ -16,6 +16,7 @@ import (
 	"strconv"
 	"strings"
 	"sync"
+	"sync/atomic"
 	"time"
 
 	"me.wsen.scrcpy-tsnet/pve/applog"
@@ -106,11 +107,13 @@ type Relay struct {
 	directDialer       func(ctx context.Context, network, address string) (net.Conn, error)
 	siteProbeTLSConfig *tls.Config // optional test-only TLS override for probeSite
 
-	cfg       RelayConfig
-	listener  net.Listener
-	localPort int
-	cancel    context.CancelFunc
-	lastError string
+	cfg          RelayConfig
+	listener     net.Listener
+	localPort    int
+	cancel       context.CancelFunc
+	lastError    string
+	serveRunning atomic.Bool
+	connSem      chan struct{}
 }
 
 // NewRelay creates a Relay backed by the shared Tailscale dialer.
@@ -129,6 +132,7 @@ func NewRelay(tsDialer tsadapter.Dialer, logger *applog.Logger) *Relay {
 			Mode:      ModeBuiltin,
 			Transport: TransportAuto,
 		},
+		connSem: make(chan struct{}, 256),
 	}
 }
 
@@ -140,14 +144,14 @@ func (r *Relay) EnsureListening() (RelayState, error) {
 	port := r.localPort
 	r.mu.Unlock()
 
-	if ln != nil && port > 0 && isPortAlive(port) {
+	if ln != nil && port > 0 && r.serveRunning.Load() && isPortAlive(port) {
 		return r.State(), nil
 	}
 
 	r.mu.Lock()
 	defer r.mu.Unlock()
 
-	if r.listener != nil && r.localPort > 0 && isPortAlive(r.localPort) {
+	if r.listener != nil && r.localPort > 0 && r.serveRunning.Load() && isPortAlive(r.localPort) {
 		return r.stateLocked(), nil
 	}
 
@@ -165,6 +169,7 @@ func (r *Relay) EnsureListening() (RelayState, error) {
 	r.localPort = newPort
 	r.cancel = cancel
 	r.lastError = ""
+	r.serveRunning.Store(true)
 
 	if r.logger != nil {
 		r.logger.Info("proxyweb", "SOCKS5 relay listening on 127.0.0.1:%d (mode=%s transport=%s)",
@@ -389,6 +394,17 @@ func (r *Relay) probeSite(parent context.Context, cfg RelayConfig, host string) 
 }
 
 func (r *Relay) serveLoop(ctx context.Context, ln net.Listener) {
+	defer func() {
+		r.mu.Lock()
+		if r.listener == ln {
+			r.serveRunning.Store(false)
+			_ = ln.Close()
+			r.listener = nil
+		}
+		r.mu.Unlock()
+	}()
+
+	var tempDelay time.Duration
 	for {
 		conn, err := ln.Accept()
 		if err != nil {
@@ -399,11 +415,55 @@ func (r *Relay) serveLoop(ctx context.Context, ln net.Listener) {
 				if errors.Is(err, net.ErrClosed) {
 					return
 				}
-				log.Printf("[ProxyWeb] Accept error: %v", err)
-				return
+				// Backoff and retry transient Accept errors (e.g. EMFILE / brief socket pressure)
+				if tempDelay == 0 {
+					tempDelay = 10 * time.Millisecond
+				} else {
+					tempDelay *= 2
+					if tempDelay > 500*time.Millisecond {
+						tempDelay = 500 * time.Millisecond
+					}
+				}
+				log.Printf("[ProxyWeb] Accept error (retrying in %v): %v", tempDelay, err)
+				select {
+				case <-time.After(tempDelay):
+					continue
+				case <-ctx.Done():
+					return
+				}
 			}
 		}
-		go r.handleClientConn(ctx, conn)
+		tempDelay = 0
+		if r.connSem != nil {
+			select {
+			case r.connSem <- struct{}{}:
+				go func(c net.Conn) {
+					defer func() { <-r.connSem }()
+					r.handleClientConn(ctx, c)
+				}(conn)
+			default:
+				_ = conn.Close()
+			}
+		} else {
+			go r.handleClientConn(ctx, conn)
+		}
+	}
+}
+
+func isLoopbackTarget(host string) bool {
+	h := strings.ToLower(strings.TrimSpace(host))
+	if h == "localhost" {
+		return true
+	}
+	if ip := net.ParseIP(h); ip != nil && ip.IsLoopback() {
+		return true
+	}
+	return false
+}
+
+func closeWriteConn(c net.Conn) {
+	if cw, ok := c.(interface{ CloseWrite() error }); ok {
+		_ = cw.CloseWrite()
 	}
 }
 
@@ -469,7 +529,14 @@ func (r *Relay) handleClientConn(ctx context.Context, clientConn net.Conn) {
 
 	r.mu.RLock()
 	cfg := r.cfg
+	selfPort := r.localPort
 	r.mu.RUnlock()
+
+	// Prevent recursive self-dialing / loopback relay amplification DoS.
+	if selfPort > 0 && targetPort == selfPort && isLoopbackTarget(targetHost) {
+		_ = writeSOCKS5Reply(clientConn, socks5RepUnreach)
+		return
+	}
 
 	dialCtx, dialCancel := context.WithTimeout(ctx, 18*time.Second)
 	remoteConn, err := r.dialTargetViaConfig(dialCtx, cfg, targetHost, targetPort)
@@ -491,18 +558,29 @@ func (r *Relay) handleClientConn(ctx context.Context, clientConn net.Conn) {
 		return
 	}
 
+	// Full-duplex relay with proper TCP half-close propagation and bounded drain.
 	done := make(chan struct{}, 2)
 	go func() {
 		_, _ = io.Copy(remoteConn, clientConn)
+		closeWriteConn(remoteConn)
 		done <- struct{}{}
 	}()
 	go func() {
 		_, _ = io.Copy(clientConn, remoteConn)
+		closeWriteConn(clientConn)
 		done <- struct{}{}
 	}()
 
 	select {
 	case <-done:
+		// Wait briefly for the reverse half-closed direction to finish flushing.
+		drainTimer := time.NewTimer(5 * time.Second)
+		select {
+		case <-done:
+		case <-drainTimer.C:
+		case <-ctx.Done():
+		}
+		drainTimer.Stop()
 	case <-ctx.Done():
 	}
 }

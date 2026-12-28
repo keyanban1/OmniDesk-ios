@@ -375,8 +375,8 @@ struct SessionCreateView: View {
                             .onChange(of: useTailscale) { newValue in
                                 sessionModel.useTailscale = newValue
                                 if newValue {
-                                    // Check if Tailscale Auth Key is set
-                                    if appSettings.tailscaleAuthKey.isEmpty {
+                                    // Support both Auth Key / OAuth and Safari web-logged-in Tailscale state
+                                    if !TailscaleManager.shared.isConfigurationValid() {
                                         // If not set, show Tailscale Auth settings
                                         showingTailscaleAuth = true
                                         // Temporarily disable the toggle until auth is set
@@ -863,8 +863,12 @@ struct SessionCreateView: View {
             .navigationBarTitle(isEditMode ? "Edit Session" : "Create Session", displayMode: .inline)
             .onAppear {
                 // Always initialize local inputs from session model when view appears.
-                // This ensures values are populated when reopening the editor.
-                hostInput = sessionModel.host
+                // For .web sessions, preserve full URL (scheme + host + port + path).
+                if sessionModel.deviceType == .web && !sessionModel.webOptions.urlString.isEmpty {
+                    hostInput = sessionModel.webOptions.urlString
+                } else {
+                    hostInput = sessionModel.host
+                }
                 portInput = sessionModel.port
                 if isEditMode {
                     selectedProtocol = sessionModel.deviceType
@@ -890,7 +894,7 @@ struct SessionCreateView: View {
                 selectedSSHAuthMethod = sessionModel.sshOptions.authMethod
                 selectedSSHThemeId = sessionModel.sshOptions.themeId
                 selectedSSHFontSize = sessionModel.sshOptions.fontSize
-                if isEditMode && sshPassword.isEmpty && sshPrivateKey.isEmpty {
+                if isEditMode && sessionModel.deviceType == .ssh && sshPassword.isEmpty && sshPrivateKey.isEmpty {
                     let savedCreds = SSHKeyStore.shared.loadCredentials(for: sessionModel.id)
                     sshPassword = savedCreds.password
                     sshPrivateKey = savedCreds.privateKey
@@ -984,8 +988,8 @@ struct SessionCreateView: View {
         }
         .onChange(of: showingTailscaleAuth) { isShowing in
             if !isShowing && returnedFromTailscaleAuth {
-                // Check if auth key was set after returning from Tailscale Auth
-                if !appSettings.tailscaleAuthKey.isEmpty {
+                // Check if Tailscale is now configured (Auth Key, OAuth, or Safari web login)
+                if TailscaleManager.shared.isConfigurationValid() {
                     useTailscale = true
                     sessionModel.useTailscale = true
                 }
@@ -993,12 +997,7 @@ struct SessionCreateView: View {
             }
         }
         .onAppear {
-            // On view appear, if this is edit mode and Tailscale auth key is set,
-            // keep the current useTailscale state. If it's create mode and auth key is set,
-            // we can optionally suggest using Tailscale but don't force it.
-            if isEditMode && sessionModel.useTailscale && appSettings.tailscaleAuthKey.isEmpty {
-                // If editing a session that had Tailscale enabled but auth key is now missing,
-                // disable Tailscale for safety
+            if isEditMode && sessionModel.useTailscale && !TailscaleManager.shared.isConfigurationValid() {
                 useTailscale = false
                 sessionModel.useTailscale = false
             }
@@ -1132,8 +1131,8 @@ struct SessionCreateView: View {
             }
         }
         
-        // Check Tailscale configuration
-        if sessionModel.useTailscale && appSettings.tailscaleAuthKey.isEmpty {
+        // Check Tailscale configuration (supports Auth Key, OAuth, and Safari web login state)
+        if sessionModel.useTailscale && !TailscaleManager.shared.isConfigurationValid() {
             validationErrorMessage = NSLocalizedString("Tailscale authentication is required but not configured.", comment: "Validation: tailscale not configured")
             return false
         }

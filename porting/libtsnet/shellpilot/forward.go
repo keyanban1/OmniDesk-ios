@@ -152,11 +152,79 @@ func (fm *forwardManager) Start(ctx context.Context, cfg ForwardRuleConfig) (For
 	fm.mu.Unlock()
 
 	go fm.acceptLoop(runCtx, af)
+	go fm.monitorForwardSSH(runCtx, af)
 
 	if fm.logger != nil {
 		fm.logger.Info("shell", "started SSH local forward %s: %s -> %s via %s", cfg.Name, af.listenAddr, remoteAddr, cfg.Host.Name)
 	}
 	return af.status(), nil
+}
+
+// monitorForwardSSH watches SSH connection liveness and tears down zombie listeners
+// if the underlying SSH transport drops (e.g. after NAT timeout or iOS backgrounding).
+func (fm *forwardManager) monitorForwardSSH(ctx context.Context, af *activeForward) {
+	waitCh := make(chan error, 1)
+	go func() {
+		waitCh <- af.chain.client.Wait()
+	}()
+
+	ticker := time.NewTicker(25 * time.Second)
+	defer ticker.Stop()
+
+	failures := 0
+	for {
+		select {
+		case <-ctx.Done():
+			return
+		case err := <-waitCh:
+			if err != nil {
+				af.setErr(err)
+			}
+			fm.stopIfSame(af)
+			return
+		case <-ticker.C:
+			kaCh := make(chan error, 1)
+			go func() {
+				_, _, err := af.chain.client.SendRequest("keepalive@openssh.com", true, nil)
+				kaCh <- err
+			}()
+			select {
+			case err := <-kaCh:
+				if err != nil {
+					failures++
+					if failures >= 2 {
+						af.setErr(err)
+						fm.stopIfSame(af)
+						return
+					}
+				} else {
+					failures = 0
+				}
+			case <-time.After(10 * time.Second):
+				af.setErr(errors.New("SSH 转发心跳超时"))
+				fm.stopIfSame(af)
+				return
+			case <-ctx.Done():
+				return
+			}
+		}
+	}
+}
+
+func (fm *forwardManager) stopIfSame(af *activeForward) {
+	fm.mu.Lock()
+	cur, ok := fm.forwards[af.id]
+	if ok && cur == af {
+		delete(fm.forwards, af.id)
+	} else {
+		ok = false
+	}
+	fm.mu.Unlock()
+	if ok {
+		af.cancel()
+		_ = af.listener.Close()
+		af.chain.Close()
+	}
 }
 
 func (fm *forwardManager) acceptLoop(ctx context.Context, af *activeForward) {

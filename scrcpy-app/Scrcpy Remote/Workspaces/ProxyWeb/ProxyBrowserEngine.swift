@@ -8,6 +8,7 @@
 //  WKDownloadDelegate -> ProxyDownloadManager, and isolates cookies/cache from LinkDesk.
 //
 
+import Combine
 import Foundation
 import SwiftUI
 import WebKit
@@ -387,7 +388,32 @@ final class ProxyBrowserEngine: NSObject, ObservableObject, WKNavigationDelegate
     private var activeRelayPort: Int = 0
     private var incognitoDataStore: WKWebsiteDataStore? = nil
     private var toastWorkItem: DispatchWorkItem? = nil
+    private var relaySyncCancellable: AnyCancellable? = nil
     private let wssBridge = WebSocketSelfSignedBridge()
+
+    override init() {
+        super.init()
+        relaySyncCancellable = ProxyWebStore.shared.$relayState
+            .receive(on: DispatchQueue.main)
+            .sink { [weak self] newState in
+                Task { @MainActor [weak self] in
+                    self?.handleExternalRelayStateUpdate(newState)
+                }
+            }
+    }
+
+    private func handleExternalRelayStateUpdate(_ newState: ProxyRelayState) {
+        guard !tabs.isEmpty, needsLoopbackRelay else { return }
+        guard newState.listening, newState.localPort > 0, newState.localPort != activeRelayPort else { return }
+        activeRelayPort = newState.localPort
+        _ = resolvedWebsiteDataStore()
+        wssBridge.updateRoute(
+            useTailscale: true,
+            socks5Port: activeRelayPort,
+            allowSelfSignedCert: ProxyWebStore.shared.allowSelfSignedWebCert
+        )
+        AppLogger.shared.info("proxyweb", "Synced rebound loopback relay port \(activeRelayPort) to active browser engine")
+    }
 
     var activeTab: ProxyBrowserTab? {
         if let id = activeTabId, let match = tabs.first(where: { $0.id == id }) {
@@ -553,11 +579,16 @@ final class ProxyBrowserEngine: NSObject, ObservableObject, WKNavigationDelegate
         }
 
         if #available(iOS 17.0, *) {
-            if needsLoopbackRelay,
-               activeRelayPort > 0,
-               let port = NWEndpoint.Port(rawValue: UInt16(activeRelayPort)) {
-                let endpoint = NWEndpoint.hostPort(host: .ipv4(.loopback), port: port)
-                store.proxyConfigurations = [ProxyConfiguration(socksv5Proxy: endpoint)]
+            if needsLoopbackRelay {
+                if activeRelayPort > 0,
+                   let port = NWEndpoint.Port(rawValue: UInt16(activeRelayPort)) {
+                    let endpoint = NWEndpoint.hostPort(host: .ipv4(.loopback), port: port)
+                    store.proxyConfigurations = [ProxyConfiguration(socksv5Proxy: endpoint)]
+                } else {
+                    // Fail-closed: never silently fall back to direct network when a proxy profile is active.
+                    let failClosedEndpoint = NWEndpoint.hostPort(host: .ipv4(.loopback), port: NWEndpoint.Port(integerLiteral: 1))
+                    store.proxyConfigurations = [ProxyConfiguration(socksv5Proxy: failClosedEndpoint)]
+                }
             } else {
                 store.proxyConfigurations = []
             }
@@ -886,7 +917,7 @@ final class ProxyBrowserEngine: NSObject, ObservableObject, WKNavigationDelegate
             }
         }
         let targetHost = (mediaURL.host ?? "").lowercased()
-        let pageHost = (URL(string: tab.urlString)?.host ?? "").lowercased()
+        let targetPath = mediaURL.path.isEmpty ? "/" : mediaURL.path
         let isHTTPS = mediaURL.scheme?.lowercased() == "https"
         let now = Date()
 
@@ -897,15 +928,25 @@ final class ProxyBrowserEngine: NSObject, ObservableObject, WKNavigationDelegate
             if c.isSecure && !isHTTPS { continue }
             let dom = c.domain.lowercased().trimmingCharacters(in: CharacterSet(charactersIn: "."))
             guard !dom.isEmpty else { continue }
+            // Strict target-host + path match (never leak pageHost cookies to third-party CDN domains)
             let matchesTarget = targetHost == dom || targetHost.hasSuffix("." + dom)
-            let matchesPage = !pageHost.isEmpty && (pageHost == dom || pageHost.hasSuffix("." + dom))
-            if matchesTarget || matchesPage {
+            let cookiePath = c.path.isEmpty ? "/" : c.path
+            let matchesPath = targetPath == cookiePath
+                || targetPath.hasPrefix(cookiePath.hasSuffix("/") ? cookiePath : cookiePath + "/")
+            if matchesTarget && matchesPath {
                 if seenNames.insert(c.name).inserted {
                     pairs.append("\(c.name)=\(c.value)")
                 }
             }
         }
         return pairs.joined(separator: "; ")
+    }
+
+    func webViewWebContentProcessDidTerminate(_ webView: WKWebView) {
+        if let tab = tabs.first(where: { $0.webView === webView }) {
+            AppLogger.shared.warn("proxyweb", "WebContent process terminated; reloading tab \(tab.urlString)")
+            webView.reload()
+        }
     }
 
     private func topMostViewController() -> UIViewController? {

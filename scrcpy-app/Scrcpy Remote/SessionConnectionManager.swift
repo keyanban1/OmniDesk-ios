@@ -273,7 +273,9 @@ typealias ActionConfirmationCallback = (ScrcpyAction, @escaping () -> Void) -> V
                 self.executePendingActionIfNeeded()
 
                 // 连接成功后，延迟清理回调以避免 ConnectionStatusView 在后台运行
+                let successAttemptId = self.connectionAttemptId
                 DispatchQueue.main.asyncAfter(deadline: .now() + 1.0) {
+                    guard self.connectionAttemptId == successAttemptId else { return }
                     self.cleanupCallbacksAfterSuccess()
                 }
 
@@ -293,13 +295,16 @@ typealias ActionConfirmationCallback = (ScrcpyAction, @escaping () -> Void) -> V
                 self.saveCurrentSessionIfAutoReconnectEnabled()
 
                 // 延迟执行待执行的动作，确保界面完全显示
+                let createdAttemptId = self.connectionAttemptId
                 DispatchQueue.main.asyncAfter(deadline: .now() + 1.5) {
+                    guard self.connectionAttemptId == createdAttemptId else { return }
                     print("⏰ [SessionConnectionManager] Window created delay completed, executing pending action")
                     self.executePendingActionIfNeeded()
                 }
 
                 // 连接成功后，延迟清理回调以避免 ConnectionStatusView 在后台运行
                 DispatchQueue.main.asyncAfter(deadline: .now() + 2.0) {
+                    guard self.connectionAttemptId == createdAttemptId else { return }
                     self.cleanupCallbacksAfterSuccess()
                 }
                 
@@ -377,10 +382,14 @@ typealias ActionConfirmationCallback = (ScrcpyAction, @escaping () -> Void) -> V
                     self.cancelVNCAutoReconnect(clearStatusMessage: false)
                 }
 
-                // Release any Tailscale port forward and stale client state from the failed attempt
-                // so subsequent VNC / ADB retries start completely clean.
+                // Release only this session's Tailscale port forward and stale client state
+                // without tearing down unrelated forwards.
                 if self.isUsingTailscale {
-                    _ = SessionNetworking.shared.stopAllForwarding()
+                    if let sid = self.currentSession?.id ?? self.connectingSession?.id {
+                        _ = SessionNetworking.shared.stopForwarding(for: sid)
+                    } else {
+                        _ = SessionNetworking.shared.stopAllForwarding()
+                    }
                 }
                 self.currentSession = nil
                 self.connectingSession = nil
@@ -394,7 +403,9 @@ typealias ActionConfirmationCallback = (ScrcpyAction, @escaping () -> Void) -> V
                 
                 // 连接失败后，不自动清理，等待用户主动 dismiss
                 // 只清理回调以避免重复调用
+                let failedAttemptId = self.connectionAttemptId
                 DispatchQueue.main.asyncAfter(deadline: .now() + 1.0) {
+                    guard self.connectionAttemptId == failedAttemptId else { return }
                     self.cleanupCallbacksAfterFailure()
                 }
                 
@@ -771,7 +782,12 @@ typealias ActionConfirmationCallback = (ScrcpyAction, @escaping () -> Void) -> V
             guard let self = self else { return }
             do {
                 var connectionInfo = await SessionNetworking.shared.getConnectionInfo(for: session)
-                if Task.isCancelled { return }
+                if Task.isCancelled {
+                    if connectionInfo?.isUsingTailscale == true {
+                        _ = SessionNetworking.shared.stopForwarding(for: session.id)
+                    }
+                    return
+                }
 
                 // 如果是 Tailscale 连接且首次获取信息失败（且并非等待网页登录），则重试一次（重建 tsnet 节点）
                 let tsNeedsLogin = await MainActor.run { UnifiedTailscaleStore.shared.needsLogin }
@@ -788,7 +804,12 @@ typealias ActionConfirmationCallback = (ScrcpyAction, @escaping () -> Void) -> V
                     connectionInfo = await SessionNetworking.shared.getConnectionInfo(for: session)
                 }
 
-                if Task.isCancelled { return }
+                if Task.isCancelled {
+                    if connectionInfo?.isUsingTailscale == true {
+                        _ = SessionNetworking.shared.stopForwarding(for: session.id)
+                    }
+                    return
+                }
 
                 guard let finalConnectionInfo = connectionInfo else {
                     await MainActor.run {
@@ -987,13 +1008,18 @@ typealias ActionConfirmationCallback = (ScrcpyAction, @escaping () -> Void) -> V
         preserveLastSession: Bool = false
     ) {
         let wasConnected = currentSession != nil
+        let previousSessionId = currentSession?.id ?? connectingSession?.id
         let previousHost = actualHost
         let previousPort = actualPort
         let wasUsingTailscale = isUsingTailscale
 
-        // 确保被断开或清理的 Tailscale 转发释放本地端口（防止被动断开泄漏）
+        // 仅释放当前会话对应的 Tailscale 转发，避免误杀其他工作区/页面的端口转发
         if wasUsingTailscale {
-            _ = SessionNetworking.shared.stopAllForwarding()
+            if let sid = previousSessionId {
+                _ = SessionNetworking.shared.stopForwarding(for: sid)
+            } else {
+                _ = SessionNetworking.shared.stopAllForwarding()
+            }
         }
 
         currentSession = nil
@@ -1037,7 +1063,9 @@ typealias ActionConfirmationCallback = (ScrcpyAction, @escaping () -> Void) -> V
 
         if clearCallbacks {
             currentConnectionCallback = nil
+            let clearAttemptId = self.connectionAttemptId
             DispatchQueue.main.asyncAfter(deadline: .now() + 2.0) {
+                guard self.connectionAttemptId == clearAttemptId else { return }
                 self.currentErrorCallback = nil
             }
         }
@@ -1152,12 +1180,7 @@ typealias ActionConfirmationCallback = (ScrcpyAction, @escaping () -> Void) -> V
             )
         }
 
-        // 清理端口转发
-        if isUsingTailscale {
-            _ = SessionNetworking.shared.stopAllForwarding()
-        }
-
-        // 清理当前会话并停止相关资源
+        // 清理当前会话并停止相关资源（包含仅停止当前会话的 Tailscale 转发）
         clearCurrentSession(
             clearPendingAction: clearPendingAction,
             clearCallbacks: clearCallbacks,

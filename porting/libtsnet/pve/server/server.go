@@ -122,6 +122,7 @@ func (s *BridgeServer) Start(bindAddr string) (StartInfo, error) {
 	}
 	s.bindAddr = bindAddr
 	s.stopped = false
+	s.logger.Reopen()
 
 	ln, port, err := s.bindListenerLocked(0)
 	if err != nil {
@@ -315,6 +316,9 @@ func (s *BridgeServer) Stop(ctx context.Context) error {
 		}
 	} else if ln != nil {
 		_ = ln.Close()
+	}
+	if s.logger != nil {
+		_ = s.logger.Close()
 	}
 
 	if s.proxyWeb != nil {

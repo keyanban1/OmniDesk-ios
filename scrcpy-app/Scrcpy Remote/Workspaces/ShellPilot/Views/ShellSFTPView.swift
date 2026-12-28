@@ -43,6 +43,8 @@ struct ShellSFTPView: View {
     @State private var isTransferring: Bool = false
     @State private var transferStatus: String? = nil
     @State private var errorText: String? = nil
+    @State private var actionErrorText: String? = nil
+    @State private var loadGeneration: UInt64 = 0
 
     @State private var showUploadImporter: Bool = false
     @State private var showMkdirAlert: Bool = false
@@ -269,6 +271,17 @@ struct ShellSFTPView: View {
                 }
             } message: {
                 Text("将在 \(currentPath) 下创建新目录")
+            }
+            .alert(
+                "操作失败",
+                isPresented: Binding(
+                    get: { actionErrorText != nil },
+                    set: { if !$0 { actionErrorText = nil } }
+                )
+            ) {
+                Button("好", role: .cancel) {}
+            } message: {
+                Text(actionErrorText ?? "")
             }
             .alert(
                 "重命名",
@@ -655,27 +668,45 @@ struct ShellSFTPView: View {
             .listStyle(.insetGrouped)
             .scrollContentBackground(.hidden)
             .refreshable {
-                await loadDirectory(path: currentPath)
+                await Task { @MainActor in
+                    await loadDirectory(path: currentPath)
+                }.value
             }
         }
     }
 
     // MARK: - SFTP Actions
 
+    private func isCancellation(_ error: Error) -> Bool {
+        if error is CancellationError { return true }
+        if let urlErr = error as? URLError, urlErr.code == .cancelled { return true }
+        let ns = error as NSError
+        return ns.domain == NSURLErrorDomain && ns.code == NSURLErrorCancelled
+    }
+
     private func loadDirectory(path: String) async {
         guard let host = selectedHost else { return }
+        loadGeneration &+= 1
+        let gen = loadGeneration
         loadedHostId = host.id
         isLoading = true
         errorText = nil
-        defer { isLoading = false }
+        defer {
+            if loadGeneration == gen {
+                isLoading = false
+            }
+        }
         do {
             let res = try await store.sftpList(host: host, path: path)
+            guard loadGeneration == gen else { return }
             currentPath = res.path
             entries = res.entries
             if host.osVendorId.isEmpty {
                 Task { await store.detectHostOS(host) }
             }
         } catch {
+            guard loadGeneration == gen else { return }
+            if isCancellation(error) { return }
             errorText = error.localizedDescription
         }
     }
@@ -689,7 +720,7 @@ struct ShellSFTPView: View {
             try await store.sftpMkdir(host: host, path: target)
             await loadDirectory(path: currentPath)
         } catch {
-            errorText = error.localizedDescription
+            actionErrorText = error.localizedDescription
         }
     }
 
@@ -702,7 +733,7 @@ struct ShellSFTPView: View {
             try await store.sftpRename(host: host, oldPath: entry.path, newPath: newPath)
             await loadDirectory(path: currentPath)
         } catch {
-            errorText = error.localizedDescription
+            actionErrorText = error.localizedDescription
         }
     }
 
@@ -712,7 +743,7 @@ struct ShellSFTPView: View {
             try await store.sftpRemove(host: host, path: entry.path, isDir: entry.isDir)
             await loadDirectory(path: currentPath)
         } catch {
-            errorText = error.localizedDescription
+            actionErrorText = error.localizedDescription
         }
     }
 
@@ -728,7 +759,7 @@ struct ShellSFTPView: View {
             let res = try await store.sftpReadText(host: host, path: entry.path)
             editingFile = SFTPTextEditSession(path: res.path, fileName: entry.name, content: res.content)
         } catch {
-            errorText = error.localizedDescription
+            actionErrorText = error.localizedDescription
         }
     }
 
@@ -751,7 +782,9 @@ struct ShellSFTPView: View {
             }
         } catch {
             transferStatus = nil
-            errorText = error.localizedDescription
+            if !isCancellation(error) {
+                actionErrorText = error.localizedDescription
+            }
         }
     }
 
@@ -759,7 +792,7 @@ struct ShellSFTPView: View {
         guard let host = selectedHost else { return }
         switch result {
         case .failure(let err):
-            errorText = err.localizedDescription
+            actionErrorText = err.localizedDescription
         case .success(let urls):
             guard let url = urls.first else { return }
             Task {
@@ -772,12 +805,11 @@ struct ShellSFTPView: View {
                     if granted { url.stopAccessingSecurityScopedResource() }
                 }
                 do {
-                    let data = try Data(contentsOf: url)
                     let remotePath = joinRemotePath(base: currentPath, name: url.lastPathComponent)
-                    let res = try await store.sftpUploadFile(
+                    let res = try await store.sftpUploadFileURL(
                         host: host,
                         remotePath: remotePath,
-                        fileData: data,
+                        fileURL: url,
                         fileName: url.lastPathComponent
                     )
                     transferStatus = "已上传 \(url.lastPathComponent) (\(ByteCountFormatter.string(fromByteCount: res.written, countStyle: .file)))"
@@ -787,7 +819,9 @@ struct ShellSFTPView: View {
                     }
                 } catch {
                     transferStatus = nil
-                    errorText = error.localizedDescription
+                    if !isCancellation(error) {
+                        actionErrorText = error.localizedDescription
+                    }
                 }
             }
         }

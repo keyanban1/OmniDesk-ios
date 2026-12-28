@@ -44,9 +44,9 @@ static int write_rescaled_packet(AVFormatContext *out_ctx,
     if (pkt->dts != AV_NOPTS_VALUE) {
         if (last_dts[out_idx] != AV_NOPTS_VALUE && pkt->dts <= last_dts[out_idx]) {
             pkt->dts = last_dts[out_idx] + 1;
-            if (pkt->pts != AV_NOPTS_VALUE && pkt->pts < pkt->dts) {
-                pkt->pts = pkt->dts;
-            }
+        }
+        if (pkt->pts != AV_NOPTS_VALUE && pkt->pts < pkt->dts) {
+            pkt->pts = pkt->dts;
         }
         last_dts[out_idx] = pkt->dts;
     }
@@ -66,6 +66,10 @@ int proxy_media_remux_to_mp4(const char *input_path,
                              size_t err_buf_len) {
     if (!input_path || !output_path || input_path[0] == '\0' || output_path[0] == '\0') {
         set_err(err_buf, err_buf_len, "Invalid input or output path", 0);
+        return AVERROR(EINVAL);
+    }
+    if (strcmp(input_path, output_path) == 0) {
+        set_err(err_buf, err_buf_len, "Input and output paths must differ to prevent in-place truncation", 0);
         return AVERROR(EINVAL);
     }
 

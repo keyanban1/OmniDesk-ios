@@ -271,7 +271,10 @@ final class ShellTerminalTab: ObservableObject, Identifiable {
     private var pendingOutputBytes: Int = 0
     private var typedLineBuffer: String = ""
     private var recentOutputTail: String = ""
-    private var transcriptBuffer: String = ""
+    private var rawTranscriptChunks: [String] = []
+    private var rawTranscriptCharCount: Int = 0
+    private var appliedThemeId: String = ""
+    private var appliedFontSize: Double = 0
     private static let ansiRegex = try? NSRegularExpression(pattern: "\\x1B\\[[0-9;?]*[ -/]*[@-~]|\\x1B\\][^\\x07\\x1B]*(?:\\x07|\\x1B\\\\)", options: [])
     var wasConnectedBeforeBackground: Bool = false
 
@@ -326,8 +329,13 @@ final class ShellTerminalTab: ObservableObject, Identifiable {
         return tv
     }
 
-    func applyThemeAndFont(to explicitView: ShellPilotTerminalView? = nil) {
+    func applyThemeAndFont(to explicitView: ShellPilotTerminalView? = nil, force: Bool = false) {
         guard let tv = explicitView ?? ownedTerminalView else { return }
+        if !force && explicitView == nil && appliedThemeId == activeThemeId && appliedFontSize == fontSize {
+            return
+        }
+        appliedThemeId = activeThemeId
+        appliedFontSize = fontSize
         let theme = activeTheme
         tv.font = UIFont.monospacedSystemFont(ofSize: CGFloat(fontSize), weight: .regular)
         tv.nativeForegroundColor = theme.foregroundUIColor
@@ -436,10 +444,32 @@ final class ShellTerminalTab: ObservableObject, Identifiable {
             updateHistoryBuffer(with: bytes)
         }
         let data = Data(bytes)
-        task.send(.data(data)) { error in
+        task.send(.data(data)) { [weak self] error in
             if let error {
-                Task { @MainActor in
+                Task { @MainActor [weak self] in
                     AppLogger.shared.warn("shell", "WS send bytes failed: \(error.localizedDescription)")
+                    guard let self, self.wsTask === task else { return }
+                    if self.state.isConnected {
+                        self.state = .disconnected(reason: "连接已断开，请点击重连")
+                    }
+                }
+            }
+        }
+    }
+
+    func verifyOrReconnectAfterForeground() {
+        if case .disconnected = state {
+            AppLogger.shared.info("shell", "Auto-reconnecting terminal tab '\(title)' after foreground resume")
+            connect()
+            return
+        }
+        guard state.isConnected, let task = wsTask else { return }
+        task.sendPing { [weak self] error in
+            if error != nil {
+                Task { @MainActor [weak self] in
+                    guard let self, self.wsTask === task else { return }
+                    AppLogger.shared.info("shell", "Terminal tab '\(self.title)' ping failed after foreground; reconnecting")
+                    self.connect()
                 }
             }
         }
@@ -586,33 +616,41 @@ final class ShellTerminalTab: ObservableObject, Identifiable {
     }
 
     private func appendToTranscript(_ raw: String) {
+        // Store raw chunks in a bounded ring buffer and strip ANSI lazily on search/export
+        // so high-throughput terminal output never runs regexes on @MainActor.
+        rawTranscriptChunks.append(raw)
+        rawTranscriptCharCount += raw.count
+        while rawTranscriptCharCount > 160_000 && rawTranscriptChunks.count > 1 {
+            let dropped = rawTranscriptChunks.removeFirst()
+            rawTranscriptCharCount -= dropped.count
+        }
+    }
+
+    var currentTranscript: String {
+        let joined = rawTranscriptChunks.joined()
         let stripped: String
         if let regex = Self.ansiRegex {
-            let ns = raw as NSString
+            let ns = joined as NSString
             stripped = regex.stringByReplacingMatches(
-                in: raw,
+                in: joined,
                 options: [],
                 range: NSRange(location: 0, length: ns.length),
                 withTemplate: ""
             )
         } else {
-            stripped = raw
+            stripped = joined
         }
         let cleaned = stripped.replacingOccurrences(of: "\r\n", with: "\n").replacingOccurrences(of: "\r", with: "")
-        transcriptBuffer.append(cleaned)
-        if transcriptBuffer.count > 120_000 {
-            transcriptBuffer = String(transcriptBuffer.suffix(100_000))
+        if cleaned.count > 120_000 {
+            return String(cleaned.suffix(120_000))
         }
-    }
-
-    var currentTranscript: String {
-        transcriptBuffer
+        return cleaned
     }
 
     func searchTranscript(query: String) -> [ShellTranscriptMatch] {
         let q = query.trimmingCharacters(in: .whitespacesAndNewlines)
         guard !q.isEmpty else { return [] }
-        let lines = transcriptBuffer.components(separatedBy: .newlines)
+        let lines = currentTranscript.components(separatedBy: .newlines)
         var results: [ShellTranscriptMatch] = []
         for (idx, line) in lines.enumerated() {
             if line.localizedCaseInsensitiveContains(q) {
@@ -954,10 +992,7 @@ final class ShellPilotStore: ObservableObject {
             try? await Task.sleep(nanoseconds: 600_000_000)
             for tab in self.terminalTabs where tab.wasConnectedBeforeBackground {
                 tab.wasConnectedBeforeBackground = false
-                if case .disconnected = tab.state {
-                    AppLogger.shared.info("shell", "Auto-reconnecting terminal tab '\(tab.title)' after foreground resume")
-                    tab.connect()
-                }
+                tab.verifyOrReconnectAfterForeground()
             }
         }
     }
@@ -1179,6 +1214,17 @@ final class ShellPilotStore: ObservableObject {
         for idx in hosts.indices where hosts[idx].jumpHostId == hostId {
             hosts[idx].jumpHostId = nil
         }
+        // Stop and remove port forwarding rules belonging to deleted host
+        let hostForwardIds = forwardRules.filter { $0.hostId == hostId }.map(\.id)
+        for fid in hostForwardIds {
+            if activeForwards[fid] != nil {
+                Task { await stopForward(id: fid) }
+            }
+        }
+        forwardRules.removeAll { $0.hostId == hostId }
+        persistForwards()
+        commandHistoryByHost.removeValue(forKey: hostId)
+        persistCommandHistory()
         deleteHostSecrets(for: hostId)
         probeResults.removeValue(forKey: hostId)
         persistHosts()
@@ -1746,21 +1792,32 @@ final class ShellPilotStore: ObservableObject {
         return created
     }
 
+    private static func sanitizeTempFileName(_ raw: String) -> String {
+        let base = URL(fileURLWithPath: raw).lastPathComponent
+            .replacingOccurrences(of: "/", with: "_")
+            .replacingOccurrences(of: "\\", with: "_")
+            .replacingOccurrences(of: ":", with: "_")
+            .trimmingCharacters(in: .whitespacesAndNewlines)
+        if base.isEmpty || base == "." || base == ".." {
+            return "download.bin"
+        }
+        return base
+    }
+
     func sftpDownloadToTemp(host: ShellHostProfile, remotePath: String, fileName: String) async throws -> URL {
         try BridgeClient.shared.ensureRunning()
         let payload = try buildPayload(for: host, trustChangedHostKey: true)
-        let data = try await BridgeClient.shared.requestRawData(
-            method: "POST",
-            path: "/_bridge/shell/sftp/download",
-            body: ShellSFTPPathRequest(host: payload, path: remotePath),
-            timeoutSeconds: 180
-        )
-        let safeName = fileName.isEmpty ? "download.bin" : fileName
+        let safeName = Self.sanitizeTempFileName(fileName)
         let tempDir = FileManager.default.temporaryDirectory.appendingPathComponent("ShellPilotDownloads", isDirectory: true)
         try? FileManager.default.createDirectory(at: tempDir, withIntermediateDirectories: true)
         let dstURL = tempDir.appendingPathComponent(safeName)
-        try? FileManager.default.removeItem(at: dstURL)
-        try data.write(to: dstURL)
+        try await BridgeClient.shared.downloadRawToFile(
+            method: "POST",
+            path: "/_bridge/shell/sftp/download",
+            body: ShellSFTPPathRequest(host: payload, path: remotePath),
+            destinationURL: dstURL,
+            timeoutSeconds: 3600
+        )
         return dstURL
     }
 
@@ -1772,7 +1829,19 @@ final class ShellPilotStore: ObservableObject {
             meta: ShellSFTPPathRequest(host: payload, path: remotePath),
             fileData: fileData,
             fileName: fileName,
-            timeoutSeconds: 180
+            timeoutSeconds: 3600
+        )
+    }
+
+    func sftpUploadFileURL(host: ShellHostProfile, remotePath: String, fileURL: URL, fileName: String) async throws -> ShellSFTPUploadResponse {
+        try BridgeClient.shared.ensureRunning()
+        let payload = try buildPayload(for: host, trustChangedHostKey: true)
+        return try await BridgeClient.shared.uploadMultipartFileJSON(
+            path: "/_bridge/shell/sftp/upload",
+            meta: ShellSFTPPathRequest(host: payload, path: remotePath),
+            fileURL: fileURL,
+            fileName: fileName,
+            timeoutSeconds: 3600
         )
     }
 

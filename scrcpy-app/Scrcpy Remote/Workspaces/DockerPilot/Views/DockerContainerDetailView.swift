@@ -187,6 +187,8 @@ struct DockerContainerDetailView: View {
             while !Task.isCancelled {
                 try? await Task.sleep(nanoseconds: 3_000_000_000)
                 if Task.isCancelled { break }
+                guard WorkspaceManager.shared.activeWorkspace == .dockerPilot,
+                      UIApplication.shared.applicationState == .active else { continue }
                 if isRunning {
                     if let fresh = try? await store.fetchContainerStats(id: effectiveContainerId) {
                         stats = fresh

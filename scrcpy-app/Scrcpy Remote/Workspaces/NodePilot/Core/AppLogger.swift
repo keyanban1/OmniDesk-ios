@@ -28,6 +28,7 @@ final class AppLogger: @unchecked Sendable {
     static let shared = AppLogger()
 
     private let lock = NSLock()
+    private let ioQueue = DispatchQueue(label: "fun.isong.omnidesk.applogger.io", qos: .utility)
     private let osLog = Logger(subsystem: "fun.isong.omnidesk", category: "OmniDesk")
     private var entries: [UnifiedLogEntry] = []
     private var _isEnabled: Bool
@@ -100,13 +101,20 @@ final class AppLogger: @unchecked Sendable {
         let clean = Self.sanitize(message).trimmingCharacters(in: .whitespacesAndNewlines)
         guard !clean.isEmpty else { return }
 
+        lock.lock()
+        let timestamp = isoFormatter.string(from: Date())
         let entry = UnifiedLogEntry(
-            timestamp: isoFormatter.string(from: Date()),
+            timestamp: timestamp,
             source: "iOS",
             category: category,
             level: level,
             message: clean
         )
+        if entries.count >= maxEntries {
+            entries.removeFirst(maxEntries / 10)
+        }
+        entries.append(entry)
+        lock.unlock()
 
         switch level {
         case .debug: osLog.debug("[\(category, privacy: .public)] \(clean, privacy: .public)")
@@ -115,13 +123,10 @@ final class AppLogger: @unchecked Sendable {
         case .error: osLog.error("[\(category, privacy: .public)] \(clean, privacy: .public)")
         }
 
-        lock.lock()
-        if entries.count >= maxEntries {
-            entries.removeFirst(maxEntries / 10)
+        let line = entry.formattedLine + "\n"
+        ioQueue.async { [weak self] in
+            self?.appendToDiskOnIOQueue(line)
         }
-        entries.append(entry)
-        appendToDiskLocked(entry.formattedLine + "\n")
-        lock.unlock()
     }
 
     func debug(_ category: String, _ message: String) { log(.debug, category: category, message) }
@@ -136,17 +141,19 @@ final class AppLogger: @unchecked Sendable {
     }
 
     func swiftFileBytes() -> Int64 {
-        lock.lock()
-        defer { lock.unlock() }
-        let attrs = try? FileManager.default.attributesOfItem(atPath: logFileURL.path)
-        return (attrs?[.size] as? NSNumber)?.int64Value ?? 0
+        ioQueue.sync {
+            let attrs = try? FileManager.default.attributesOfItem(atPath: logFileURL.path)
+            return (attrs?[.size] as? NSNumber)?.int64Value ?? 0
+        }
     }
 
     func clearSwiftLogs() {
         lock.lock()
         entries.removeAll()
-        try? FileManager.default.removeItem(at: logFileURL)
         lock.unlock()
+        ioQueue.async { [logFileURL] in
+            try? FileManager.default.removeItem(at: logFileURL)
+        }
     }
 
     func buildDiagnosticsText(
@@ -155,9 +162,12 @@ final class AppLogger: @unchecked Sendable {
         tsStatus: TsStatus,
         activeServer: ServerProfile?
     ) -> String {
+        lock.lock()
+        let exportedAt = isoFormatter.string(from: Date())
+        lock.unlock()
         var header: [String] = [
             "========== NodePilot Diagnostics ==========",
-            "ExportedAt: \(isoFormatter.string(from: Date()))",
+            "ExportedAt: \(exportedAt)",
             "Device: \(UIDevice.current.model) · iOS \(UIDevice.current.systemVersion)",
             "AppVersion: \(Bundle.main.infoDictionary?["CFBundleShortVersionString"] as? String ?? "1.0.0") (\(Bundle.main.infoDictionary?["CFBundleVersion"] as? String ?? "1"))",
             "ActiveServer: \(activeServer?.name ?? "None") (auth=\(activeServer?.authMode.rawValue ?? "-"), mode=\(routeState.mode.rawValue))",
@@ -199,7 +209,7 @@ final class AppLogger: @unchecked Sendable {
         return url
     }
 
-    private func appendToDiskLocked(_ line: String) {
+    private func appendToDiskOnIOQueue(_ line: String) {
         if let attrs = try? FileManager.default.attributesOfItem(atPath: logFileURL.path),
            let size = attrs[.size] as? UInt64,
            size >= maxFileBytes {

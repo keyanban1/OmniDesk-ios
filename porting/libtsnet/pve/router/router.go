@@ -79,6 +79,7 @@ type Router struct {
 	mu           sync.RWMutex
 	tsDialer     tsadapter.Dialer
 	config       TargetConfig
+	configGen    uint64
 	activeRoute  RouteKind
 	activeURL    *url.URL
 	activeLatMs  int64
@@ -115,7 +116,11 @@ func (r *Router) Configure(cfg TargetConfig) error {
 	r.mu.Lock()
 	defer r.mu.Unlock()
 
+	r.configGen++
 	r.config = cfg
+	r.probes = make(map[RouteKind]ProbeResult)
+	r.lastCertFP = ""
+	r.activeLatMs = 0
 	r.rebuildTransportsLocked()
 
 	// Pick an immediate default active route before probing completes.
@@ -171,6 +176,7 @@ const (
 func (r *Router) Probe(ctx context.Context) RouteState {
 	r.mu.RLock()
 	cfg := r.config
+	gen := r.configGen
 	r.mu.RUnlock()
 
 	type candidate struct {
@@ -266,6 +272,11 @@ func (r *Router) Probe(ctx context.Context) RouteState {
 
 	r.mu.Lock()
 	defer r.mu.Unlock()
+
+	// Discard stale probe results if Configure() switched servers while probing.
+	if r.configGen != gen {
+		return r.stateLocked()
+	}
 
 	for k, v := range results {
 		r.probes[k] = v
@@ -397,6 +408,31 @@ func (r *Router) Active() (RouteKind, *url.URL, *http.Transport, TargetConfig, e
 	return r.activeRoute, &uCopy, tr, r.config, nil
 }
 
+// ActiveDialSnapshot atomically returns route, target URL, config, dialer, and TLS config
+// under a single lock acquisition so concurrent route/server changes cannot mix state.
+func (r *Router) ActiveDialSnapshot() (RouteKind, *url.URL, TargetConfig, func(ctx context.Context, network, addr string) (net.Conn, error), *tls.Config, error) {
+	r.mu.RLock()
+	defer r.mu.RUnlock()
+
+	if r.activeURL == nil {
+		return RouteNone, nil, r.config, nil, nil, errors.New("no active target route configured")
+	}
+	uCopy := *r.activeURL
+	var dialFn func(ctx context.Context, network, addr string) (net.Conn, error)
+	if r.activeRoute == RouteTailscale && r.tsDialer != nil {
+		dialFn = r.tsDialer.DialContext
+	} else {
+		d := &net.Dialer{
+			Timeout:   10 * time.Second,
+			KeepAlive: 30 * time.Second,
+		}
+		dialFn = d.DialContext
+	}
+	expectedFP := strings.ToLower(strings.ReplaceAll(r.config.ExpectedFingerprint, ":", ""))
+	tlsCfg := r.buildTLSConfig(r.config.AllowInsecureTLS, expectedFP)
+	return r.activeRoute, &uCopy, r.config, dialFn, tlsCfg, nil
+}
+
 // DialContextForActive returns a dial function matching the active route (direct or tsnet).
 func (r *Router) DialContextForActive() func(ctx context.Context, network, addr string) (net.Conn, error) {
 	r.mu.RLock()
@@ -499,6 +535,13 @@ func (r *Router) urlForRouteLocked(kind RouteKind) string {
 }
 
 func (r *Router) rebuildTransportsLocked() {
+	if r.directClient != nil {
+		r.directClient.CloseIdleConnections()
+	}
+	if r.tsClient != nil {
+		r.tsClient.CloseIdleConnections()
+	}
+
 	expectedFP := strings.ToLower(strings.ReplaceAll(r.config.ExpectedFingerprint, ":", ""))
 	tlsCfg := r.buildTLSConfig(r.config.AllowInsecureTLS, expectedFP)
 
@@ -510,6 +553,7 @@ func (r *Router) rebuildTransportsLocked() {
 		DialContext:           directDialer.DialContext,
 		TLSClientConfig:       tlsCfg.Clone(),
 		MaxIdleConns:          32,
+		MaxIdleConnsPerHost:   16,
 		IdleConnTimeout:       60 * time.Second,
 		TLSHandshakeTimeout:   8 * time.Second,
 		ExpectContinueTimeout: 1 * time.Second,
@@ -523,6 +567,7 @@ func (r *Router) rebuildTransportsLocked() {
 		DialContext:           tsDialFn,
 		TLSClientConfig:       tlsCfg.Clone(),
 		MaxIdleConns:          32,
+		MaxIdleConnsPerHost:   16,
 		IdleConnTimeout:       60 * time.Second,
 		TLSHandshakeTimeout:   10 * time.Second,
 		ExpectContinueTimeout: 1 * time.Second,
@@ -544,16 +589,15 @@ func (r *Router) buildTLSConfig(allowInsecure bool, expectedFP string) *tls.Conf
 				return err
 			}
 			fp := certFingerprintSHA256(cert)
-			r.mu.Lock()
-			r.lastCertFP = fp
-			r.mu.Unlock()
-
 			if expectedFP != "" {
 				normalized := strings.ToLower(strings.ReplaceAll(fp, ":", ""))
 				if normalized != expectedFP {
 					return fmt.Errorf("TLS certificate fingerprint mismatch: got %s", fp)
 				}
 			}
+			r.mu.Lock()
+			r.lastCertFP = fp
+			r.mu.Unlock()
 			return nil
 		}
 	}

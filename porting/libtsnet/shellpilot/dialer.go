@@ -2,6 +2,8 @@ package shellpilot
 
 import (
 	"context"
+	"crypto/sha256"
+	"encoding/hex"
 	"errors"
 	"fmt"
 	"net"
@@ -76,46 +78,84 @@ type pooledSSH struct {
 	lastUsed time.Time
 }
 
-// sshPool keeps short-lived SSH clients warm for SFTP browsing without repeated handshakes.
+// sshPool keeps idle SSH clients warm for SFTP browsing using safe checkout/checkin
+// ownership so concurrent callers never close a chain that is actively in use.
 type sshPool struct {
 	mu    sync.Mutex
-	items map[string]*pooledSSH
+	items map[string][]*pooledSSH
 }
 
 func newSSHPool() *sshPool {
-	return &sshPool{items: make(map[string]*pooledSSH)}
+	return &sshPool{items: make(map[string][]*pooledSSH)}
 }
 
-func (p *sshPool) get(key string) *sshConnChain {
+func (p *sshPool) pruneLocked(now time.Time) {
+	for k, list := range p.items {
+		kept := list[:0]
+		for _, item := range list {
+			if now.Sub(item.lastUsed) > 90*time.Second {
+				item.chain.Close()
+			} else {
+				kept = append(kept, item)
+			}
+		}
+		if len(kept) == 0 {
+			delete(p.items, k)
+		} else {
+			p.items[k] = kept
+		}
+	}
+}
+
+func (p *sshPool) checkout(key string) *sshConnChain {
 	p.mu.Lock()
 	defer p.mu.Unlock()
-	item, ok := p.items[key]
-	if !ok {
+	now := time.Now()
+	p.pruneLocked(now)
+	list := p.items[key]
+	if len(list) == 0 {
 		return nil
 	}
-	if time.Since(item.lastUsed) > 2*time.Minute {
-		item.chain.Close()
+	item := list[len(list)-1]
+	if len(list) == 1 {
 		delete(p.items, key)
-		return nil
+	} else {
+		p.items[key] = list[:len(list)-1]
 	}
-	item.lastUsed = time.Now()
 	return item.chain
 }
 
-func (p *sshPool) put(key string, chain *sshConnChain) {
+func (p *sshPool) checkin(key string, chain *sshConnChain) {
+	if chain == nil {
+		return
+	}
 	p.mu.Lock()
 	defer p.mu.Unlock()
-	if old, ok := p.items[key]; ok && old.chain != chain {
-		old.chain.Close()
+	now := time.Now()
+	p.pruneLocked(now)
+	list := p.items[key]
+	if len(list) >= 3 {
+		chain.Close()
+		return
 	}
-	p.items[key] = &pooledSSH{key: key, chain: chain, lastUsed: time.Now()}
+	p.items[key] = append(list, &pooledSSH{key: key, chain: chain, lastUsed: now})
+}
+
+func (p *sshPool) get(key string) *sshConnChain {
+	return p.checkout(key)
+}
+
+func (p *sshPool) put(key string, chain *sshConnChain) {
+	p.checkin(key, chain)
 }
 
 func (p *sshPool) evict(key string) {
 	p.mu.Lock()
 	defer p.mu.Unlock()
-	if old, ok := p.items[key]; ok {
-		old.chain.Close()
+	if list, ok := p.items[key]; ok {
+		for _, item := range list {
+			item.chain.Close()
+		}
 		delete(p.items, key)
 	}
 }
@@ -123,8 +163,10 @@ func (p *sshPool) evict(key string) {
 func (p *sshPool) closeAll() {
 	p.mu.Lock()
 	defer p.mu.Unlock()
-	for k, item := range p.items {
-		item.chain.Close()
+	for k, list := range p.items {
+		for _, item := range list {
+			item.chain.Close()
+		}
 		delete(p.items, k)
 	}
 }
@@ -135,8 +177,9 @@ func hostPoolKey(cfg HostConfig) string {
 	if cfg.JumpHost != nil {
 		jumpKey = hostPoolKey(*cfg.JumpHost)
 	}
-	return fmt.Sprintf("%s|%s|%s|%s|%d|%s|%s|%s",
-		cfg.ID, cfg.RouteMode, cfg.LANHost, cfg.TailscaleHost, cfg.Port, cfg.Username, cfg.AuthType, jumpKey)
+	credHash := sha256.Sum256([]byte(cfg.Password + "\x00" + cfg.PrivateKey + "\x00" + cfg.Passphrase + "\x00" + cfg.ExpectedFingerprint))
+	return fmt.Sprintf("%s|%s|%s|%s|%d|%s|%s|%s|%s",
+		cfg.ID, cfg.RouteMode, cfg.LANHost, cfg.TailscaleHost, cfg.Port, cfg.Username, cfg.AuthType, hex.EncodeToString(credHash[:8]), jumpKey)
 }
 
 func splitHostOptionalPort(raw string, defaultPort int) (string, int) {
@@ -387,7 +430,45 @@ func dialSSHChain(ctx context.Context, cfg HostConfig, dialer tsadapter.Dialer, 
 		}
 		targetAddr = cands[0].target
 		start := time.Now()
-		c, dialErr := jumpChain.client.Dial("tcp", targetAddr)
+		type jumpDialResult struct {
+			conn net.Conn
+			err  error
+		}
+		jCh := make(chan jumpDialResult, 1)
+		go func() {
+			jc, jErr := jumpChain.client.Dial("tcp", targetAddr)
+			jCh <- jumpDialResult{conn: jc, err: jErr}
+		}()
+
+		dialTimeout := 15 * time.Second
+		if dl, ok := ctx.Deadline(); ok {
+			if rem := time.Until(dl); rem > 0 && rem < dialTimeout {
+				dialTimeout = rem
+			}
+		}
+		timer := time.NewTimer(dialTimeout)
+		var c net.Conn
+		var dialErr error
+		select {
+		case res := <-jCh:
+			timer.Stop()
+			c, dialErr = res.conn, res.err
+		case <-timer.C:
+			dialErr = fmt.Errorf("通过跳板机连接 %s 超时 (%v)", targetAddr, dialTimeout)
+			go func() {
+				if late := <-jCh; late.conn != nil {
+					_ = late.conn.Close()
+				}
+			}()
+		case <-ctx.Done():
+			timer.Stop()
+			dialErr = ctx.Err()
+			go func() {
+				if late := <-jCh; late.conn != nil {
+					_ = late.conn.Close()
+				}
+			}()
+		}
 		if dialErr != nil {
 			for _, p := range parents {
 				_ = p.Close()

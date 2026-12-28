@@ -42,6 +42,8 @@ final class AppState: ObservableObject {
     private var tsPollTask: Task<Void, Never>?
     private var tsSyncCancellable: AnyCancellable?
     private var clusterPollTask: Task<Void, Never>?
+    private var retryTask: Task<Void, Never>?
+    private var sessionGeneration: UInt64 = 0
     private var isInForeground = true
     private var isSilentRefreshing = false
     private var hasEnteredBackground = false
@@ -93,6 +95,10 @@ final class AppState: ObservableObject {
         isInForeground = false
         hasEnteredBackground = true
         stopClusterPolling()
+        tsPollTask?.cancel()
+        tsPollTask = nil
+        retryTask?.cancel()
+        retryTask = nil
     }
 
     func handleForegroundResume() async {
@@ -347,7 +353,14 @@ final class AppState: ObservableObject {
     // MARK: - Proxmox Session
 
     func resetSession() {
+        sessionGeneration &+= 1
         stopClusterPolling()
+        tsPollTask?.cancel()
+        tsPollTask = nil
+        retryTask?.cancel()
+        retryTask = nil
+        isConnecting = false
+        isRefreshing = false
         currentTicket = nil
         currentCsrf = nil
         snapshot = nil
@@ -360,8 +373,16 @@ final class AppState: ObservableObject {
         pendingTfaUsername = nil
     }
 
+    private func isCancellationError(_ error: Error) -> Bool {
+        if error is CancellationError { return true }
+        if let urlErr = error as? URLError, urlErr.code == .cancelled { return true }
+        let ns = error as NSError
+        return ns.domain == NSURLErrorDomain && ns.code == NSURLErrorCancelled
+    }
+
     func connectActiveServer(forceProbe: Bool) async {
         guard bridgeReady, let profile = activeServer, !isConnecting else { return }
+        let gen = sessionGeneration
         isConnecting = true
         waitingForTailscale = false
         pendingReprobeAfterConnect = false
@@ -376,8 +397,10 @@ final class AppState: ObservableObject {
                 ticket: currentTicket ?? "",
                 csrfToken: currentCsrf ?? ""
             )
+            guard sessionGeneration == gen else { return }
             if forceProbe {
                 state = try await bridge.probeRoutes()
+                guard sessionGeneration == gen else { return }
             }
             routeState = state
 
@@ -385,6 +408,7 @@ final class AppState: ObservableObject {
                 let queuedReprobe = pendingReprobeAfterConnect
                 pendingReprobeAfterConnect = false
                 let latestTs = try? await bridge.fetchTailscaleStatus()
+                guard sessionGeneration == gen else { return }
                 let wasRunning = tsStatus.isRunning
                 if let st = latestTs {
                     tsStatus = st
@@ -397,8 +421,10 @@ final class AppState: ObservableObject {
                     tsPostReadyRetryCount += 1
                     waitingForTailscale = true
                     AppLogger.shared.info("tailscale", "tsnet is Running after unreachable probe; scheduling automatic retry #\(tsPostReadyRetryCount)")
-                    Task {
+                    retryTask?.cancel()
+                    retryTask = Task { [weak self] in
                         try? await Task.sleep(nanoseconds: 800_000_000)
+                        guard !Task.isCancelled, let self, self.sessionGeneration == gen else { return }
                         await self.connectActiveServer(forceProbe: true)
                     }
                     return
@@ -429,6 +455,7 @@ final class AppState: ObservableObject {
                     username: profile.fullUsername,
                     password: secret.password
                 )
+                guard sessionGeneration == gen else { return }
                 if res.needTfa {
                     pendingTfaChallenge = res.ticket
                     pendingTfaUsername = profile.fullUsername
@@ -439,12 +466,16 @@ final class AppState: ObservableObject {
                 currentTicket = res.ticket
                 currentCsrf = res.csrfToken
                 try await bridge.updateTicketAuth(ticket: res.ticket, csrfToken: res.csrfToken)
+                guard sessionGeneration == gen else { return }
             }
 
-            applySnapshot(try await pveAPI.fetchClusterSnapshot())
-            if let liveRoute = try? await bridge.fetchRouteState() {
+            let snap = try await pveAPI.fetchClusterSnapshot()
+            guard sessionGeneration == gen else { return }
+            applySnapshot(snap)
+            if let liveRoute = try? await bridge.fetchRouteState(), sessionGeneration == gen {
                 routeState = liveRoute
             }
+            guard sessionGeneration == gen else { return }
             isConnecting = false
             waitingForTailscale = false
             tsPostReadyRetryCount = 0
@@ -454,15 +485,21 @@ final class AppState: ObservableObject {
                 await refreshTailscaleStatus()
             }
         } catch {
+            guard sessionGeneration == gen else { return }
             isConnecting = false
+            if isCancellationError(error) {
+                return
+            }
             if isTransientTailscaleProxyError(error) {
                 waitingForTailscale = true
                 sessionError = nil
                 AppLogger.shared.info("pve", "Connect deferred while Tailscale initializes: \(error.localizedDescription)")
                 if UnifiedTailscaleStore.shared.isRunning && tsPostReadyRetryCount < 2 {
                     tsPostReadyRetryCount += 1
-                    Task {
+                    retryTask?.cancel()
+                    retryTask = Task { [weak self] in
                         try? await Task.sleep(nanoseconds: 900_000_000)
+                        guard !Task.isCancelled, let self, self.sessionGeneration == gen else { return }
                         await self.connectActiveServer(forceProbe: true)
                     }
                 }
@@ -514,18 +551,24 @@ final class AppState: ObservableObject {
             return
         }
         if silent {
-            guard isInForeground, !isConnecting, !isRefreshing, !isSilentRefreshing, !waitingForTailscale else { return }
+            guard isInForeground,
+                  WorkspaceManager.shared.activeWorkspace == .nodePilot,
+                  !isConnecting, !isRefreshing, !isSilentRefreshing, !waitingForTailscale else { return }
+            let gen = sessionGeneration
             isSilentRefreshing = true
             defer { isSilentRefreshing = false }
             do {
-                applySnapshot(try await pveAPI.fetchClusterSnapshot())
-                if let liveRoute = try? await bridge.fetchRouteState() {
+                let snap = try await pveAPI.fetchClusterSnapshot()
+                guard sessionGeneration == gen else { return }
+                applySnapshot(snap)
+                if let liveRoute = try? await bridge.fetchRouteState(), sessionGeneration == gen {
                     routeState = liveRoute
                 }
                 if sessionError != nil {
                     sessionError = nil
                 }
             } catch let err as PveAPIError where err.statusCode == 401 {
+                guard sessionGeneration == gen else { return }
                 AppLogger.shared.warn("pve", "PVE ticket expired during auto-refresh (401); re-authenticating")
                 currentTicket = nil
                 currentCsrf = nil
@@ -537,11 +580,14 @@ final class AppState: ObservableObject {
             return
         }
 
+        let gen = sessionGeneration
         isRefreshing = true
         sessionError = nil
         do {
-            applySnapshot(try await pveAPI.fetchClusterSnapshot())
-            if let liveRoute = try? await bridge.fetchRouteState() {
+            let snap = try await pveAPI.fetchClusterSnapshot()
+            guard sessionGeneration == gen else { return }
+            applySnapshot(snap)
+            if let liveRoute = try? await bridge.fetchRouteState(), sessionGeneration == gen {
                 routeState = liveRoute
             }
             isRefreshing = false
@@ -549,21 +595,28 @@ final class AppState: ObservableObject {
             sessionError = nil
             startClusterPolling()
         } catch let err as PveAPIError where err.statusCode == 401 {
+            guard sessionGeneration == gen else { return }
             AppLogger.shared.warn("pve", "PVE ticket expired (401); re-authenticating")
             currentTicket = nil
             currentCsrf = nil
             isRefreshing = false
             await connectActiveServer(forceProbe: false)
         } catch {
+            guard sessionGeneration == gen else { return }
             isRefreshing = false
+            if isCancellationError(error) {
+                return
+            }
             if isTransientTailscaleProxyError(error) {
                 waitingForTailscale = true
                 sessionError = nil
                 AppLogger.shared.info("pve", "Suppressed transient 502 while Tailscale connects: \(error.localizedDescription)")
                 if UnifiedTailscaleStore.shared.isRunning && tsPostReadyRetryCount < 2 {
                     tsPostReadyRetryCount += 1
-                    Task {
+                    retryTask?.cancel()
+                    retryTask = Task { [weak self] in
                         try? await Task.sleep(nanoseconds: 900_000_000)
+                        guard !Task.isCancelled, let self, self.sessionGeneration == gen else { return }
                         await self.refreshCluster()
                     }
                 }

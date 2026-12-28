@@ -60,7 +60,10 @@ type Logger struct {
 	entries    []Entry
 	maxEntries int
 	filePath   string
+	file       *os.File
+	fileBytes  int64
 	maxBytes   int64
+	closed     bool
 }
 
 // New creates a Logger optionally writing to <logDir>/go_core.log.
@@ -86,6 +89,36 @@ func (l *Logger) SetEnabled(enabled bool) {
 	}
 	l.mu.Lock()
 	l.enabled = enabled
+	if !enabled && l.file != nil {
+		_ = l.file.Close()
+		l.file = nil
+	}
+	l.mu.Unlock()
+}
+
+// Close releases the underlying log file descriptor and suppresses file writes until Reopen.
+func (l *Logger) Close() error {
+	if l == nil {
+		return nil
+	}
+	l.mu.Lock()
+	defer l.mu.Unlock()
+	l.closed = true
+	if l.file != nil {
+		err := l.file.Close()
+		l.file = nil
+		return err
+	}
+	return nil
+}
+
+// Reopen re-enables on-disk logging after Close (e.g. when the bridge server restarts).
+func (l *Logger) Reopen() {
+	if l == nil {
+		return
+	}
+	l.mu.Lock()
+	l.closed = false
 	l.mu.Unlock()
 }
 
@@ -201,6 +234,11 @@ func (l *Logger) Clear() error {
 	defer l.mu.Unlock()
 
 	l.entries = l.entries[:0]
+	if l.file != nil {
+		_ = l.file.Close()
+		l.file = nil
+	}
+	l.fileBytes = 0
 	if l.filePath != "" {
 		if err := os.Remove(l.filePath); err != nil && !os.IsNotExist(err) {
 			return err
@@ -210,17 +248,38 @@ func (l *Logger) Clear() error {
 }
 
 func (l *Logger) appendFileLocked(e Entry) {
-	if l.filePath == "" {
+	if l.filePath == "" || l.closed {
 		return
 	}
-	if st, err := os.Stat(l.filePath); err == nil && st.Size() >= l.maxBytes {
-		// Simple rotation: truncate when cap reached to keep iOS disk usage minimal.
+	if l.file == nil {
+		f, err := os.OpenFile(l.filePath, os.O_CREATE|os.O_WRONLY|os.O_APPEND, 0o600)
+		if err != nil {
+			return
+		}
+		l.file = f
+		if st, err := f.Stat(); err == nil {
+			l.fileBytes = st.Size()
+		} else {
+			l.fileBytes = 0
+		}
+	}
+	if l.fileBytes >= l.maxBytes {
+		_ = l.file.Close()
+		l.file = nil
 		_ = os.Truncate(l.filePath, 0)
+		f, err := os.OpenFile(l.filePath, os.O_CREATE|os.O_WRONLY|os.O_APPEND, 0o600)
+		if err != nil {
+			l.fileBytes = 0
+			return
+		}
+		l.file = f
+		l.fileBytes = 0
 	}
-	f, err := os.OpenFile(l.filePath, os.O_CREATE|os.O_WRONLY|os.O_APPEND, 0o600)
+	n, err := fmt.Fprintf(l.file, "%s [%s] [%s] %s\n", e.Timestamp, e.Level, e.Category, e.Message)
 	if err != nil {
+		_ = l.file.Close()
+		l.file = nil
 		return
 	}
-	defer f.Close()
-	_, _ = fmt.Fprintf(f, "%s [%s] [%s] %s\n", e.Timestamp, e.Level, e.Category, e.Message)
+	l.fileBytes += int64(n)
 }
