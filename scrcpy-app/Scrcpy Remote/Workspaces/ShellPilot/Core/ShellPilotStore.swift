@@ -668,7 +668,8 @@ final class ShellTerminalTab: ObservableObject, Identifiable {
         let dir = FileManager.default.temporaryDirectory.appendingPathComponent("ShellPilotLogs", isDirectory: true)
         try? FileManager.default.createDirectory(at: dir, withIntermediateDirectories: true)
         let url = dir.appendingPathComponent(fileName)
-        let content = transcriptBuffer.isEmpty ? "(当前终端暂无可导出的输出记录)" : transcriptBuffer
+        let transcript = currentTranscript
+        let content = transcript.isEmpty ? "(当前终端暂无可导出的输出记录)" : transcript
         do {
             try content.write(to: url, atomically: true, encoding: .utf8)
             return url
