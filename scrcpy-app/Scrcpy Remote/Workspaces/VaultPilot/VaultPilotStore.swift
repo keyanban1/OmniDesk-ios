@@ -751,14 +751,21 @@ final class VaultPilotStore: ObservableObject {
                     return
                 }
                 if let idx = self.transfers.firstIndex(where: { $0.id == id }) {
+                    var finalBytes = self.transfers[idx].receivedBytes
                     if let attrs = try? FileManager.default.attributesOfItem(atPath: destURL.path),
                        let sz = attrs[.size] as? NSNumber {
-                        self.transfers[idx].receivedBytes = sz.int64Value
-                        self.transfers[idx].totalBytes = sz.int64Value
+                        finalBytes = sz.int64Value
+                        self.transfers[idx].receivedBytes = finalBytes
+                        self.transfers[idx].totalBytes = finalBytes
                     }
+                    let doneName = self.transfers[idx].filename
                     self.transfers[idx].state = .completed
                     self.transfers[idx].errorMessage = nil
                     self.persistTransfers()
+                    BackgroundKeepAliveManager.shared.notifyTransferCompleted(
+                        title: "VaultPilot 下载完成",
+                        body: "\(doneName)（\(Formatters.bytes(finalBytes))）"
+                    )
                 }
             } catch is CancellationError {
                 self.markTransfer(id: id, state: .cancelled, error: "已取消")
@@ -834,11 +841,17 @@ final class VaultPilotStore: ObservableObject {
                 }
 
                 if let idx = self.transfers.firstIndex(where: { $0.id == id }) {
+                    let doneName = self.transfers[idx].filename
+                    let mountLabel = self.transfers[idx].mountName
                     self.transfers[idx].receivedBytes = fileSize
                     self.transfers[idx].totalBytes = fileSize
                     self.transfers[idx].state = .completed
                     self.transfers[idx].errorMessage = nil
                     self.persistTransfers()
+                    BackgroundKeepAliveManager.shared.notifyTransferCompleted(
+                        title: "VaultPilot 上传完成",
+                        body: "\(doneName) 已上传至 \(mountLabel)"
+                    )
                 }
                 if self.activeMount?.id == mount.id && self.currentPath == remoteDir {
                     await self.loadCurrentDirectory()
@@ -972,9 +985,18 @@ final class VaultPilotStore: ObservableObject {
     private func markTransfer(id: String, state: VaultTransferState, error: String?) {
         if let idx = transfers.firstIndex(where: { $0.id == id }) {
             if transfers[idx].state != .cancelled || state == .cancelled {
+                let name = transfers[idx].filename
+                let dirLabel = transfers[idx].direction == .download ? "下载" : "上传"
                 transfers[idx].state = state
                 transfers[idx].errorMessage = error
                 persistTransfers()
+                if state == .failed {
+                    BackgroundKeepAliveManager.shared.notifyTransferCompleted(
+                        title: "VaultPilot \(dirLabel)失败",
+                        body: "\(name)：\(error ?? "未知错误")",
+                        isError: true
+                    )
+                }
             }
         }
     }
@@ -1050,6 +1072,7 @@ final class VaultPilotStore: ObservableObject {
     }
 
     private func persistTransfers() {
+        BackgroundKeepAliveManager.shared.updateTransferActivity(vaultCount: activeTransferCount)
         let capped = Array(transfers.prefix(100))
         if let data = try? JSONEncoder().encode(capped) {
             UserDefaults.standard.set(data, forKey: Keys.transfers)

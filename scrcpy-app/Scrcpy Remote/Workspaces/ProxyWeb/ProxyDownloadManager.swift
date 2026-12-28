@@ -325,6 +325,10 @@ final class ProxyDownloadManager: NSObject, ObservableObject, WKDownloadDelegate
                 items[idx].statusText = nil
                 items[idx].errorMessage = nil
                 persistHistory()
+                BackgroundKeepAliveManager.shared.notifyTransferCompleted(
+                    title: "ProxyWeb 视频下载完成",
+                    body: "\(outputURL.lastPathComponent)（\(Formatters.bytes(finalSize))）"
+                )
             }
         } catch is CancellationError {
             markMediaCancelled(id: id)
@@ -387,10 +391,16 @@ final class ProxyDownloadManager: NSObject, ObservableObject, WKDownloadDelegate
     private func markMediaFailed(id: String, message: String) {
         if let idx = items.firstIndex(where: { $0.id == id }) {
             if items[idx].state != .cancelled {
+                let name = items[idx].filename
                 items[idx].state = .failed
                 items[idx].statusText = nil
                 items[idx].errorMessage = message
                 persistHistory()
+                BackgroundKeepAliveManager.shared.notifyTransferCompleted(
+                    title: "ProxyWeb 下载失败",
+                    body: "\(name)：\(message)",
+                    isError: true
+                )
             }
         }
     }
@@ -480,14 +490,20 @@ final class ProxyDownloadManager: NSObject, ObservableObject, WKDownloadDelegate
         if let idx = items.firstIndex(where: { $0.id == id }) {
             items[idx].state = .completed
             items[idx].errorMessage = nil
+            var finalBytes: Int64 = items[idx].receivedBytes
             if let url = fileURL(for: items[idx]),
                let attrs = try? FileManager.default.attributesOfItem(atPath: url.path),
                let size = attrs[.size] as? NSNumber {
-                let bytes = size.int64Value
-                items[idx].receivedBytes = bytes
-                items[idx].totalBytes = bytes
+                finalBytes = size.int64Value
+                items[idx].receivedBytes = finalBytes
+                items[idx].totalBytes = finalBytes
             }
+            let finishedName = items[idx].filename
             persistHistory()
+            BackgroundKeepAliveManager.shared.notifyTransferCompleted(
+                title: "ProxyWeb 文件下载完成",
+                body: "\(finishedName)（\(Formatters.bytes(finalBytes))）"
+            )
         }
     }
 
@@ -496,10 +512,18 @@ final class ProxyDownloadManager: NSObject, ObservableObject, WKDownloadDelegate
         cleanupActive(id: id)
         if let idx = items.firstIndex(where: { $0.id == id }) {
             if items[idx].state != .cancelled {
+                let failedName = items[idx].filename
                 items[idx].state = .failed
                 items[idx].errorMessage = error.localizedDescription
+                persistHistory()
+                BackgroundKeepAliveManager.shared.notifyTransferCompleted(
+                    title: "ProxyWeb 下载失败",
+                    body: "\(failedName)：\(error.localizedDescription)",
+                    isError: true
+                )
+            } else {
+                persistHistory()
             }
-            persistHistory()
         }
     }
 
@@ -573,6 +597,7 @@ final class ProxyDownloadManager: NSObject, ObservableObject, WKDownloadDelegate
     }
 
     private func persistHistory() {
+        BackgroundKeepAliveManager.shared.updateTransferActivity(proxyCount: activeCount)
         let capped = Array(items.prefix(100))
         if let data = try? JSONEncoder().encode(capped) {
             UserDefaults.standard.set(data, forKey: Self.storageKey)

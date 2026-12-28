@@ -45,6 +45,7 @@ struct GlobalSettingsView: View {
     @ObservedObject private var tailscale = UnifiedTailscaleStore.shared
     @ObservedObject private var logStore = OmniDeskLogStore.shared
     @ObservedObject private var lockManager = AppLockManager.shared
+    @ObservedObject private var keepAlive = BackgroundKeepAliveManager.shared
     @AppStorage("app_appearance") private var appearanceRaw: String = AppAppearance.system.rawValue
 
     private var appVersion: String {
@@ -210,6 +211,33 @@ struct GlobalSettingsView: View {
                     Text("安全与数据备份")
                 } footer: {
                     Text("安全锁支持自动回退系统设备密码；加密备份文件 (.omnidesk) 可用于侧载重签或换机迁移。")
+                }
+
+                // 2.6 Background Transfer Keep-Alive & Completion Notifications
+                Section {
+                    Toggle(isOn: $keepAlive.transferKeepAliveEnabled) {
+                        Label("允许上传/下载后台保活", systemImage: "arrow.down.circle.fill")
+                    }
+
+                    Toggle(isOn: $keepAlive.transferNotificationsEnabled) {
+                        Label("后台传输完成发送系统通知", systemImage: "bell.badge.fill")
+                    }
+
+                    HStack {
+                        Label("当前保活状态", systemImage: keepAlive.silentAudioActive ? "bolt.fill" : "moon.zzz")
+                            .font(.subheadline)
+                            .foregroundStyle(Color.secondary)
+                        Spacer()
+                        Text(keepAlive.activeTransferCount > 0
+                             ? "进行中 \(keepAlive.activeTransferCount) 项 · 保活运行中"
+                             : "空闲待命（零额外耗电）")
+                            .font(.caption.weight(.semibold))
+                            .foregroundStyle(keepAlive.activeTransferCount > 0 ? Color.green : Color.secondary)
+                    }
+                } header: {
+                    Text("后台传输保活（ProxyWeb · VaultPilot）")
+                } footer: {
+                    Text("仅在存在进行中的上传或下载任务时启用混音静音保活（不打断音乐/视频播放），让 Tailscale、代理、Rclone Crypt 与 FFmpeg 封装在最小化后持续运行；任务全部结束后自动停止保活。")
                 }
 
                 // 3. Unified Logs Center

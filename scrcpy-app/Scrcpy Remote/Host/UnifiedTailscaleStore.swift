@@ -346,8 +346,10 @@ final class UnifiedTailscaleStore: ObservableObject {
             }
 
             // If returning after iOS background suspension (> 2s), rebind idle tsnet sockets
-            // cleanly so WireGuard/DERP reconnects immediately instead of hanging on stale FDs.
-            let shouldRebindIfIdle = wasBackgrounded && backgroundDuration >= 2.0
+            // cleanly so WireGuard/DERP reconnects immediately — EXCEPT when active background
+            // transfers (ProxyWeb / VaultPilot) kept tsnet alive and streaming continuously!
+            let hasActiveBackgroundTransfers = BackgroundKeepAliveManager.shared.hasActiveTransfers
+            let shouldRebindIfIdle = wasBackgrounded && backgroundDuration >= 2.0 && !hasActiveBackgroundTransfers
             if let st = try? await BridgeClient.shared.wakeTailscale(forceReconnectIfIdle: shouldRebindIfIdle) {
                 applyStatus(st)
                 startPolling()
