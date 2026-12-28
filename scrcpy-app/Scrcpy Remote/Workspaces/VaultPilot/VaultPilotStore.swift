@@ -61,6 +61,14 @@ final class VaultPilotStore: ObservableObject {
     @Published var playbackHistory: [VaultPlaybackRecord] = []
 
     private var activeTransferTasks: [String: Task<Void, Never>] = [:]
+    private var inFlightListTask: Task<Void, Never>? = nil
+
+    nonisolated static func isCancellationError(_ error: Error) -> Bool {
+        if error is CancellationError { return true }
+        if let urlErr = error as? URLError, urlErr.code == .cancelled { return true }
+        let nsErr = error as NSError
+        return nsErr.domain == NSURLErrorDomain && nsErr.code == NSURLErrorCancelled
+    }
 
     private enum Keys {
         static let sources = "omnidesk.vaultpilot.sources_v1"
@@ -500,10 +508,29 @@ final class VaultPilotStore: ObservableObject {
     }
 
     func loadCurrentDirectory() async {
-        guard let mount = activeMount else {
+        guard activeMount != nil else {
             entries = []
             return
         }
+        // Run inside an unstructured Task so SwiftUI's .refreshable gesture/layout cancellation
+        // never aborts the in-flight URLSession request with URLError.cancelled (-999).
+        if let existing = inFlightListTask {
+            await existing.value
+            return
+        }
+        let targetMountId = activeMount?.id
+        let targetPath = currentPath
+        let task = Task { @MainActor [weak self] in
+            guard let self else { return }
+            defer { self.inFlightListTask = nil }
+            await self.performLoadDirectory(expectedMountId: targetMountId, expectedPath: targetPath)
+        }
+        inFlightListTask = task
+        await task.value
+    }
+
+    private func performLoadDirectory(expectedMountId: String?, expectedPath: String) async {
+        guard let mount = activeMount, mount.id == expectedMountId else { return }
         isLoadingEntries = true
         browserError = nil
         defer { isLoadingEntries = false }
@@ -518,12 +545,16 @@ final class VaultPilotStore: ObservableObject {
             let resp: VaultListResponse = try await BridgeClient.shared.requestEncodableJSON(
                 method: "POST",
                 path: "/_bridge/vault/list",
-                body: ListReq(mountId: mount.id, path: currentPath),
+                body: ListReq(mountId: mount.id, path: expectedPath),
                 timeoutSeconds: 30
             )
+            // Ignore stale response if user navigated elsewhere while request was in flight.
+            guard activeMount?.id == mount.id && currentPath == expectedPath else { return }
             currentPath = resp.path
             entries = resp.entries
         } catch {
+            if Self.isCancellationError(error) { return }
+            guard activeMount?.id == mount.id && currentPath == expectedPath else { return }
             browserError = error.localizedDescription
         }
     }
