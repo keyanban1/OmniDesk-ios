@@ -3,8 +3,8 @@
 //  OmniDesk
 //
 //  Full-app AES-256-GCM passphrase-encrypted backup & restore (.omnidesk)
-//  covering all 5 workspaces (LinkDesk, NodePilot, ProxyWeb, DockerPilot, ShellPilot),
-//  Keychain secrets, SSH keys, snippets, extra keys, and shared Tailscale settings.
+//  covering all 6 workspaces (LinkDesk, NodePilot, ProxyWeb, DockerPilot, ShellPilot, VaultPilot),
+//  Keychain secrets, SSH keys, Rclone Crypt keys, snippets, extra keys, and shared Tailscale settings.
 //
 
 import CommonCrypto
@@ -656,7 +656,7 @@ struct OmniDeskBackupView: View {
             } header: {
                 Text("导出全量加密备份")
             } footer: {
-                Text("采用 PBKDF2-HMAC-SHA256 + AES-256-GCM 加密，包含全部 5 个工作区的主机、密码、SSH 私钥、命令片段、扩展按键与 Tailscale 配置，适合重签或换机前保存至 iCloud / 文件 App。")
+                Text("采用 PBKDF2-HMAC-SHA256 + AES-256-GCM 加密，包含全部 6 个工作区的主机、密码、SSH 私钥、VaultPilot 存储源与 Rclone Crypt 密钥、命令片段、扩展按键与 Tailscale 配置，适合重签或换机前保存至 iCloud / 文件 App。")
             }
 
             Section {
