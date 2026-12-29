@@ -181,6 +181,18 @@ func TestWebDAVPlusRcloneCryptEndToEndRangeStream(t *testing.T) {
 		t.Fatalf("unexpected decrypted list entries: %+v", listRes.Entries)
 	}
 
+	// 3.5 Check stream-status before streaming -> idleSeconds should be -1 (no activity yet)
+	stBeforeResp, err := http.Get(mgrSrv.URL + "/stream-status")
+	if err != nil || stBeforeResp.StatusCode != 200 {
+		t.Fatalf("stream-status before stream failed: %v", err)
+	}
+	var stBefore StreamStatusResponse
+	_ = json.NewDecoder(stBeforeResp.Body).Decode(&stBefore)
+	_ = stBeforeResp.Body.Close()
+	if stBefore.LastActivityAt != 0 || stBefore.IdleSeconds != -1 || stBefore.ActiveStreams != 0 {
+		t.Fatalf("expected clean stream-status before streaming, got %+v", stBefore)
+	}
+
 	// 4. Stream with HTTP 206 Range request straddling 64KB block boundary (simulating AVPlayer scrub!)
 	streamURL := fmt.Sprintf("%s/stream?mountId=crypt1&path=%s", mgrSrv.URL, url.QueryEscape("/demo.mp4"))
 	rangeReq, _ := http.NewRequest(http.MethodGet, streamURL, nil)
@@ -198,6 +210,18 @@ func TestWebDAVPlusRcloneCryptEndToEndRangeStream(t *testing.T) {
 	wantChunk := videoPayload[65000:70001]
 	if !bytes.Equal(chunk, wantChunk) {
 		t.Fatalf("decrypted HTTP 206 range chunk mismatch (got %d bytes, want %d)", len(chunk), len(wantChunk))
+	}
+
+	// 4.5 Verify stream-status recorded recent activity and released active stream count
+	stAfterResp, err := http.Get(mgrSrv.URL + "/stream-status")
+	if err != nil || stAfterResp.StatusCode != 200 {
+		t.Fatalf("stream-status after stream failed: %v", err)
+	}
+	var stAfter StreamStatusResponse
+	_ = json.NewDecoder(stAfterResp.Body).Decode(&stAfter)
+	_ = stAfterResp.Body.Close()
+	if stAfter.LastActivityAt == 0 || stAfter.ActiveStreams != 0 || stAfter.IdleSeconds < 0 || stAfter.IdleSeconds > 5 {
+		t.Fatalf("unexpected stream-status after streaming: %+v", stAfter)
 	}
 
 	// 5. Download stream NDJSON to local file -> verify decrypted full match

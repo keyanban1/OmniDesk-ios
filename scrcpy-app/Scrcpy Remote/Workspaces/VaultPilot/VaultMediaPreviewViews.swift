@@ -241,7 +241,7 @@ struct VaultVideoPlayerSheet: View {
         Button {
             Task {
                 await store.syncMountsToGo()
-                BackgroundKeepAliveManager.shared.activateExternalStreamKeepAlive(durationMinutes: 90)
+                BackgroundKeepAliveManager.shared.activateExternalStreamKeepAlive()
                 UIPasteboard.general.string = streamURL.absoluteString
                 showToast("已复制本地解密流地址（后台串流保活已开启）")
             }
@@ -253,7 +253,7 @@ struct VaultVideoPlayerSheet: View {
     private func launchExternalPlayer(_ raw: String) {
         Task {
             await store.syncMountsToGo()
-            BackgroundKeepAliveManager.shared.activateExternalStreamKeepAlive(durationMinutes: 90)
+            BackgroundKeepAliveManager.shared.activateExternalStreamKeepAlive()
             guard let u = URL(string: raw) else { return }
             UIApplication.shared.open(u) { ok in
                 if !ok {

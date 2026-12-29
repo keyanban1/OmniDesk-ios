@@ -795,7 +795,7 @@ struct VaultBrowserView: View {
                 Button {
                     Task {
                         await store.syncMountsToGo()
-                        BackgroundKeepAliveManager.shared.activateExternalStreamKeepAlive(durationMinutes: 90)
+                        BackgroundKeepAliveManager.shared.activateExternalStreamKeepAlive()
                         UIPasteboard.general.string = url.absoluteString
                         showToast("已复制本地解密直链（后台串流保活已开启）")
                     }

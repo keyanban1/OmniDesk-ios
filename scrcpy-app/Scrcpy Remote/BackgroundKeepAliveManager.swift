@@ -61,6 +61,11 @@ final class BackgroundKeepAliveManager: ObservableObject {
     private var silentPlayer: AVAudioPlayer?
     private var backgroundTaskID: UIBackgroundTaskIdentifier = .invalid
     private var externalStreamTimer: Timer?
+    private var externalStreamCheckTask: Task<Void, Never>?
+    private var externalStreamActivatedAt: Date?
+    private var externalStreamLastActivityAt: Date?
+    private var externalStreamIdleTimeout: TimeInterval = 240
+    private var externalStreamMaxDuration: TimeInterval = 6 * 3600
     private var hasRequestedNotificationAuth = false
     private var cancellables: Set<AnyCancellable> = []
     private var didSetup = false
@@ -181,17 +186,45 @@ final class BackgroundKeepAliveManager: ObservableObject {
         }
     }
 
+    private struct VaultStreamStatusResponse: Decodable, Sendable {
+        let activeStreams: Int64
+        let lastActivityAt: Int64
+        let idleSeconds: Int64
+    }
+
     /// Keeps the local Go HTTP server + Tailscale alive in the background while an external
-    /// player (Infuse / VLC) streams decrypted media from 127.0.0.1. Auto-expires to protect battery.
-    func activateExternalStreamKeepAlive(durationMinutes: Double = 60) {
+    /// player (Infuse / VLC) streams decrypted media from 127.0.0.1.
+    /// Polls `/_bridge/vault/stream-status` every `checkIntervalSeconds` (default 2 min):
+    /// automatically renews while data is flowing and stops once idle for `idleTimeoutSeconds` (default 4 min).
+    func activateExternalStreamKeepAlive(
+        checkIntervalSeconds: TimeInterval = 120,
+        idleTimeoutSeconds: TimeInterval = 240,
+        maxDurationSeconds: TimeInterval = 6 * 3600
+    ) {
         let apply = {
+            let now = Date()
+            let interval = max(30, checkIntervalSeconds)
             self.externalStreamActive = true
+            self.externalStreamActivatedAt = now
+            self.externalStreamLastActivityAt = now
+            self.externalStreamIdleTimeout = max(interval, idleTimeoutSeconds)
+            self.externalStreamMaxDuration = max(self.externalStreamIdleTimeout, maxDurationSeconds)
+
             self.externalStreamTimer?.invalidate()
-            self.externalStreamTimer = Timer.scheduledTimer(withTimeInterval: max(60, durationMinutes * 60), repeats: false) { [weak self] _ in
-                self?.stopExternalStreamKeepAlive()
+            self.externalStreamCheckTask?.cancel()
+            self.externalStreamCheckTask = nil
+
+            let timer = Timer(timeInterval: interval, repeats: true) { [weak self] _ in
+                self?.checkExternalStreamActivityOnMain()
             }
+            RunLoop.main.add(timer, forMode: .common)
+            self.externalStreamTimer = timer
+
             self.evaluateTransferKeepAliveOnMain()
-            AppLogger.shared.info("keepalive", "External player stream keep-alive activated for \(Int(durationMinutes))m")
+            AppLogger.shared.info(
+                "keepalive",
+                "External player stream keep-alive activated (poll=\(Int(interval))s, idleTimeout=\(Int(self.externalStreamIdleTimeout))s)"
+            )
         }
         if Thread.isMainThread {
             apply()
@@ -200,12 +233,17 @@ final class BackgroundKeepAliveManager: ObservableObject {
         }
     }
 
-    func stopExternalStreamKeepAlive() {
+    func stopExternalStreamKeepAlive(reason: String = "manual") {
         let apply = {
             self.externalStreamTimer?.invalidate()
             self.externalStreamTimer = nil
+            self.externalStreamCheckTask?.cancel()
+            self.externalStreamCheckTask = nil
+            self.externalStreamActivatedAt = nil
+            self.externalStreamLastActivityAt = nil
             if self.externalStreamActive {
                 self.externalStreamActive = false
+                AppLogger.shared.info("keepalive", "External player stream keep-alive stopped (\(reason))")
                 self.evaluateTransferKeepAliveOnMain()
             }
         }
@@ -213,6 +251,68 @@ final class BackgroundKeepAliveManager: ObservableObject {
             apply()
         } else {
             DispatchQueue.main.async(execute: apply)
+        }
+    }
+
+    private func checkExternalStreamActivityOnMain() {
+        guard externalStreamActive else { return }
+
+        let now = Date()
+        if let activatedAt = externalStreamActivatedAt,
+           now.timeIntervalSince(activatedAt) >= externalStreamMaxDuration {
+            stopExternalStreamKeepAlive(reason: "max-duration")
+            return
+        }
+
+        externalStreamCheckTask?.cancel()
+        externalStreamCheckTask = Task { [weak self] in
+            let status = await Self.fetchVaultStreamStatus()
+            await MainActor.run {
+                guard let self, !Task.isCancelled, self.externalStreamActive else { return }
+                let checkNow = Date()
+                if let status, status.lastActivityAt > 0 {
+                    let serverActivity = Date(timeIntervalSince1970: TimeInterval(status.lastActivityAt))
+                    if let current = self.externalStreamLastActivityAt {
+                        if serverActivity > current {
+                            self.externalStreamLastActivityAt = serverActivity
+                        }
+                    } else {
+                        self.externalStreamLastActivityAt = serverActivity
+                    }
+                }
+
+                let referenceDate = self.externalStreamLastActivityAt ?? self.externalStreamActivatedAt ?? checkNow
+                let idle = checkNow.timeIntervalSince(referenceDate)
+                // Allow a 5-second timer jitter tolerance so a 2-minute poll stops promptly at the 4-minute mark.
+                if idle >= max(0, self.externalStreamIdleTimeout - 5) {
+                    self.stopExternalStreamKeepAlive(reason: "idle-\(Int(idle))s")
+                } else {
+                    AppLogger.shared.info(
+                        "keepalive",
+                        "External stream active/grace (idle=\(Int(idle))s, activeStreams=\(status?.activeStreams ?? 0)); renewed"
+                    )
+                }
+            }
+        }
+    }
+
+    private static func fetchVaultStreamStatus() async -> VaultStreamStatusResponse? {
+        guard BridgeClient.shared.isStarted,
+              let url = URL(string: "\(BridgeClient.shared.baseURLString)/_bridge/vault/stream-status") else {
+            return nil
+        }
+        var req = URLRequest(url: url)
+        req.httpMethod = "GET"
+        req.timeoutInterval = 5
+        req.setValue(BridgeClient.shared.currentToken, forHTTPHeaderField: "X-Bridge-Token")
+        do {
+            let (data, resp) = try await URLSession.shared.data(for: req)
+            guard let http = resp as? HTTPURLResponse, (200...299).contains(http.statusCode) else {
+                return nil
+            }
+            return try JSONDecoder().decode(VaultStreamStatusResponse.self, from: data)
+        } catch {
+            return nil
         }
     }
 
@@ -282,7 +382,7 @@ final class BackgroundKeepAliveManager: ObservableObject {
               let type = AVAudioSession.InterruptionType(rawValue: rawType) else {
             return
         }
-        if type == .ended && transferKeepAliveEnabled && activeTransferCount > 0 {
+        if type == .ended && ((transferKeepAliveEnabled && activeTransferCount > 0) || externalStreamActive) {
             audioSessionConfigured = false
             configureAudioSessionForRemoteStream()
             silentPlayer?.play()

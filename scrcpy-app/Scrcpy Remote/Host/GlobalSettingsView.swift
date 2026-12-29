@@ -340,7 +340,7 @@ struct GlobalSettingsView: View {
                         Spacer()
                         Text(keepAlive.activeTransferCount > 0
                              ? "进行中 \(keepAlive.activeTransferCount) 项 · 保活运行中"
-                             : (keepAlive.externalStreamActive ? "外部播放器串流保活中" : "空闲待命（零额外耗电）"))
+                             : (keepAlive.externalStreamActive ? "外部串流保活中（空闲 4 分钟自动停）" : "空闲待命（零额外耗电）"))
                             .font(.caption.weight(.semibold))
                             .foregroundStyle((keepAlive.activeTransferCount > 0 || keepAlive.externalStreamActive) ? Color.green : Color.secondary)
                     }
@@ -355,7 +355,7 @@ struct GlobalSettingsView: View {
                 } header: {
                     Text("后台传输保活（ProxyWeb · VaultPilot）")
                 } footer: {
-                    Text("仅在存在进行中的上传或下载任务时启用混音静音保活（不打断音乐/视频播放），让 Tailscale、代理、Rclone Crypt 与 FFmpeg 封装在最小化后持续运行；任务全部结束后自动停止保活。")
+                    Text("仅在存在进行中的上传/下载或外部播放器串流时启用混音静音保活（不打断音乐/视频播放），让 Tailscale、代理、Rclone Crypt 与 FFmpeg 封装在最小化后持续运行；上传/下载完成后立即停止，外部串流每 2 分钟监测一次流量，空闲满 4 分钟自动关闭。")
                 }
 
                 // 2.7 Storage & Temporary Cache Management

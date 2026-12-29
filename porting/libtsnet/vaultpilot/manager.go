@@ -17,6 +17,7 @@ import (
 	"strconv"
 	"strings"
 	"sync"
+	"sync/atomic"
 	"time"
 
 	"me.wsen.scrcpy-tsnet/pve/applog"
@@ -40,6 +41,9 @@ type Manager struct {
 	httpTransports map[string]*http.Transport
 	idlePool       map[string][]pooledBackendEntry
 	cryptMetaCache map[string]cryptCachedMeta
+
+	activeStreams          atomic.Int64
+	lastStreamActivityUnix atomic.Int64
 }
 
 // NewManager creates a VaultPilot HTTP handler sharing OmniDesk's Tailscale dialer and logger.
@@ -59,6 +63,7 @@ func NewManager(tsDialer tsadapter.Dialer, logger *applog.Logger) *Manager {
 	mux.HandleFunc("/list", m.handleList)
 	mux.HandleFunc("/stream", m.handleStream)
 	mux.HandleFunc("/stream/", m.handleStream)
+	mux.HandleFunc("/stream-status", m.handleStreamStatus)
 	mux.HandleFunc("/upload", m.handleUpload)
 	mux.HandleFunc("/download-stream", m.handleDownloadStream)
 	mux.HandleFunc("/mkdir", m.handleMkdir)
@@ -326,6 +331,58 @@ func (m *Manager) handleList(w http.ResponseWriter, r *http.Request) {
 	writeVaultJSON(w, http.StatusOK, ListResponse{Path: cleanPath, Entries: entries})
 }
 
+// StreamStatusResponse reports live external-player streaming activity so iOS
+// can dynamically renew or release silent background keep-alive.
+type StreamStatusResponse struct {
+	ActiveStreams  int64 `json:"activeStreams"`
+	LastActivityAt int64 `json:"lastActivityAt"`
+	IdleSeconds    int64 `json:"idleSeconds"`
+}
+
+func (m *Manager) touchStreamActivity() {
+	now := time.Now().Unix()
+	if m.lastStreamActivityUnix.Load() != now {
+		m.lastStreamActivityUnix.Store(now)
+	}
+}
+
+type streamActivityWriter struct {
+	http.ResponseWriter
+	onWrite func()
+}
+
+func (w *streamActivityWriter) Write(p []byte) (int, error) {
+	n, err := w.ResponseWriter.Write(p)
+	if n > 0 && w.onWrite != nil {
+		w.onWrite()
+	}
+	return n, err
+}
+
+func (w *streamActivityWriter) Unwrap() http.ResponseWriter {
+	return w.ResponseWriter
+}
+
+func (m *Manager) handleStreamStatus(w http.ResponseWriter, r *http.Request) {
+	if r.Method != http.MethodGet {
+		writeVaultJSON(w, http.StatusMethodNotAllowed, map[string]any{"error": "GET required"})
+		return
+	}
+	last := m.lastStreamActivityUnix.Load()
+	var idle int64 = -1
+	if last > 0 {
+		idle = time.Now().Unix() - last
+		if idle < 0 {
+			idle = 0
+		}
+	}
+	writeVaultJSON(w, http.StatusOK, StreamStatusResponse{
+		ActiveStreams:  m.activeStreams.Load(),
+		LastActivityAt: last,
+		IdleSeconds:    idle,
+	})
+}
+
 // handleStream serves any file (plain or Rclone Crypt) with full HTTP 206 Partial Content
 // Range support so AVPlayer, FFmpeg live remuxer, AsyncImage, and external players can seek instantly!
 func (m *Manager) handleStream(w http.ResponseWriter, r *http.Request) {
@@ -333,6 +390,12 @@ func (m *Manager) handleStream(w http.ResponseWriter, r *http.Request) {
 		writeVaultJSON(w, http.StatusMethodNotAllowed, map[string]any{"error": "GET/HEAD required"})
 		return
 	}
+	m.activeStreams.Add(1)
+	m.touchStreamActivity()
+	defer func() {
+		m.activeStreams.Add(-1)
+		m.touchStreamActivity()
+	}()
 	mountID := strings.TrimSpace(r.URL.Query().Get("mountId"))
 	filePath := cleanVirtualPath(r.URL.Query().Get("path"))
 	spec, err := m.resolveMount(mountID, nil)
@@ -400,7 +463,11 @@ func (m *Manager) handleStream(w http.ResponseWriter, r *http.Request) {
 	if modTime.IsZero() {
 		modTime = time.Now()
 	}
-	http.ServeContent(w, r, entry.Name, modTime, rs)
+	trackedW := &streamActivityWriter{
+		ResponseWriter: w,
+		onWrite:        m.touchStreamActivity,
+	}
+	http.ServeContent(trackedW, r, entry.Name, modTime, rs)
 }
 
 // parseBoundedRangeEnd parses a single bounded HTTP Range header ("bytes=start-end")
