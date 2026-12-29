@@ -39,10 +39,10 @@ static int vault_interrupt_cb(void *opaque) {
 }
 
 static bool is_hls_ts_compatible_video(enum AVCodecID id) {
+    // iOS AVPlayer natively decodes H.264 and HEVC in HLS MPEG-TS via VideoToolbox.
+    // Older MPEG-1/MPEG-2 streams are not natively supported by AVPlayer and should prompt external player.
     return id == AV_CODEC_ID_H264 ||
-           id == AV_CODEC_ID_HEVC ||
-           id == AV_CODEC_ID_MPEG2VIDEO ||
-           id == AV_CODEC_ID_MPEG1VIDEO;
+           id == AV_CODEC_ID_HEVC;
 }
 
 static bool is_hls_ts_compatible_audio(enum AVCodecID id) {
@@ -346,10 +346,13 @@ int vault_live_remux_to_hls(const char *input_url,
         in_ctx->interrupt_callback.opaque = cancel_token;
     }
 
+    in_ctx->flags |= AVFMT_FLAG_GENPTS | AVFMT_FLAG_DISCARD_CORRUPT;
     av_dict_set(&in_opts, "reconnect", "1", 0);
     av_dict_set(&in_opts, "reconnect_streamed", "1", 0);
     av_dict_set(&in_opts, "reconnect_delay_max", "3", 0);
     av_dict_set(&in_opts, "rw_timeout", "20000000", 0);
+    av_dict_set(&in_opts, "analyzeduration", "5000000", 0);
+    av_dict_set(&in_opts, "probesize", "10000000", 0);
 
     ret = avformat_open_input(&in_ctx, input_url, NULL, &in_opts);
     av_dict_free(&in_opts);
@@ -462,9 +465,10 @@ int vault_live_remux_to_hls(const char *input_url,
         audio_out_idx = out_a->index;
     }
 
-    av_dict_set(&mux_opts, "hls_time", "4", 0);
+    av_dict_set(&mux_opts, "hls_time", "2", 0);
     av_dict_set(&mux_opts, "hls_list_size", "0", 0);
     av_dict_set(&mux_opts, "hls_playlist_type", "event", 0);
+    av_dict_set(&mux_opts, "hls_segment_type", "mpegts", 0);
     av_dict_set(&mux_opts, "hls_flags", "independent_segments+temp_file", 0);
     av_dict_set(&mux_opts, "hls_segment_filename", seg_pattern, 0);
 
@@ -522,6 +526,15 @@ int vault_live_remux_to_hls(const char *input_url,
             pkt->dts = pkt->pts;
         } else if (pkt->pts == AV_NOPTS_VALUE && pkt->dts != AV_NOPTS_VALUE) {
             pkt->pts = pkt->dts;
+        } else if (pkt->dts == AV_NOPTS_VALUE && pkt->pts == AV_NOPTS_VALUE) {
+            // Raw .ts recordings often start with timestamp-less packets before the first PES header.
+            if (out_idx >= 0 && out_idx < 2 && last_dts[out_idx] != AV_NOPTS_VALUE) {
+                pkt->dts = last_dts[out_idx] + 1;
+                pkt->pts = pkt->dts;
+            } else {
+                av_packet_unref(pkt);
+                continue;
+            }
         }
 
         av_packet_rescale_ts(pkt, in_st->time_base, out_st->time_base);
@@ -529,9 +542,9 @@ int vault_live_remux_to_hls(const char *input_url,
         if (out_idx >= 0 && out_idx < 2 && pkt->dts != AV_NOPTS_VALUE) {
             if (last_dts[out_idx] != AV_NOPTS_VALUE && pkt->dts <= last_dts[out_idx]) {
                 pkt->dts = last_dts[out_idx] + 1;
-                if (pkt->pts != AV_NOPTS_VALUE && pkt->pts < pkt->dts) {
-                    pkt->pts = pkt->dts;
-                }
+            }
+            if (pkt->pts != AV_NOPTS_VALUE && pkt->pts < pkt->dts) {
+                pkt->pts = pkt->dts;
             }
             last_dts[out_idx] = pkt->dts;
         }

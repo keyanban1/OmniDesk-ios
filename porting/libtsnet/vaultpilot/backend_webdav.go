@@ -280,7 +280,25 @@ func (b *webdavBackend) Stat(ctx context.Context, filePath string) (FileEntry, e
 	}
 	prop := pickOKProp(responses[0].Propstats)
 	isDir := prop.ResourceType.Collection != nil
-	size, _ := strconv.ParseInt(strings.TrimSpace(prop.ContentLength), 10, 64)
+	rawSize := strings.TrimSpace(prop.ContentLength)
+	size, parseErr := strconv.ParseInt(rawSize, 10, 64)
+	if !isDir && (rawSize == "" || parseErr != nil) {
+		// Some WebDAV servers omit getcontentlength on PROPFIND Depth:0; probe via HEAD so streaming doesn't see 0 bytes.
+		if hReq, hErr := b.newReq(ctx, http.MethodHead, b.resolveURL(cleanPath, false), nil); hErr == nil {
+			if hResp, dErr := b.client.Do(hReq); dErr == nil {
+				_ = hResp.Body.Close()
+				if hResp.StatusCode >= 200 && hResp.StatusCode < 300 && hResp.ContentLength >= 0 {
+					size = hResp.ContentLength
+				} else {
+					size = -1
+				}
+			} else {
+				size = -1
+			}
+		} else {
+			size = -1
+		}
+	}
 	name := path.Base(cleanPath)
 	return FileEntry{
 		Name:     name,

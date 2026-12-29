@@ -256,3 +256,28 @@ password = ` + obsCryptPass + `
 		t.Fatalf("expected NewRcloneCipher to hit cache and return identical pointer")
 	}
 }
+
+func TestHLSPlaylistTokenRewriting(t *testing.T) {
+	raw := strings.Join([]string{
+		"#EXTM3U",
+		"#EXT-X-VERSION:3",
+		"#EXT-X-TARGETDURATION:2",
+		"#EXT-X-MEDIA-SEQUENCE:0",
+		`#EXT-X-MAP:URI="init.mp4"`,
+		"#EXTINF:2.000000,",
+		"seg_00000.ts",
+		"#EXTINF:2.000000,",
+		"seg_00001.ts",
+	}, "\n")
+
+	rewritten := rewriteHLSPlaylistWithToken(raw, "tok+123/abc")
+	if !strings.Contains(rewritten, "seg_00000.ts?token=tok%2B123%2Fabc") {
+		t.Fatalf("expected seg_00000.ts to include escaped token, got:\n%s", rewritten)
+	}
+	if !strings.Contains(rewritten, "seg_00001.ts?token=tok%2B123%2Fabc") {
+		t.Fatalf("expected seg_00001.ts to include escaped token, got:\n%s", rewritten)
+	}
+	if !strings.Contains(rewritten, `#EXT-X-MAP:URI="init.mp4?token=tok%2B123%2Fabc"`) {
+		t.Fatalf("expected EXT-X-MAP URI to include escaped token, got:\n%s", rewritten)
+	}
+}

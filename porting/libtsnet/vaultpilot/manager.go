@@ -11,6 +11,7 @@ import (
 	"io"
 	"net"
 	"net/http"
+	"net/url"
 	"os"
 	"path/filepath"
 	"strconv"
@@ -809,14 +810,69 @@ func (m *Manager) handleHLSFile(w http.ResponseWriter, r *http.Request) {
 	fullPath := filepath.Join(dir, filename)
 	switch strings.ToLower(filepath.Ext(filename)) {
 	case ".m3u8":
+		raw, err := os.ReadFile(fullPath)
+		if err != nil {
+			if os.IsNotExist(err) {
+				http.NotFound(w, r)
+			} else {
+				writeVaultJSON(w, http.StatusInternalServerError, map[string]any{"error": err.Error()})
+			}
+			return
+		}
+		// BridgeServer.requireAuth requires ?token= on every /_bridge/vault/* request,
+		// but AVPlayer resolves bare relative URIs inside index.m3u8 (e.g. seg_00000.ts)
+		// without carrying the playlist's query string. Rewrite segment URIs with ?token=.
+		tok := strings.TrimSpace(r.URL.Query().Get("token"))
+		body := rewriteHLSPlaylistWithToken(string(raw), tok)
 		w.Header().Set("Content-Type", "application/vnd.apple.mpegurl")
 		w.Header().Set("Cache-Control", "no-cache, no-store")
+		w.WriteHeader(http.StatusOK)
+		_, _ = io.WriteString(w, body)
+		return
 	case ".m4s", ".mp4":
 		w.Header().Set("Content-Type", "video/iso.segment")
 	case ".ts":
 		w.Header().Set("Content-Type", "video/mp2t")
 	}
 	http.ServeFile(w, r, fullPath)
+}
+
+func rewriteHLSPlaylistWithToken(playlist string, token string) string {
+	if token == "" {
+		return playlist
+	}
+	escaped := url.QueryEscape(token)
+	appendToken := func(uri string) string {
+		if uri == "" || strings.Contains(uri, "token=") {
+			return uri
+		}
+		if strings.Contains(uri, "?") {
+			return uri + "&token=" + escaped
+		}
+		return uri + "?token=" + escaped
+	}
+
+	lines := strings.Split(playlist, "\n")
+	for i, line := range lines {
+		trimmed := strings.TrimSpace(line)
+		if trimmed == "" {
+			continue
+		}
+		if strings.HasPrefix(trimmed, "#") {
+			// Rewrite URI="..." attributes inside tags like #EXT-X-MAP:URI="init.mp4"
+			if idx := strings.Index(line, `URI="`); idx >= 0 {
+				start := idx + len(`URI="`)
+				if end := strings.IndexByte(line[start:], '"'); end > 0 {
+					origURI := line[start : start+end]
+					newURI := appendToken(origURI)
+					lines[i] = line[:start] + newURI + line[start+end:]
+				}
+			}
+			continue
+		}
+		lines[i] = appendToken(trimmed)
+	}
+	return strings.Join(lines, "\n")
 }
 
 func writeVaultJSON(w http.ResponseWriter, code int, v any) {

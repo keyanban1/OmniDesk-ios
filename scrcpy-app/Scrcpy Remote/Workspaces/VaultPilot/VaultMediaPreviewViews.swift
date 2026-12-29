@@ -11,6 +11,7 @@
 
 import AVFoundation
 import AVKit
+import Combine
 import SwiftUI
 import UIKit
 
@@ -54,6 +55,8 @@ struct VaultVideoPlayerSheet: View {
     @State private var playbackRate: Float = 1.0
     @State private var toastMsg: String? = nil
     @State private var progressTimer: Timer? = nil
+    @State private var itemStatusCancellable: AnyCancellable? = nil
+    @State private var itemFailedCancellable: AnyCancellable? = nil
 
     var body: some View {
         ZStack {
@@ -295,6 +298,25 @@ struct VaultVideoPlayerSheet: View {
         self.player = avPlayer
         isPreparing = false
 
+        itemStatusCancellable = item.publisher(for: \.status)
+            .receive(on: DispatchQueue.main)
+            .sink { status in
+                guard status == .failed else { return }
+                let baseErr = item.error?.localizedDescription ?? "播放器解码或读取视频流失败"
+                let comment = item.errorLog()?.events.last?.errorComment
+                let detail = (comment?.isEmpty == false) ? "\(baseErr) (\(comment!))" : baseErr
+                AppLogger.shared.error("vaultpilot", "AVPlayer item failed for \(entry.name): \(detail)")
+                errorMessage = detail
+            }
+        itemFailedCancellable = NotificationCenter.default.publisher(for: .AVPlayerItemFailedToPlayToEndTime, object: item)
+            .receive(on: DispatchQueue.main)
+            .sink { note in
+                let err = note.userInfo?[AVPlayerItemFailedToPlayToEndTimeErrorKey] as? Error
+                let msg = err?.localizedDescription ?? "播放中断，请重试或使用外部播放器"
+                AppLogger.shared.error("vaultpilot", "AVPlayer failed to play to end for \(entry.name): \(msg)")
+                errorMessage = msg
+            }
+
         if !entry.needsLiveRemux && resumeAt > 5 {
             await avPlayer.seek(to: CMTime(seconds: resumeAt, preferredTimescale: 600))
             showToast("已从 \(formatTime(resumeAt)) 续播")
@@ -332,6 +354,8 @@ struct VaultVideoPlayerSheet: View {
         saveCurrentProgress()
         progressTimer?.invalidate()
         progressTimer = nil
+        itemStatusCancellable = nil
+        itemFailedCancellable = nil
         player?.pause()
         player = nil
         let sid = activeRemuxSessionId
