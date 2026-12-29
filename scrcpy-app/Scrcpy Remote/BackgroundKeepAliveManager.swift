@@ -40,8 +40,10 @@ final class BackgroundKeepAliveManager: ObservableObject {
         }
     }
 
+    @Published private(set) var externalStreamActive: Bool = false
+
     var hasActiveTransfers: Bool {
-        activeTransferCount > 0
+        activeTransferCount > 0 || externalStreamActive
     }
 
     private enum Keys {
@@ -58,6 +60,7 @@ final class BackgroundKeepAliveManager: ObservableObject {
 
     private var silentPlayer: AVAudioPlayer?
     private var backgroundTaskID: UIBackgroundTaskIdentifier = .invalid
+    private var externalStreamTimer: Timer?
     private var hasRequestedNotificationAuth = false
     private var cancellables: Set<AnyCancellable> = []
     private var didSetup = false
@@ -178,8 +181,43 @@ final class BackgroundKeepAliveManager: ObservableObject {
         }
     }
 
+    /// Keeps the local Go HTTP server + Tailscale alive in the background while an external
+    /// player (Infuse / VLC) streams decrypted media from 127.0.0.1. Auto-expires to protect battery.
+    func activateExternalStreamKeepAlive(durationMinutes: Double = 60) {
+        let apply = {
+            self.externalStreamActive = true
+            self.externalStreamTimer?.invalidate()
+            self.externalStreamTimer = Timer.scheduledTimer(withTimeInterval: max(60, durationMinutes * 60), repeats: false) { [weak self] _ in
+                self?.stopExternalStreamKeepAlive()
+            }
+            self.evaluateTransferKeepAliveOnMain()
+            AppLogger.shared.info("keepalive", "External player stream keep-alive activated for \(Int(durationMinutes))m")
+        }
+        if Thread.isMainThread {
+            apply()
+        } else {
+            DispatchQueue.main.async(execute: apply)
+        }
+    }
+
+    func stopExternalStreamKeepAlive() {
+        let apply = {
+            self.externalStreamTimer?.invalidate()
+            self.externalStreamTimer = nil
+            if self.externalStreamActive {
+                self.externalStreamActive = false
+                self.evaluateTransferKeepAliveOnMain()
+            }
+        }
+        if Thread.isMainThread {
+            apply()
+        } else {
+            DispatchQueue.main.async(execute: apply)
+        }
+    }
+
     private func evaluateTransferKeepAliveOnMain() {
-        let shouldKeepAlive = transferKeepAliveEnabled && activeTransferCount > 0
+        let shouldKeepAlive = (transferKeepAliveEnabled && activeTransferCount > 0) || externalStreamActive
 
         if shouldKeepAlive {
             // Start silent playback proactively as soon as a transfer is active so iOS

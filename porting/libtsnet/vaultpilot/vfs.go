@@ -238,30 +238,83 @@ func (cb *CryptBackend) Stat(ctx context.Context, filePath string) (FileEntry, e
 	}, nil
 }
 
+type cryptCachedMeta struct {
+	cipherSize int64
+	modTime    time.Time
+	hasNonce   bool
+	baseNonce  [rcloneNonceSize]byte
+	cachedAt   time.Time
+}
+
 func (cb *CryptBackend) OpenReadSeeker(ctx context.Context, filePath string) (io.ReadSeekCloser, FileEntry, error) {
+	return cb.OpenReadSeekerCached(ctx, filePath, nil, nil, -1)
+}
+
+func (cb *CryptBackend) OpenReadSeekerCached(
+	ctx context.Context,
+	filePath string,
+	cached *cryptCachedMeta,
+	onUpdate func(cryptCachedMeta),
+	hintPlainEnd int64,
+) (io.ReadSeekCloser, FileEntry, error) {
 	cleanPath := cleanVirtualPath(filePath)
 	remoteFile := cb.mapPath(cleanPath, false)
-	st, err := cb.base.Stat(ctx, remoteFile)
-	if err != nil {
-		return nil, FileEntry{}, err
+
+	var cipherSize int64
+	var modTime time.Time
+	if cached != nil && cached.cipherSize >= rcloneFileHeaderSize {
+		cipherSize = cached.cipherSize
+		modTime = cached.modTime
+	} else {
+		st, err := cb.base.Stat(ctx, remoteFile)
+		if err != nil {
+			return nil, FileEntry{}, err
+		}
+		if st.IsDir {
+			return nil, FileEntry{}, errors.New("cannot stream a directory")
+		}
+		cipherSize = st.Size
+		modTime = st.ModTime
+		if onUpdate != nil {
+			onUpdate(cryptCachedMeta{
+				cipherSize: cipherSize,
+				modTime:    modTime,
+				cachedAt:   time.Now(),
+			})
+		}
 	}
-	if st.IsDir {
-		return nil, FileEntry{}, errors.New("cannot stream a directory")
-	}
-	rs, err := NewCryptReadSeeker(ctx, cb.cipher, st.Size, func(rCtx context.Context, cipherOffset, length int64) (io.ReadCloser, error) {
+
+	rs, err := NewCryptReadSeeker(ctx, cb.cipher, cipherSize, func(rCtx context.Context, cipherOffset, length int64) (io.ReadCloser, error) {
 		rc, _, oErr := cb.base.OpenRange(rCtx, remoteFile, cipherOffset, length)
 		return rc, oErr
 	})
 	if err != nil {
 		return nil, FileEntry{}, err
 	}
+	if cached != nil && cached.hasNonce {
+		rs.SetPreloadedHeader(cached.baseNonce)
+	} else if onUpdate != nil {
+		rs.SetOnHeaderLoaded(func(nonce [rcloneNonceSize]byte) {
+			onUpdate(cryptCachedMeta{
+				cipherSize: cipherSize,
+				modTime:    modTime,
+				hasNonce:   true,
+				baseNonce:  nonce,
+				cachedAt:   time.Now(),
+			})
+		})
+	}
+	if hintPlainEnd >= 0 {
+		rs.SetHintEnd(hintPlainEnd)
+	}
+
 	name := path.Base(cleanPath)
 	entry := FileEntry{
 		Name:      name,
 		Path:      cleanPath,
 		IsDir:     false,
 		Size:      rs.PlainSize(),
-		ModTime:   st.ModTime,
+		ModTime:   modTime,
 		MimeType:  guessMimeType(name, false),
 		Encrypted: true,
 	}

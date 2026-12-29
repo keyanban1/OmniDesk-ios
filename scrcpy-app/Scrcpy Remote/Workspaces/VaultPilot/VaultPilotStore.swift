@@ -581,7 +581,10 @@ final class VaultPilotStore: ObservableObject {
     func streamURL(mountId: String, remotePath: String) -> URL? {
         guard BridgeClient.shared.isStarted else { return nil }
         let base = BridgeClient.shared.baseURLString
-        var comps = URLComponents(string: "\(base)/_bridge/vault/stream")
+        let rawName = (remotePath as NSString).lastPathComponent
+        let safeName = (rawName.isEmpty || rawName == "/") ? "media" : rawName.replacingOccurrences(of: "/", with: "_")
+        var comps = URLComponents(string: base)
+        comps?.path = "/_bridge/vault/stream/\(safeName)"
         comps?.queryItems = [
             URLQueryItem(name: "mountId", value: mountId),
             URLQueryItem(name: "path", value: remotePath),

@@ -219,37 +219,46 @@ struct VaultVideoPlayerSheet: View {
         }
     }
 
+    private static let rfc3986QueryValueAllowed = CharacterSet(
+        charactersIn: "ABCDEFGHIJKLMNOPQRSTUVWXYZabcdefghijklmnopqrstuvwxyz0123456789-._~"
+    )
+
     @ViewBuilder
     private func externalPlayerButtons(streamURL: URL) -> some View {
-        let encoded = streamURL.absoluteString.addingPercentEncoding(withAllowedCharacters: .urlQueryAllowed) ?? streamURL.absoluteString
+        // Strictly percent-encode the entire stream URL (including '&', '=', '?', ':', '/')
+        // so x-callback-url parsers in Infuse and VLC do not truncate &path=...&token=...
+        let encoded = streamURL.absoluteString.addingPercentEncoding(withAllowedCharacters: Self.rfc3986QueryValueAllowed) ?? streamURL.absoluteString
         Button {
-            openExternalScheme("vlc-x-callback://x-callback-url/stream?url=\(encoded)")
+            launchExternalPlayer("vlc-x-callback://x-callback-url/stream?url=\(encoded)")
         } label: {
             Label("使用 VLC 播放", systemImage: "play.tv")
         }
         Button {
-            openExternalScheme("infuse://x-callback-url/play?url=\(encoded)")
+            launchExternalPlayer("infuse://x-callback-url/play?url=\(encoded)")
         } label: {
             Label("使用 Infuse 播放", systemImage: "film")
         }
         Button {
-            openExternalScheme("senplayer://x-callback-url/play?url=\(encoded)")
-        } label: {
-            Label("使用 SenPlayer 播放", systemImage: "play.rectangle")
-        }
-        Button {
-            UIPasteboard.general.string = streamURL.absoluteString
-            showToast("已复制本地解密流地址")
+            Task {
+                await store.syncMountsToGo()
+                BackgroundKeepAliveManager.shared.activateExternalStreamKeepAlive(durationMinutes: 90)
+                UIPasteboard.general.string = streamURL.absoluteString
+                showToast("已复制本地解密流地址（后台串流保活已开启）")
+            }
         } label: {
             Label("复制本地解密流地址", systemImage: "doc.on.doc")
         }
     }
 
-    private func openExternalScheme(_ raw: String) {
-        guard let u = URL(string: raw) else { return }
-        UIApplication.shared.open(u) { ok in
-            if !ok {
-                showToast("未安装该播放器，可先复制本地解密流地址")
+    private func launchExternalPlayer(_ raw: String) {
+        Task {
+            await store.syncMountsToGo()
+            BackgroundKeepAliveManager.shared.activateExternalStreamKeepAlive(durationMinutes: 90)
+            guard let u = URL(string: raw) else { return }
+            UIApplication.shared.open(u) { ok in
+                if !ok {
+                    showToast("未安装该播放器，可先复制本地解密流地址")
+                }
             }
         }
     }

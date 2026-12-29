@@ -340,9 +340,17 @@ struct GlobalSettingsView: View {
                         Spacer()
                         Text(keepAlive.activeTransferCount > 0
                              ? "进行中 \(keepAlive.activeTransferCount) 项 · 保活运行中"
-                             : "空闲待命（零额外耗电）")
+                             : (keepAlive.externalStreamActive ? "外部播放器串流保活中" : "空闲待命（零额外耗电）"))
                             .font(.caption.weight(.semibold))
-                            .foregroundStyle(keepAlive.activeTransferCount > 0 ? Color.green : Color.secondary)
+                            .foregroundStyle((keepAlive.activeTransferCount > 0 || keepAlive.externalStreamActive) ? Color.green : Color.secondary)
+                    }
+
+                    if keepAlive.externalStreamActive {
+                        Button(role: .destructive) {
+                            keepAlive.stopExternalStreamKeepAlive()
+                        } label: {
+                            Label("停止外部播放器后台串流保活", systemImage: "stop.circle")
+                        }
                     }
                 } header: {
                     Text("后台传输保活（ProxyWeb · VaultPilot）")

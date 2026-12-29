@@ -793,8 +793,12 @@ struct VaultBrowserView: View {
             }
             if let url = store.streamURL(mountId: mount.id, remotePath: entry.path) {
                 Button {
-                    UIPasteboard.general.string = url.absoluteString
-                    showToast("已复制本地解密直链")
+                    Task {
+                        await store.syncMountsToGo()
+                        BackgroundKeepAliveManager.shared.activateExternalStreamKeepAlive(durationMinutes: 90)
+                        UIPasteboard.general.string = url.absoluteString
+                        showToast("已复制本地解密直链（后台串流保活已开启）")
+                    }
                 } label: {
                     Label("复制本地流地址", systemImage: "link")
                 }

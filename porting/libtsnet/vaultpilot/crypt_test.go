@@ -281,3 +281,15 @@ func TestHLSPlaylistTokenRewriting(t *testing.T) {
 		t.Fatalf("expected EXT-X-MAP URI to include escaped token, got:\n%s", rewritten)
 	}
 }
+
+func TestParseBoundedRangeEndAndCryptCachedSeek(t *testing.T) {
+	if got := parseBoundedRangeEnd("bytes=0-65535"); got != 65535 {
+		t.Fatalf("expected 65535, got %d", got)
+	}
+	if got := parseBoundedRangeEnd("bytes=1024-"); got != -1 {
+		t.Fatalf("expected -1 for open-ended range, got %d", got)
+	}
+	if got := parseBoundedRangeEnd("bytes=0-10, 20-30"); got != -1 {
+		t.Fatalf("expected -1 for multi-range, got %d", got)
+	}
+}

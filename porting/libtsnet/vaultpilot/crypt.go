@@ -653,10 +653,12 @@ type CryptReadSeeker struct {
 	cipherSize int64
 	plainSize  int64
 
-	headerLoaded bool
-	baseNonce    [rcloneNonceSize]byte
+	headerLoaded   bool
+	baseNonce      [rcloneNonceSize]byte
+	onHeaderLoaded func(nonce [rcloneNonceSize]byte)
 
 	pos       int64 // current plaintext byte position
+	hintEnd   int64 // optional inclusive plaintext end byte from HTTP Range header (-1 if open-ended)
 	stream    io.ReadCloser
 	streamBlk int64 // next ciphertext block index expected from stream
 
@@ -678,9 +680,29 @@ func NewCryptReadSeeker(ctx context.Context, c *RcloneCipher, cipherSize int64, 
 		openRange:  openRange,
 		cipherSize: cipherSize,
 		plainSize:  plainSize,
+		hintEnd:    -1,
 		streamBlk:  -1,
 		bufBlk:     -1,
 	}, nil
+}
+
+// SetPreloadedHeader injects a cached 24-byte Rclone file nonce so seeking avoids a separate 32-byte header GET.
+func (r *CryptReadSeeker) SetPreloadedHeader(nonce [rcloneNonceSize]byte) {
+	r.baseNonce = nonce
+	r.headerLoaded = true
+}
+
+// SetOnHeaderLoaded registers a callback invoked once the 24-byte Rclone nonce is parsed from the remote file.
+func (r *CryptReadSeeker) SetOnHeaderLoaded(fn func(nonce [rcloneNonceSize]byte)) {
+	r.onHeaderLoaded = fn
+}
+
+// SetHintEnd provides the inclusive plaintext end byte requested by an HTTP Range header so
+// loadBlock fetches only the needed ciphertext blocks instead of an open-ended EOF stream.
+func (r *CryptReadSeeker) SetHintEnd(plainEnd int64) {
+	if plainEnd >= 0 {
+		r.hintEnd = plainEnd
+	}
 }
 
 // PlainSize returns the exact decrypted byte length.
@@ -713,6 +735,9 @@ func (r *CryptReadSeeker) ensureHeader() error {
 	}
 	copy(r.baseNonce[:], hdr[rcloneFileMagicSize:])
 	r.headerLoaded = true
+	if r.onHeaderLoaded != nil {
+		r.onHeaderLoaded(r.baseNonce)
+	}
 	if wantFromZero {
 		r.stream = rc
 		r.streamBlk = 0
@@ -746,7 +771,20 @@ func (r *CryptReadSeeker) loadBlock(blkIdx int64) error {
 			_ = r.stream.Close()
 			r.stream = nil
 		}
-		rc, err := r.openRange(r.ctx, cipherOff, -1)
+		reqLen := int64(-1)
+		if r.hintEnd >= 0 {
+			endBlk := r.hintEnd / rcloneBlockDataSize
+			if endBlk >= blkIdx {
+				endCipherOff := int64(rcloneFileHeaderSize) + (endBlk+1)*rcloneBlockSize
+				if endCipherOff > r.cipherSize {
+					endCipherOff = r.cipherSize
+				}
+				if bounded := endCipherOff - cipherOff; bounded > 0 {
+					reqLen = bounded
+				}
+			}
+		}
+		rc, err := r.openRange(r.ctx, cipherOff, reqLen)
 		if err != nil {
 			return fmt.Errorf("open encrypted block %d: %w", blkIdx, err)
 		}

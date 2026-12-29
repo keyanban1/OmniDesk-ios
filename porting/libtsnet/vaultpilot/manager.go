@@ -39,6 +39,7 @@ type Manager struct {
 	hlsDirs        map[string]string // sessionID -> local temp HLS directory
 	httpTransports map[string]*http.Transport
 	idlePool       map[string][]pooledBackendEntry
+	cryptMetaCache map[string]cryptCachedMeta
 }
 
 // NewManager creates a VaultPilot HTTP handler sharing OmniDesk's Tailscale dialer and logger.
@@ -50,12 +51,14 @@ func NewManager(tsDialer tsadapter.Dialer, logger *applog.Logger) *Manager {
 		hlsDirs:        make(map[string]string),
 		httpTransports: make(map[string]*http.Transport),
 		idlePool:       make(map[string][]pooledBackendEntry),
+		cryptMetaCache: make(map[string]cryptCachedMeta),
 	}
 	mux := http.NewServeMux()
 	mux.HandleFunc("/mounts/sync", m.handleMountsSync)
 	mux.HandleFunc("/test", m.handleTest)
 	mux.HandleFunc("/list", m.handleList)
 	mux.HandleFunc("/stream", m.handleStream)
+	mux.HandleFunc("/stream/", m.handleStream)
 	mux.HandleFunc("/upload", m.handleUpload)
 	mux.HandleFunc("/download-stream", m.handleDownloadStream)
 	mux.HandleFunc("/mkdir", m.handleMkdir)
@@ -79,6 +82,7 @@ func (m *Manager) Stop() {
 	m.mu.Lock()
 	m.mounts = make(map[string]MountSpec)
 	m.hlsDirs = make(map[string]string)
+	m.cryptMetaCache = make(map[string]cryptCachedMeta)
 	oldTr := m.httpTransports
 	m.httpTransports = make(map[string]*http.Transport)
 	oldPool := m.idlePool
@@ -346,7 +350,26 @@ func (m *Manager) handleStream(w http.ResponseWriter, r *http.Request) {
 
 	var rs io.ReadSeekCloser
 	var entry FileEntry
-	if rsb, ok := backend.(ReadSeekerBackend); ok {
+	if cb, ok := backend.(*CryptBackend); ok {
+		cacheKey := mountID + "\x00" + filePath
+		var cachedPtr *cryptCachedMeta
+		m.mu.RLock()
+		if cm, hit := m.cryptMetaCache[cacheKey]; hit && time.Since(cm.cachedAt) < 60*time.Second {
+			cp := cm
+			cachedPtr = &cp
+		}
+		m.mu.RUnlock()
+
+		hintEnd := parseBoundedRangeEnd(r.Header.Get("Range"))
+		rs, entry, err = cb.OpenReadSeekerCached(r.Context(), filePath, cachedPtr, func(meta cryptCachedMeta) {
+			m.mu.Lock()
+			if len(m.cryptMetaCache) >= 128 {
+				m.cryptMetaCache = make(map[string]cryptCachedMeta)
+			}
+			m.cryptMetaCache[cacheKey] = meta
+			m.mu.Unlock()
+		}, hintEnd)
+	} else if rsb, ok := backend.(ReadSeekerBackend); ok {
 		rs, entry, err = rsb.OpenReadSeeker(r.Context(), filePath)
 	} else {
 		entry, err = backend.Stat(r.Context(), filePath)
@@ -360,6 +383,9 @@ func (m *Manager) handleStream(w http.ResponseWriter, r *http.Request) {
 	}
 	if err != nil {
 		healthy = false
+		if m.logger != nil {
+			m.logger.Error("vaultpilot", "stream %s (%s) failed: %v", filePath, mountID, err)
+		}
 		writeVaultJSON(w, http.StatusBadGateway, map[string]any{"error": err.Error()})
 		return
 	}
@@ -368,12 +394,35 @@ func (m *Manager) handleStream(w http.ResponseWriter, r *http.Request) {
 	if entry.MimeType != "" {
 		w.Header().Set("Content-Type", entry.MimeType)
 	}
+	w.Header().Set("Accept-Ranges", "bytes")
 	w.Header().Set("Cache-Control", "no-store")
 	modTime := entry.ModTime
 	if modTime.IsZero() {
 		modTime = time.Now()
 	}
 	http.ServeContent(w, r, entry.Name, modTime, rs)
+}
+
+// parseBoundedRangeEnd parses a single bounded HTTP Range header ("bytes=start-end")
+// and returns the inclusive end offset, or -1 if open-ended / absent.
+func parseBoundedRangeEnd(hdr string) int64 {
+	s := strings.TrimSpace(hdr)
+	if !strings.HasPrefix(strings.ToLower(s), "bytes=") {
+		return -1
+	}
+	spec := strings.TrimSpace(s[len("bytes="):])
+	if strings.Contains(spec, ",") {
+		return -1
+	}
+	dash := strings.IndexByte(spec, '-')
+	if dash <= 0 || dash >= len(spec)-1 {
+		return -1
+	}
+	endVal, err := strconv.ParseInt(strings.TrimSpace(spec[dash+1:]), 10, 64)
+	if err != nil || endVal < 0 {
+		return -1
+	}
+	return endVal
 }
 
 func (m *Manager) handleUpload(w http.ResponseWriter, r *http.Request) {
