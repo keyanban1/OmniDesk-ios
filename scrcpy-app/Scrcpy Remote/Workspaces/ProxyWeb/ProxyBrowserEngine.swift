@@ -414,6 +414,7 @@ final class ProxyBrowserEngine: NSObject, ObservableObject, WKNavigationDelegate
     @Published var isPreparingRelay: Bool = false
     @Published var relayErrorMessage: String? = nil
     @Published var toastMessage: String? = nil
+    @Published var incognitoFingerprint: ProxyBrowserFingerprintProfile
 
     private var activeRelayPort: Int = 0
     private var incognitoDataStore: WKWebsiteDataStore? = nil
@@ -422,6 +423,12 @@ final class ProxyBrowserEngine: NSObject, ObservableObject, WKNavigationDelegate
     private let wssBridge = WebSocketSelfSignedBridge()
 
     override init() {
+        let store = ProxyWebStore.shared
+        self.incognitoFingerprint = ProxyBrowserFingerprintProfile.generate(
+            timezoneId: store.incognitoFingerprintTimezone,
+            languageId: store.incognitoFingerprintLanguage,
+            blockWebRTC: store.incognitoBlockWebRTC
+        )
         super.init()
         relaySyncCancellable = ProxyWebStore.shared.$relayState
             .receive(on: DispatchQueue.main)
@@ -488,18 +495,99 @@ final class ProxyBrowserEngine: NSObject, ObservableObject, WKNavigationDelegate
     }
 
     func toggleIncognitoAndReload() {
-        ProxyWebStore.shared.isIncognito.toggle()
+        let store = ProxyWebStore.shared
+        store.isIncognito.toggle()
         incognitoDataStore = nil
+        if store.isIncognito {
+            incognitoFingerprint = ProxyBrowserFingerprintProfile.generate(
+                timezoneId: store.incognitoFingerprintTimezone,
+                languageId: store.incognitoFingerprintLanguage,
+                blockWebRTC: store.incognitoBlockWebRTC,
+                excludingSeed: incognitoFingerprint.seed
+            )
+        }
         Task {
-            await syncRelayAndRebuildTabs()
-            showToast(ProxyWebStore.shared.isIncognito ? "已开启无痕模式" : "已关闭无痕模式")
+            await syncRelayAndRebuildTabs(showSwitchToast: false)
+            if store.isIncognito {
+                showToast("已开启无痕模式 · 指纹 #\(incognitoFingerprint.id)")
+            } else {
+                showToast("已关闭无痕模式")
+            }
+        }
+    }
+
+    /// Resets the incognito browser identity to a brand-new WKWebsiteDataStore.nonPersistent()
+    /// and freshly randomized fingerprint profile.
+    func resetIncognitoFingerprint(mode: ProxyFingerprintResetMode) {
+        let store = ProxyWebStore.shared
+        if !store.isIncognito {
+            store.isIncognito = true
+        }
+        let nextProfile = ProxyBrowserFingerprintProfile.generate(
+            timezoneId: store.incognitoFingerprintTimezone,
+            languageId: store.incognitoFingerprintLanguage,
+            blockWebRTC: store.incognitoBlockWebRTC,
+            excludingSeed: incognitoFingerprint.seed
+        )
+        incognitoFingerprint = nextProfile
+        incognitoDataStore = nil
+
+        AppLogger.shared.info(
+            "proxyweb",
+            "Reset incognito fingerprint -> #\(nextProfile.id) mode=\(mode.rawValue) tz=\(nextProfile.timezoneId) lang=\(nextProfile.languageId) blockWebRTC=\(nextProfile.blockWebRTC)"
+        )
+
+        switch mode {
+        case .reloadCurrentTabs:
+            rebuildAllTabsInPlace()
+            showToast("已重置指纹 #\(nextProfile.id) 并重载页面")
+        case .freshBlankSession:
+            for tab in tabs {
+                wssBridge.closeSockets(for: tab.webView)
+                tab.webView.stopLoading()
+                tab.webView.navigationDelegate = nil
+                tab.webView.uiDelegate = nil
+            }
+            tabs.removeAll()
+            activeTabId = nil
+            _ = openNewTab(url: nil, switchToTab: true)
+            showToast("已重置指纹 #\(nextProfile.id) 并开启全新空白会话")
+        }
+    }
+
+    /// Applies updated timezone / language / WebRTC preferences to the current incognito fingerprint
+    /// and rebuilds incognito tabs so changes take effect immediately.
+    func applyIncognitoFingerprintPreferences() {
+        let store = ProxyWebStore.shared
+        guard store.isIncognito else { return }
+        incognitoFingerprint.timezoneId = store.incognitoFingerprintTimezone
+        incognitoFingerprint.languageId = store.incognitoFingerprintLanguage
+        incognitoFingerprint.blockWebRTC = store.incognitoBlockWebRTC
+        rebuildAllTabsInPlace()
+        showToast("已应用指纹环境配置（#\(incognitoFingerprint.id)）")
+    }
+
+    private func rebuildAllTabsInPlace() {
+        let previousActiveId = activeTabId
+        for tab in tabs {
+            wssBridge.closeSockets(for: tab.webView)
+            tab.clearSniffedMedia()
+            tab.lastError = nil
+            let newWV = makeWebView(isDesktopMode: tab.isDesktopMode, pageZoom: tab.pageZoom)
+            tab.replaceWebView(newWV)
+            if let url = URL(string: tab.urlString), !tab.urlString.isEmpty {
+                loadURL(url, in: tab)
+            }
+        }
+        if let previousActiveId, tabs.contains(where: { $0.id == previousActiveId }) {
+            activeTabId = previousActiveId
         }
     }
 
     func toggleSelfSignedCertAndReload() {
         ProxyWebStore.shared.allowSelfSignedWebCert.toggle()
         Task {
-            await syncRelayAndRebuildTabs()
+            await syncRelayAndRebuildTabs(showSwitchToast: false)
             showToast(ProxyWebStore.shared.allowSelfSignedWebCert ? "已允许自签名 HTTPS 证书" : "已恢复严格证书校验")
         }
     }
@@ -549,7 +637,7 @@ final class ProxyBrowserEngine: NSObject, ObservableObject, WKNavigationDelegate
         }
     }
 
-    private func syncRelayAndRebuildTabs() async {
+    private func syncRelayAndRebuildTabs(showSwitchToast: Bool = true) async {
         isPreparingRelay = true
         relayErrorMessage = nil
 
@@ -577,19 +665,10 @@ final class ProxyBrowserEngine: NSObject, ObservableObject, WKNavigationDelegate
         )
         isPreparingRelay = false
 
-        let previousActiveId = activeTabId
-        for tab in tabs {
-            wssBridge.closeSockets(for: tab.webView)
-            let newWV = makeWebView(isDesktopMode: tab.isDesktopMode, pageZoom: tab.pageZoom)
-            tab.replaceWebView(newWV)
-            if let url = URL(string: tab.urlString) {
-                loadURL(url, in: tab)
-            }
+        rebuildAllTabsInPlace()
+        if showSwitchToast {
+            showToast("已切换到：\(ProxyWebStore.shared.activeProfile.name)")
         }
-        if let previousActiveId, tabs.contains(where: { $0.id == previousActiveId }) {
-            activeTabId = previousActiveId
-        }
-        showToast("已切换到：\(ProxyWebStore.shared.activeProfile.name)")
     }
 
     private func resolvedWebsiteDataStore() -> WKWebsiteDataStore {
@@ -634,6 +713,14 @@ final class ProxyBrowserEngine: NSObject, ObservableObject, WKNavigationDelegate
         config.defaultWebpagePreferences.preferredContentMode = isDesktopMode ? .desktop : .mobile
 
         let userContent = WKUserContentController()
+        if ProxyWebStore.shared.isIncognito {
+            userContent.addUserScript(WKUserScript(
+                source: incognitoFingerprint.makeInjectionScript(isDesktop: isDesktopMode),
+                injectionTime: .atDocumentStart,
+                forMainFrameOnly: false
+            ))
+        }
+
         userContent.addUserScript(WKUserScript(
             source: Self.viewportZoomUnlockScript,
             injectionTime: .atDocumentEnd,
@@ -670,7 +757,11 @@ final class ProxyBrowserEngine: NSObject, ObservableObject, WKNavigationDelegate
         wv.navigationDelegate = self
         wv.uiDelegate = self
         wv.allowsBackForwardNavigationGestures = true
-        wv.customUserAgent = isDesktopMode ? Self.desktopUserAgent : nil
+        if ProxyWebStore.shared.isIncognito {
+            wv.customUserAgent = incognitoFingerprint.userAgent(isDesktop: isDesktopMode)
+        } else {
+            wv.customUserAgent = isDesktopMode ? Self.desktopUserAgent : nil
+        }
         wv.pageZoom = CGFloat(min(max(pageZoom, 0.5), 2.0))
         wv.scrollView.bouncesZoom = true
         wv.scrollView.maximumZoomScale = 5.0
@@ -739,7 +830,11 @@ final class ProxyBrowserEngine: NSObject, ObservableObject, WKNavigationDelegate
         if !ProxyWebStore.shared.isIncognito {
             ProxyWebStore.shared.recordRecentURL(url.absoluteString)
         }
-        let req = URLRequest(url: url, cachePolicy: .useProtocolCachePolicy, timeoutInterval: 35)
+        var req = URLRequest(url: url, cachePolicy: .useProtocolCachePolicy, timeoutInterval: 35)
+        if ProxyWebStore.shared.isIncognito,
+           let acceptLang = incognitoFingerprint.acceptLanguageHeader() {
+            req.setValue(acceptLang, forHTTPHeaderField: "Accept-Language")
+        }
         tab.webView.load(req)
     }
 
@@ -763,7 +858,13 @@ final class ProxyBrowserEngine: NSObject, ObservableObject, WKNavigationDelegate
     func toggleDesktopMode() {
         guard let tab = activeTab else { return }
         tab.isDesktopMode.toggle()
-        tab.webView.customUserAgent = tab.isDesktopMode ? Self.desktopUserAgent : nil
+        if ProxyWebStore.shared.isIncognito {
+            wssBridge.closeSockets(for: tab.webView)
+            let newWV = makeWebView(isDesktopMode: tab.isDesktopMode, pageZoom: tab.pageZoom)
+            tab.replaceWebView(newWV)
+        } else {
+            tab.webView.customUserAgent = tab.isDesktopMode ? Self.desktopUserAgent : nil
+        }
         if let url = tab.webView.url ?? URL(string: tab.urlString) {
             loadURL(url, in: tab)
         }

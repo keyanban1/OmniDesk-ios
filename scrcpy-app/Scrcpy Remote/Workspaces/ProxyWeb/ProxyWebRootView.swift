@@ -309,7 +309,7 @@ private struct ProxyWebHomeView: View {
     private var quickOptionsCard: some View {
         VStack(spacing: 10) {
             Toggle(isOn: $store.isIncognito) {
-                Label("无痕浏览模式（不保存 Cookie 与历史）", systemImage: "eye.slash")
+                Label("无痕浏览模式（隔离存储与指纹保护）", systemImage: "eye.slash")
                     .font(.subheadline)
             }
             Divider()

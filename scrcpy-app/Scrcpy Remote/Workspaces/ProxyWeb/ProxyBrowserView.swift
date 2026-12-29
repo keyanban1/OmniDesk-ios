@@ -55,6 +55,7 @@ struct ProxyBrowserView: View {
     @State private var showTabSwitcher = false
     @State private var showDownloadsSheet = false
     @State private var showSniffedMediaSheet = false
+    @State private var showFingerprintSheet = false
 
     var body: some View {
         ZStack {
@@ -179,6 +180,18 @@ struct ProxyBrowserView: View {
                 )
             }
         }
+        .sheet(isPresented: $showFingerprintSheet) {
+            ProxyFingerprintSheet(
+                engine: engine,
+                onBlankSessionReset: {
+                    addressText = ""
+                    showFingerprintSheet = false
+                    DispatchQueue.main.asyncAfter(deadline: .now() + 0.25) {
+                        isAddressFocused = true
+                    }
+                }
+            )
+        }
     }
 
     // MARK: - Top Address Bar
@@ -235,9 +248,22 @@ struct ProxyBrowserView: View {
                 // Editable URL Input
                 HStack(spacing: 6) {
                     if store.isIncognito {
-                        Image(systemName: "eye.slash.fill")
-                            .font(.system(size: 11, weight: .semibold))
-                            .foregroundStyle(.purple)
+                        Button {
+                            isAddressFocused = false
+                            showFingerprintSheet = true
+                        } label: {
+                            HStack(spacing: 3) {
+                                Image(systemName: "eye.slash.fill")
+                                    .font(.system(size: 10.5, weight: .semibold))
+                                Text("#\(engine.incognitoFingerprint.id)")
+                                    .font(.system(size: 10, weight: .bold, design: .monospaced))
+                            }
+                            .foregroundStyle(Color.purple)
+                            .padding(.horizontal, 6)
+                            .padding(.vertical, 3)
+                            .background(Color.purple.opacity(0.14), in: Capsule())
+                        }
+                        .accessibilityLabel("无痕指纹面板")
                     } else {
                         Image(systemName: (engine.activeTab?.isSecure == true) ? "lock.fill" : "globe")
                             .font(.system(size: 11, weight: .semibold))
@@ -409,6 +435,30 @@ struct ProxyBrowserView: View {
                         store.isIncognito ? "关闭无痕模式" : "开启无痕模式",
                         systemImage: store.isIncognito ? "eye" : "eye.slash"
                     )
+                }
+
+                if store.isIncognito {
+                    Section("无痕指纹 #\(engine.incognitoFingerprint.id)") {
+                        Button {
+                            isAddressFocused = false
+                            showFingerprintSheet = true
+                        } label: {
+                            Label("无痕指纹配置与详情…", systemImage: "person.badge.shield.checkmark")
+                        }
+
+                        Button {
+                            engine.resetIncognitoFingerprint(mode: .reloadCurrentTabs)
+                        } label: {
+                            Label("重置指纹并重载当前页", systemImage: "arrow.triangle.2.circlepath")
+                        }
+
+                        Button(role: .destructive) {
+                            engine.resetIncognitoFingerprint(mode: .freshBlankSession)
+                            addressText = ""
+                        } label: {
+                            Label("重置指纹并新建空白会话", systemImage: "sparkles")
+                        }
+                    }
                 }
 
                 Button {
@@ -1015,6 +1065,185 @@ private actor ProxyProbeConcurrencyGate {
             next.resume()
         } else {
             active = max(0, active - 1)
+        }
+    }
+}
+
+// MARK: - Incognito Fingerprint Control Sheet
+
+private struct ProxyFingerprintSheet: View {
+    @ObservedObject var engine: ProxyBrowserEngine
+    @ObservedObject private var store = ProxyWebStore.shared
+    @Environment(\.dismiss) private var dismiss
+
+    let onBlankSessionReset: () -> Void
+
+    private var isDesktop: Bool {
+        engine.activeTab?.isDesktopMode ?? store.defaultDesktopMode
+    }
+
+    private var fp: ProxyBrowserFingerprintProfile {
+        engine.incognitoFingerprint
+    }
+
+    private var hasPendingEnvChanges: Bool {
+        fp.timezoneId != store.incognitoFingerprintTimezone
+            || fp.languageId != store.incognitoFingerprintLanguage
+            || fp.blockWebRTC != store.incognitoBlockWebRTC
+    }
+
+    var body: some View {
+        NavigationStack {
+            List {
+                // 1. Current Identity Card
+                Section {
+                    HStack(spacing: 12) {
+                        ZStack {
+                            RoundedRectangle(cornerRadius: 12, style: .continuous)
+                                .fill(Color.purple.opacity(0.16))
+                                .frame(width: 46, height: 46)
+                            Image(systemName: "person.badge.shield.checkmark.fill")
+                                .font(.title3)
+                                .foregroundStyle(Color.purple)
+                        }
+
+                        VStack(alignment: .leading, spacing: 3) {
+                            HStack(spacing: 6) {
+                                Text("无痕身份 #\(fp.id)")
+                                    .font(.headline.monospaced())
+                                Text(isDesktop ? "桌面" : "移动")
+                                    .font(.caption2.weight(.bold))
+                                    .padding(.horizontal, 6)
+                                    .padding(.vertical, 2)
+                                    .background(Color.purple.opacity(0.14), in: Capsule())
+                                    .foregroundStyle(Color.purple)
+                            }
+                            Text(fp.summaryTitle(isDesktop: isDesktop))
+                                .font(.caption)
+                                .foregroundStyle(Color.secondary)
+                            Text("独立非持久化容器 · Canvas/WebGL/Audio/Rects 噪点已生效")
+                                .font(.caption2)
+                                .foregroundStyle(Color.secondary)
+                        }
+                    }
+                    .padding(.vertical, 4)
+
+                    fingerprintInfoRow(label: "模拟内核", value: fp.summaryTitle(isDesktop: isDesktop))
+                    fingerprintInfoRow(label: "屏幕规格", value: fp.screenSummary(isDesktop: isDesktop))
+                    fingerprintInfoRow(label: "CPU 线程", value: "\(fp.hardwareConcurrency) 核")
+                    fingerprintInfoRow(label: "WebGL GPU", value: fp.webGLRenderer(isDesktop: isDesktop))
+                    fingerprintInfoRow(label: "当前时区", value: ProxyFingerprintTimezoneOption.label(for: fp.timezoneId))
+                    fingerprintInfoRow(label: "当前语言", value: ProxyFingerprintLanguageOption.label(for: fp.languageId))
+                    fingerprintInfoRow(label: "WebRTC 保护", value: fp.blockWebRTC ? "已屏蔽（防 IP 泄露）" : "未屏蔽")
+                } header: {
+                    Text("当前无痕指纹")
+                }
+
+                // 2. One-Tap Fingerprint Reset Actions (Two Modes)
+                Section {
+                    Button {
+                        engine.resetIncognitoFingerprint(mode: .reloadCurrentTabs)
+                        dismiss()
+                    } label: {
+                        HStack(spacing: 10) {
+                            Image(systemName: "arrow.triangle.2.circlepath")
+                                .foregroundStyle(Color.purple)
+                            VStack(alignment: .leading, spacing: 2) {
+                                Text("重置指纹并重载当前页")
+                                    .font(.subheadline.weight(.semibold))
+                                    .foregroundStyle(Color.primary)
+                                Text("清空全部 Cookie 与缓存、换新种子并重新加载当前打开的网页")
+                                    .font(.caption2)
+                                    .foregroundStyle(Color.secondary)
+                            }
+                        }
+                        .padding(.vertical, 2)
+                    }
+
+                    Button(role: .destructive) {
+                        engine.resetIncognitoFingerprint(mode: .freshBlankSession)
+                        onBlankSessionReset()
+                    } label: {
+                        HStack(spacing: 10) {
+                            Image(systemName: "sparkles")
+                                .foregroundStyle(Color.red)
+                            VStack(alignment: .leading, spacing: 2) {
+                                Text("重置指纹并新建空白会话")
+                                    .font(.subheadline.weight(.semibold))
+                                    .foregroundStyle(Color.red)
+                                Text("关闭全部旧标签页，销毁存储并开启一个全新无痕浏览器")
+                                    .font(.caption2)
+                                    .foregroundStyle(Color.secondary)
+                            }
+                        }
+                        .padding(.vertical, 2)
+                    }
+                } header: {
+                    Text("一键重置浏览器指纹")
+                }
+
+                // 3. Timezone / Language / WebRTC Configuration
+                Section {
+                    Picker("时区伪装", selection: $store.incognitoFingerprintTimezone) {
+                        ForEach(ProxyFingerprintTimezoneOption.presets) { opt in
+                            Text(opt.label).tag(opt.id)
+                        }
+                    }
+
+                    Picker("语言与 Accept-Language", selection: $store.incognitoFingerprintLanguage) {
+                        ForEach(ProxyFingerprintLanguageOption.presets) { opt in
+                            Text(opt.label).tag(opt.id)
+                        }
+                    }
+
+                    Toggle(isOn: $store.incognitoBlockWebRTC) {
+                        VStack(alignment: .leading, spacing: 2) {
+                            Text("屏蔽 WebRTC 防 IP 泄露")
+                                .font(.subheadline)
+                            Text("阻止网页通过 RTCPeerConnection 探测本机或非代理出口 IP")
+                                .font(.caption2)
+                                .foregroundStyle(Color.secondary)
+                        }
+                    }
+
+                    if hasPendingEnvChanges {
+                        Button {
+                            engine.applyIncognitoFingerprintPreferences()
+                            dismiss()
+                        } label: {
+                            Label("应用环境配置并刷新页面", systemImage: "checkmark.circle.fill")
+                                .font(.subheadline.weight(.semibold))
+                                .frame(maxWidth: .infinity)
+                        }
+                        .buttonStyle(.borderedProminent)
+                        .tint(.purple)
+                    }
+                } header: {
+                    Text("无痕指纹环境偏好")
+                } footer: {
+                    Text("每次重置都会创建全新隔离的无痕存储容器，并重新随机化 UA 版本、屏幕/硬件特征以及 Canvas/WebGL/Audio/ClientRects 噪点种子。受限于 iOS 系统 WebKit 内核，底层 TLS 特征无法修改；若目标站点按 IP 关联，建议配合切换代理节点使用。")
+                }
+            }
+            .navigationTitle("无痕浏览器指纹")
+            .navigationBarTitleDisplayMode(.inline)
+            .toolbar {
+                ToolbarItem(placement: .topBarTrailing) {
+                    Button("完成") { dismiss() }
+                }
+            }
+        }
+    }
+
+    private func fingerprintInfoRow(label: String, value: String) -> some View {
+        HStack {
+            Text(label)
+                .font(.subheadline)
+                .foregroundStyle(Color.secondary)
+            Spacer()
+            Text(value)
+                .font(.caption.monospaced())
+                .foregroundStyle(Color.primary)
+                .multilineTextAlignment(.trailing)
         }
     }
 }

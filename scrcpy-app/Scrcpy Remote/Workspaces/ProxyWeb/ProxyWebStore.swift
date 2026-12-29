@@ -35,6 +35,24 @@ final class ProxyWebStore: ObservableObject {
         }
     }
 
+    @Published var incognitoFingerprintTimezone: String {
+        didSet {
+            UserDefaults.standard.set(incognitoFingerprintTimezone, forKey: Keys.incognitoFingerprintTimezone)
+        }
+    }
+
+    @Published var incognitoFingerprintLanguage: String {
+        didSet {
+            UserDefaults.standard.set(incognitoFingerprintLanguage, forKey: Keys.incognitoFingerprintLanguage)
+        }
+    }
+
+    @Published var incognitoBlockWebRTC: Bool {
+        didSet {
+            UserDefaults.standard.set(incognitoBlockWebRTC, forKey: Keys.incognitoBlockWebRTC)
+        }
+    }
+
     @Published var relayState: ProxyRelayState = ProxyRelayState()
     @Published var relayError: String? = nil
     @Published var isApplyingRelay: Bool = false
@@ -49,6 +67,9 @@ final class ProxyWebStore: ObservableObject {
         static let isIncognito = "omnidesk.proxyweb.incognito"
         static let allowSelfSignedWebCert = "omnidesk.proxyweb.allow_self_signed"
         static let defaultDesktopMode = "omnidesk.proxyweb.desktop_mode"
+        static let incognitoFingerprintTimezone = "omnidesk.proxyweb.incognito_fp_timezone"
+        static let incognitoFingerprintLanguage = "omnidesk.proxyweb.incognito_fp_language"
+        static let incognitoBlockWebRTC = "omnidesk.proxyweb.incognito_fp_block_webrtc"
     }
 
     private init() {
@@ -62,6 +83,13 @@ final class ProxyWebStore: ObservableObject {
             self.allowSelfSignedWebCert = true
         }
         self.defaultDesktopMode = ud.bool(forKey: Keys.defaultDesktopMode)
+        self.incognitoFingerprintTimezone = ud.string(forKey: Keys.incognitoFingerprintTimezone) ?? ProxyFingerprintTimezoneOption.systemID
+        self.incognitoFingerprintLanguage = ud.string(forKey: Keys.incognitoFingerprintLanguage) ?? ProxyFingerprintLanguageOption.systemID
+        if ud.object(forKey: Keys.incognitoBlockWebRTC) != nil {
+            self.incognitoBlockWebRTC = ud.bool(forKey: Keys.incognitoBlockWebRTC)
+        } else {
+            self.incognitoBlockWebRTC = true
+        }
 
         loadPersistedState()
     }
