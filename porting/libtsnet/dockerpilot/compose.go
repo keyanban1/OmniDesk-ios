@@ -2,6 +2,7 @@ package dockerpilot
 
 import (
 	"bufio"
+	"bytes"
 	"context"
 	"encoding/base64"
 	"errors"
@@ -230,6 +231,25 @@ func validateComposeService(svc string) (string, error) {
 	return trimmed, nil
 }
 
+type lockedBuffer struct {
+	mu  sync.Mutex
+	buf bytes.Buffer
+}
+
+func (b *lockedBuffer) Write(p []byte) (int, error) {
+	b.mu.Lock()
+	n, err := b.buf.Write(p)
+	b.mu.Unlock()
+	return n, err
+}
+
+func (b *lockedBuffer) String() string {
+	b.mu.Lock()
+	s := b.buf.String()
+	b.mu.Unlock()
+	return s
+}
+
 func (m *Manager) runSSHCommand(ctx context.Context, tr *sessionTransport, cmd string) (string, error) {
 	return m.runSSHCommandWithStdin(ctx, tr, cmd, "")
 }
@@ -254,40 +274,51 @@ func (m *Manager) runSSHCommandWithStdin(ctx context.Context, tr *sessionTranspo
 	}
 	defer session.Close()
 
+	var outBuf lockedBuffer
+	session.Stdout = &outBuf
+	session.Stderr = &outBuf
+
+	// Use StdinPipe instead of session.Stdin so golang.org/x/crypto/ssh's internal
+	// copyFunc goroutine does not turn an early remote channel close into a spurious
+	// io.EOF error from session.Wait().
+	var stdinPipe io.WriteCloser
 	if stdinData != "" {
-		session.Stdin = strings.NewReader(stdinData)
+		stdinPipe, err = session.StdinPipe()
+		if err != nil {
+			return "", err
+		}
 	}
 
-	type execResult struct {
-		out []byte
-		err error
-	}
-	done := make(chan execResult, 1)
+	done := make(chan error, 1)
 	go func() {
-		out, runErr := session.CombinedOutput(cmd)
-		done <- execResult{out: out, err: runErr}
+		if startErr := session.Start(cmd); startErr != nil {
+			done <- startErr
+			return
+		}
+		var stdinDone chan struct{}
+		if stdinPipe != nil {
+			stdinDone = make(chan struct{})
+			go func() {
+				defer close(stdinDone)
+				_, _ = io.WriteString(stdinPipe, stdinData)
+				_ = stdinPipe.Close()
+			}()
+		}
+		waitErr := session.Wait()
+		_ = session.Close()
+		if stdinDone != nil {
+			<-stdinDone
+		}
+		done <- waitErr
 	}()
 
 	select {
 	case <-ctx.Done():
 		_ = session.Close()
 		return "", ctx.Err()
-	case res := <-done:
-		return string(res.out), res.err
+	case runErr := <-done:
+		return outBuf.String(), runErr
 	}
-}
-
-func (m *Manager) writeRemoteTempFile(ctx context.Context, tr *sessionTransport, filePath string, content string) error {
-	cmd := fmt.Sprintf(`sh -c 'set -e; umask 077; cat > "$1"' _ %s`, shellQuote(filePath))
-	out, err := m.runSSHCommandWithStdin(ctx, tr, cmd, content)
-	if err != nil {
-		msg := strings.TrimSpace(out)
-		if msg != "" {
-			return fmt.Errorf("%s (%w)", msg, err)
-		}
-		return err
-	}
-	return nil
 }
 
 // runSSHCommandStream executes a command over SSH and streams stdout/stderr lines in real time.

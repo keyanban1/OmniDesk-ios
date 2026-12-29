@@ -967,6 +967,7 @@ func TestComposeReadValidateSaveAndUpdate(t *testing.T) {
 
 	var mu sync.Mutex
 	var execHistory []string
+	var execStdins []string
 	failValidate := false
 
 	srvCfg := &ssh.ServerConfig{
@@ -1032,8 +1033,19 @@ func TestComposeReadValidateSaveAndUpdate(t *testing.T) {
 									_ = req.Reply(true, nil)
 
 									mu.Lock()
-									execHistory = append(execHistory, execReq.Command)
 									shouldFailVal := failValidate
+									mu.Unlock()
+
+									stdinPayload := ""
+									if strings.Contains(execReq.Command, "head -c") && !(shouldFailVal && strings.Contains(execReq.Command, "config -q")) {
+										if data, rErr := io.ReadAll(ch); rErr == nil {
+											stdinPayload = string(data)
+										}
+									}
+
+									mu.Lock()
+									execHistory = append(execHistory, execReq.Command)
+									execStdins = append(execStdins, stdinPayload)
 									mu.Unlock()
 
 									exitCode := uint32(0)
@@ -1116,6 +1128,7 @@ func TestComposeReadValidateSaveAndUpdate(t *testing.T) {
 	mu.Lock()
 	failValidate = false
 	execHistory = nil
+	execStdins = nil
 	mu.Unlock()
 
 	saveRes, err := mgr.SaveAndApplyComposeFile(context.Background(), ComposeSaveRequest{
@@ -1138,12 +1151,20 @@ func TestComposeReadValidateSaveAndUpdate(t *testing.T) {
 
 	mu.Lock()
 	hist := append([]string(nil), execHistory...)
+	stdins := append([]string(nil), execStdins...)
 	mu.Unlock()
 	if len(hist) != 3 {
 		t.Fatalf("expected 3 SSH commands (validate, save, apply), got %d", len(hist))
 	}
 	if !strings.Contains(hist[0], "config -q") || !strings.Contains(hist[1], ".bak") || !strings.Contains(hist[2], "pull &&") || !strings.Contains(hist[2], "--remove-orphans") {
 		t.Fatalf("unexpected SSH command sequence: %#v", hist)
+	}
+	expectedPayload := sampleYAML + "PORT=9090\n"
+	if stdins[0] != expectedPayload || stdins[1] != expectedPayload {
+		t.Fatalf("expected YAML+.env payload delivered over SSH stdin, got validate=%q save=%q", stdins[0], stdins[1])
+	}
+	if strings.Contains(hist[0], "PORT=9090") || strings.Contains(hist[1], "PORT=9090") {
+		t.Fatalf("expected .env secret NOT to appear in SSH command line: %#v", hist)
 	}
 
 	// 4. Security validation checks: reject non-YAML files, invalid paths, and option-like service names.
