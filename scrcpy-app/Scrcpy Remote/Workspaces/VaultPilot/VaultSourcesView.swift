@@ -11,6 +11,7 @@ import SwiftUI
 struct VaultSourcesView: View {
     @ObservedObject private var store = VaultPilotStore.shared
     @ObservedObject private var tailscale = UnifiedTailscaleStore.shared
+    @ObservedObject private var appLock = AppLockManager.shared
 
     @State private var editingSource: VaultSourceProfile? = nil
     @State private var showAddSource = false
@@ -158,6 +159,40 @@ struct VaultSourcesView: View {
                     .font(.subheadline.weight(.bold))
                     .foregroundStyle(.purple)
                 Spacer()
+                Menu {
+                    Button {
+                        let desired = !store.requireBiometricForCrypt
+                        Task { _ = await store.setRequireBiometricForCrypt(desired) }
+                    } label: {
+                        Label(
+                            store.requireBiometricForCrypt
+                                ? "关闭 \(appLock.biometryDisplayName) 解锁保护"
+                                : "开启 \(appLock.biometryDisplayName) 解锁保护",
+                            systemImage: appLock.biometryIconName
+                        )
+                    }
+                    if store.requireBiometricForCrypt && !store.unlockedCryptIds.isEmpty {
+                        Button(role: .destructive) {
+                            store.lockAllCryptMounts()
+                        } label: {
+                            Label("立即锁定全部加密目录", systemImage: "lock.fill")
+                        }
+                    }
+                } label: {
+                    HStack(spacing: 4) {
+                        Image(systemName: store.requireBiometricForCrypt ? appLock.biometryIconName : "lock.open")
+                            .font(.system(size: 11, weight: .semibold))
+                        Text(store.requireBiometricForCrypt ? "\(appLock.biometryDisplayName) 保护" : "未开启认证")
+                            .font(.caption2.weight(.semibold))
+                    }
+                    .foregroundStyle(store.requireBiometricForCrypt ? Color.purple : Color.secondary)
+                    .padding(.horizontal, 8)
+                    .padding(.vertical, 4)
+                    .background(
+                        (store.requireBiometricForCrypt ? Color.purple.opacity(0.14) : AppTheme.cardElevated),
+                        in: Capsule()
+                    )
+                }
             }
             .padding(.horizontal, 2)
 
@@ -265,18 +300,23 @@ struct VaultSourcesView: View {
             }
 
             HStack(spacing: 8) {
+                let locked = store.isCryptIdLocked(crypt.id)
                 Button {
                     if let m = store.allMounts.first(where: { $0.id == crypt.id }) {
                         Task { await store.openMount(m) }
                     }
                 } label: {
-                    Label("打开解密目录", systemImage: "play.rectangle.on.rectangle")
+                    Label(
+                        locked ? "验证并打开解密目录" : "打开解密目录",
+                        systemImage: locked ? appLock.biometryIconName : "play.rectangle.on.rectangle"
+                    )
                         .font(.caption.weight(.semibold))
                         .frame(maxWidth: .infinity)
                 }
                 .buttonStyle(.borderedProminent)
                 .tint(.purple)
                 .controlSize(.small)
+                .disabled(store.isAuthenticatingCrypt)
 
                 Button {
                     Task { _ = await store.testCrypt(crypt) }

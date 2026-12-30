@@ -154,13 +154,15 @@ final class AppLockManager: ObservableObject {
         }
     }
 
-    private func evaluateOwnerAuthentication(reason: String) async -> Bool {
+    /// Reusable owner authentication helper (Face ID / Touch ID with automatic system passcode fallback).
+    /// Sets `isAuthenticating` so the global privacy blur shield will not flash over the system prompt.
+    func authenticateOwner(reason: String) async -> (success: Bool, errorMessage: String?) {
         let context = LAContext()
         context.localizedFallbackTitle = "使用设备密码"
         var canError: NSError?
         guard context.canEvaluatePolicy(.deviceOwnerAuthentication, error: &canError) else {
-            lastAuthError = canError?.localizedDescription ?? "此设备未设置面容、触控 ID 或设备密码"
-            return false
+            let msg = canError?.localizedDescription ?? "此设备未设置面容、触控 ID 或设备密码"
+            return (false, msg)
         }
 
         isAuthenticating = true
@@ -169,13 +171,27 @@ final class AppLockManager: ObservableObject {
         do {
             let success = try await context.evaluatePolicy(.deviceOwnerAuthentication, localizedReason: reason)
             if !success {
-                lastAuthError = "身份验证未通过，请重试"
+                return (false, "身份验证未通过，请重试")
             }
-            return success
+            return (true, nil)
+        } catch let laError as LAError {
+            switch laError.code {
+            case .userCancel, .appCancel, .systemCancel:
+                return (false, "已取消身份验证")
+            default:
+                return (false, laError.localizedDescription)
+            }
         } catch {
-            lastAuthError = error.localizedDescription
-            return false
+            return (false, error.localizedDescription)
         }
+    }
+
+    private func evaluateOwnerAuthentication(reason: String) async -> Bool {
+        let res = await authenticateOwner(reason: reason)
+        if !res.success {
+            lastAuthError = res.errorMessage
+        }
+        return res.success
     }
 }
 

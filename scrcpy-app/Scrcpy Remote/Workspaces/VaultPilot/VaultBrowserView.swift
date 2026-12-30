@@ -177,8 +177,10 @@ private struct VaultDownsampledThumbnailView: View {
 
 struct VaultBrowserView: View {
     @ObservedObject private var store = VaultPilotStore.shared
+    @ObservedObject private var appLock = AppLockManager.shared
 
     @State private var searchText = ""
+    @State private var lastAutoPromptKey = ""
     @State private var showNewFolderAlert = false
     @State private var newFolderName = ""
     @State private var renamingEntry: VaultFileEntry? = nil
@@ -246,7 +248,9 @@ struct VaultBrowserView: View {
                     VStack(spacing: 0) {
                         mountAndBreadcrumbHeader(mount)
 
-                        if store.isLoadingEntries && store.entries.isEmpty {
+                        if store.isMountLocked(mount) {
+                            lockedCryptView(mount)
+                        } else if store.isLoadingEntries && store.entries.isEmpty {
                             VStack(spacing: 12) {
                                 ProgressView()
                                 Text(mount.isCrypt ? "正在解密目录列表…" : "正在加载目录…")
@@ -380,7 +384,7 @@ struct VaultBrowserView: View {
             .searchable(text: $searchText, prompt: "搜索当前目录")
             .workspaceSwitcherToolbar(placement: .topBarLeading, compact: true)
             .toolbar {
-                if store.activeMount != nil {
+                if let mount = store.activeMount, !store.isMountLocked(mount) {
                     ToolbarItem(placement: .topBarTrailing) {
                         Menu {
                             Button {
@@ -436,6 +440,15 @@ struct VaultBrowserView: View {
                             } label: {
                                 Label("刷新当前目录", systemImage: "arrow.clockwise")
                             }
+
+                            if mount.isCrypt && store.requireBiometricForCrypt {
+                                Button(role: .destructive) {
+                                    store.lockAllCryptMounts()
+                                    showToast("已锁定解密目录")
+                                } label: {
+                                    Label("立即锁定解密目录", systemImage: "lock.fill")
+                                }
+                            }
                         } label: {
                             Image(systemName: "ellipsis.circle.fill")
                                 .font(.title3)
@@ -443,8 +456,17 @@ struct VaultBrowserView: View {
                     }
                 }
             }
-            .task(id: store.activeMount?.id) {
-                if store.activeMount != nil && store.entries.isEmpty && !store.isLoadingEntries {
+            .task(id: "\(store.selectedTab == .browser)-\(store.activeMount?.id ?? "")-\(store.cryptLockEpoch)-\(appLock.isLocked)") {
+                guard store.selectedTab == .browser, let mount = store.activeMount else { return }
+                if store.isMountLocked(mount) {
+                    guard !appLock.isLocked else { return }
+                    let promptKey = "\(mount.id)-\(store.cryptLockEpoch)"
+                    guard lastAutoPromptKey != promptKey else { return }
+                    lastAutoPromptKey = promptKey
+                    if await store.authenticateCryptMount(mount) {
+                        await store.loadCurrentDirectory()
+                    }
+                } else if store.entries.isEmpty && !store.isLoadingEntries {
                     await store.loadCurrentDirectory()
                 }
             }
@@ -586,6 +608,65 @@ struct VaultBrowserView: View {
         }
     }
 
+    // MARK: - Locked Crypt Overlay
+
+    private func lockedCryptView(_ mount: VaultMountItem) -> some View {
+        VStack(spacing: 18) {
+            ZStack {
+                RoundedRectangle(cornerRadius: 22, style: .continuous)
+                    .fill(Color.purple.opacity(0.16))
+                    .frame(width: 74, height: 74)
+                Image(systemName: appLock.biometryIconName)
+                    .font(.system(size: 32, weight: .semibold))
+                    .foregroundStyle(Color.purple)
+            }
+
+            VStack(spacing: 6) {
+                Text("解密目录「\(mount.name)」已锁定")
+                    .font(.headline)
+                    .multilineTextAlignment(.center)
+                Text("访问 Rclone Crypt 解密目录需要通过 iOS \(appLock.biometryDisplayName) 验证，退出后台后会自动重新锁定。")
+                    .font(.caption)
+                    .foregroundStyle(Color.secondary)
+                    .multilineTextAlignment(.center)
+            }
+
+            if let err = store.cryptAuthError, !err.isEmpty {
+                Text(err)
+                    .font(.caption)
+                    .foregroundStyle(Color.orange)
+                    .multilineTextAlignment(.center)
+            }
+
+            Button {
+                Task {
+                    if await store.authenticateCryptMount(mount) {
+                        await store.loadCurrentDirectory()
+                    }
+                }
+            } label: {
+                HStack(spacing: 8) {
+                    if store.isAuthenticatingCrypt {
+                        ProgressView().controlSize(.small).tint(.white)
+                    } else {
+                        Image(systemName: appLock.biometryIconName)
+                    }
+                    Text(store.isAuthenticatingCrypt ? "正在验证…" : "使用 \(appLock.biometryDisplayName) 解锁")
+                        .font(.subheadline.weight(.semibold))
+                }
+                .frame(maxWidth: .infinity)
+                .padding(.vertical, 4)
+            }
+            .buttonStyle(.borderedProminent)
+            .tint(.purple)
+            .disabled(store.isAuthenticatingCrypt)
+        }
+        .padding(24)
+        .pveCard(padding: 20, cornerRadius: 22)
+        .padding(.horizontal, 24)
+        .frame(maxWidth: .infinity, maxHeight: .infinity)
+    }
+
     // MARK: - Header & Breadcrumbs
 
     private func mountAndBreadcrumbHeader(_ mount: VaultMountItem) -> some View {
@@ -619,22 +700,29 @@ struct VaultBrowserView: View {
                     .background((mount.isCrypt ? Color.purple : mount.protocolType.accentColor).opacity(0.14), in: Capsule())
                 }
 
-                ScrollView(.horizontal, showsIndicators: false) {
-                    HStack(spacing: 4) {
-                        ForEach(Array(breadcrumbSegments.enumerated()), id: \.offset) { idx, seg in
-                            if idx > 0 {
-                                Image(systemName: "chevron.right")
-                                    .font(.system(size: 9, weight: .semibold))
-                                    .foregroundStyle(.secondary)
+                if store.isMountLocked(mount) {
+                    Text("已锁定 · 需验证身份")
+                        .font(.caption)
+                        .foregroundStyle(Color.secondary)
+                    Spacer()
+                } else {
+                    ScrollView(.horizontal, showsIndicators: false) {
+                        HStack(spacing: 4) {
+                            ForEach(Array(breadcrumbSegments.enumerated()), id: \.offset) { idx, seg in
+                                if idx > 0 {
+                                    Image(systemName: "chevron.right")
+                                        .font(.system(size: 9, weight: .semibold))
+                                        .foregroundStyle(.secondary)
+                                }
+                                Button {
+                                    Task { await store.navigateInto(seg.path) }
+                                } label: {
+                                    Text(seg.label)
+                                        .font(.caption.weight(idx == breadcrumbSegments.count - 1 ? .bold : .medium))
+                                        .foregroundStyle(idx == breadcrumbSegments.count - 1 ? Color.primary : Color.secondary)
+                                }
+                                .buttonStyle(.plain)
                             }
-                            Button {
-                                Task { await store.navigateInto(seg.path) }
-                            } label: {
-                                Text(seg.label)
-                                    .font(.caption.weight(idx == breadcrumbSegments.count - 1 ? .bold : .medium))
-                                    .foregroundStyle(idx == breadcrumbSegments.count - 1 ? Color.primary : Color.secondary)
-                            }
-                            .buttonStyle(.plain)
                         }
                     }
                 }

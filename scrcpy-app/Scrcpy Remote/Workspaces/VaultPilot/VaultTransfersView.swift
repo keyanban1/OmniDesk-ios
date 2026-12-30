@@ -301,6 +301,10 @@ struct VaultTransfersView: View {
                                 encrypted: rec.encrypted
                             )
                             Task {
+                                if store.isMountLocked(mount) {
+                                    let unlocked = await store.authenticateCryptMount(mount)
+                                    guard unlocked else { return }
+                                }
                                 await store.syncMountsToGo()
                                 resumeTarget = (mount, entry)
                             }

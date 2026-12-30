@@ -7,6 +7,7 @@
 //  Go bridge mount sync, file browser state, transfer queue, and playback history.
 //
 
+import Combine
 import Foundation
 import Photos
 import SwiftUI
@@ -56,6 +57,13 @@ final class VaultPilotStore: ObservableObject {
         didSet { UserDefaults.standard.set(showThumbnails, forKey: Keys.showThumbnails) }
     }
 
+    // Biometric lock protection for Rclone Crypt decrypted directories
+    @Published private(set) var requireBiometricForCrypt: Bool = true
+    @Published private(set) var unlockedCryptIds: Set<String> = []
+    @Published private(set) var isAuthenticatingCrypt: Bool = false
+    @Published private(set) var cryptLockEpoch: Int = 0
+    @Published var cryptAuthError: String? = nil
+
     // Transfers & Playback History
     @Published var transfers: [VaultTransferItem] = []
     @Published var playbackHistory: [VaultPlaybackRecord] = []
@@ -63,6 +71,7 @@ final class VaultPilotStore: ObservableObject {
     private var activeTransferTasks: [String: Task<Void, Never>] = [:]
     private var inFlightListTask: Task<Void, Never>? = nil
     private var inFlightListKey: String? = nil
+    private var lifecycleCancellables: Set<AnyCancellable> = []
 
     nonisolated static func isCancellationError(_ error: Error) -> Bool {
         if error is CancellationError { return true }
@@ -79,11 +88,18 @@ final class VaultPilotStore: ObservableObject {
         static let isGridMode = "omnidesk.vaultpilot.grid_mode"
         static let sortBy = "omnidesk.vaultpilot.sort_by"
         static let showThumbnails = "omnidesk.vaultpilot.show_thumbs"
+        static let requireBiometricForCrypt = "omnidesk.vaultpilot.crypt_biometric_lock"
     }
 
     private init() {
         ensureDownloadsDir()
         loadAll()
+        NotificationCenter.default.publisher(for: UIApplication.didEnterBackgroundNotification)
+            .receive(on: DispatchQueue.main)
+            .sink { [weak self] _ in
+                self?.lockAllCryptMounts()
+            }
+            .store(in: &lifecycleCancellables)
     }
 
     var downloadsDirectory: URL {
@@ -134,6 +150,78 @@ final class VaultPilotStore: ObservableObject {
             return match
         }
         return allMounts.first
+    }
+
+    // MARK: - Crypt Biometric Lock (Face ID / Touch ID + System Passcode)
+
+    func isMountLocked(_ mount: VaultMountItem) -> Bool {
+        guard requireBiometricForCrypt, mount.isCrypt else { return false }
+        return !unlockedCryptIds.contains(mount.id)
+    }
+
+    func isCryptIdLocked(_ cryptId: String) -> Bool {
+        guard requireBiometricForCrypt else { return false }
+        return !unlockedCryptIds.contains(cryptId)
+    }
+
+    func authenticateCryptMount(_ mount: VaultMountItem) async -> Bool {
+        guard isMountLocked(mount) else { return true }
+        guard !isAuthenticatingCrypt else { return false }
+
+        isAuthenticatingCrypt = true
+        cryptAuthError = nil
+        defer { isAuthenticatingCrypt = false }
+
+        let reason = "验证身份以打开加密目录「\(mount.name)」"
+        let res = await AppLockManager.shared.authenticateOwner(reason: reason)
+        if res.success {
+            unlockedCryptIds.insert(mount.id)
+            cryptAuthError = nil
+            AppLogger.shared.info("vaultpilot", "Biometric unlock succeeded for crypt mount \(mount.name)")
+            return true
+        } else {
+            cryptAuthError = res.errorMessage
+            AppLogger.shared.warn("vaultpilot", "Biometric unlock denied for crypt mount \(mount.name): \(res.errorMessage ?? "unknown")")
+            return false
+        }
+    }
+
+    func setRequireBiometricForCrypt(_ enabled: Bool) async -> Bool {
+        let reason = enabled
+            ? "验证身份以开启 Crypt 解密目录生物认证保护"
+            : "验证身份以关闭 Crypt 解密目录生物认证保护"
+        let res = await AppLockManager.shared.authenticateOwner(reason: reason)
+        if res.success {
+            requireBiometricForCrypt = enabled
+            UserDefaults.standard.set(enabled, forKey: Keys.requireBiometricForCrypt)
+            cryptAuthError = nil
+            if enabled {
+                lockAllCryptMounts()
+            }
+            return true
+        } else {
+            cryptAuthError = res.errorMessage
+            return false
+        }
+    }
+
+    func lockAllCryptMounts() {
+        let hadUnlocked = !unlockedCryptIds.isEmpty
+        unlockedCryptIds.removeAll()
+        cryptAuthError = nil
+        if activeMount?.isCrypt == true && requireBiometricForCrypt {
+            inFlightListTask?.cancel()
+            inFlightListTask = nil
+            inFlightListKey = nil
+            entries = []
+            browserError = nil
+            VaultThumbnailCache.shared.clear()
+        } else if hadUnlocked {
+            VaultThumbnailCache.shared.clear()
+        }
+        if hadUnlocked || (activeMount?.isCrypt == true && requireBiometricForCrypt) {
+            cryptLockEpoch &+= 1
+        }
     }
 
     // MARK: - Keychain Secrets
@@ -501,18 +589,30 @@ final class VaultPilotStore: ObservableObject {
     // MARK: - Browser Operations
 
     func openMount(_ mount: VaultMountItem, initialPath: String = "/") async {
+        if isMountLocked(mount) {
+            let unlocked = await authenticateCryptMount(mount)
+            guard unlocked else { return }
+        }
         activeMountId = mount.id
         currentPath = initialPath
+        entries = []
+        browserError = nil
         selectedTab = .browser
         await syncMountsToGo()
         await loadCurrentDirectory()
     }
 
     func loadCurrentDirectory() async {
-        guard let targetMountId = activeMount?.id else {
+        guard let mount = activeMount else {
             entries = []
             return
         }
+        if isMountLocked(mount) {
+            entries = []
+            browserError = nil
+            return
+        }
+        let targetMountId = mount.id
         let targetPath = currentPath
         let reqKey = "\(targetMountId)::\(targetPath)"
         // Coalesce duplicate requests for the same (mount, path); run in an unstructured Task
@@ -538,6 +638,11 @@ final class VaultPilotStore: ObservableObject {
 
     private func performLoadDirectory(expectedMountId: String?, expectedPath: String) async {
         guard let mount = activeMount, mount.id == expectedMountId else { return }
+        guard !isMountLocked(mount) else {
+            entries = []
+            browserError = nil
+            return
+        }
         isLoadingEntries = true
         browserError = nil
         defer { isLoadingEntries = false }
@@ -1071,6 +1176,11 @@ final class VaultPilotStore: ObservableObject {
         }
         if ud.object(forKey: Keys.showThumbnails) != nil {
             showThumbnails = ud.bool(forKey: Keys.showThumbnails)
+        }
+        if ud.object(forKey: Keys.requireBiometricForCrypt) != nil {
+            requireBiometricForCrypt = ud.bool(forKey: Keys.requireBiometricForCrypt)
+        } else {
+            requireBiometricForCrypt = true
         }
         activeMountId = allMounts.first?.id
     }
