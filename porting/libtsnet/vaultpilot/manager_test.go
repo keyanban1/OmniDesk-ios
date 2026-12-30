@@ -77,6 +77,10 @@ func (d *simpleDAV) ServeHTTP(w http.ResponseWriter, r *http.Request) {
 		w.WriteHeader(http.StatusMultiStatus)
 		_, _ = io.WriteString(w, xmlBuf.String())
 	case "MKCOL":
+		if d.dirs[p] {
+			w.WriteHeader(http.StatusMethodNotAllowed)
+			return
+		}
 		d.dirs[p] = true
 		w.WriteHeader(http.StatusCreated)
 	case http.MethodPut:
@@ -259,5 +263,36 @@ func TestWebDAVPlusRcloneCryptEndToEndRangeStream(t *testing.T) {
 	_ = trResp.Body.Close()
 	if trRes.Content != "Hello VaultPilot 加密笔记" {
 		t.Fatalf("text/read mismatch: %q", trRes.Content)
+	}
+
+	// 7. Nested ensure-dir inside Crypt mount + idempotent repeat call
+	edBody, _ := json.Marshal(map[string]any{"mountId": "crypt1", "path": "/iPhonePhotos/2026/2026-12"})
+	for attempt := 1; attempt <= 2; attempt++ {
+		edResp, err := http.Post(mgrSrv.URL+"/ensure-dir", "application/json", bytes.NewReader(edBody))
+		if err != nil || edResp.StatusCode != 200 {
+			raw, _ := io.ReadAll(edResp.Body)
+			t.Fatalf("ensure-dir attempt %d failed: err=%v status=%d body=%s", attempt, err, edResp.StatusCode, string(raw))
+		}
+		_ = edResp.Body.Close()
+	}
+
+	// Upload a photo into the newly ensured nested Crypt directory and list it back
+	nestedUpURL := fmt.Sprintf("%s/upload?mountId=crypt1&path=%s", mgrSrv.URL, url.QueryEscape("/iPhonePhotos/2026/2026-12/IMG_0001.HEIC"))
+	nestedUpResp, err := http.Post(nestedUpURL, "application/octet-stream", bytes.NewReader([]byte("fake-heic-bytes")))
+	if err != nil || nestedUpResp.StatusCode != 200 {
+		t.Fatalf("nested upload failed: %v", err)
+	}
+	_ = nestedUpResp.Body.Close()
+
+	nestedListBody, _ := json.Marshal(map[string]any{"mountId": "crypt1", "path": "/iPhonePhotos/2026/2026-12"})
+	nestedListResp, err := http.Post(mgrSrv.URL+"/list", "application/json", bytes.NewReader(nestedListBody))
+	if err != nil || nestedListResp.StatusCode != 200 {
+		t.Fatalf("nested list failed: %v", err)
+	}
+	var nestedList ListResponse
+	_ = json.NewDecoder(nestedListResp.Body).Decode(&nestedList)
+	_ = nestedListResp.Body.Close()
+	if len(nestedList.Entries) != 1 || nestedList.Entries[0].Name != "IMG_0001.HEIC" || nestedList.Entries[0].Size != int64(len("fake-heic-bytes")) {
+		t.Fatalf("unexpected nested crypt list: %+v", nestedList.Entries)
 	}
 }

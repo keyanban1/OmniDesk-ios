@@ -57,6 +57,7 @@ final class BackgroundKeepAliveManager: ObservableObject {
     private var proxyActiveCount = 0
     private var vaultActiveCount = 0
     private var shellActiveCount = 0
+    private var photoSyncActiveCount = 0
 
     private var silentPlayer: AVAudioPlayer?
     private var backgroundTaskID: UIBackgroundTaskIdentifier = .invalid
@@ -122,12 +123,18 @@ final class BackgroundKeepAliveManager: ObservableObject {
 
     // MARK: - Transfer Keep-Alive Coordination (ProxyWeb + VaultPilot + ShellPilot SFTP)
 
-    func updateTransferActivity(proxyCount: Int? = nil, vaultCount: Int? = nil, shellCount: Int? = nil) {
+    func updateTransferActivity(
+        proxyCount: Int? = nil,
+        vaultCount: Int? = nil,
+        shellCount: Int? = nil,
+        photoSyncCount: Int? = nil
+    ) {
         let apply = {
             if let p = proxyCount { self.proxyActiveCount = max(0, p) }
             if let v = vaultCount { self.vaultActiveCount = max(0, v) }
             if let s = shellCount { self.shellActiveCount = max(0, s) }
-            let total = self.proxyActiveCount + self.vaultActiveCount + self.shellActiveCount
+            if let ph = photoSyncCount { self.photoSyncActiveCount = max(0, ph) }
+            let total = self.proxyActiveCount + self.vaultActiveCount + self.shellActiveCount + self.photoSyncActiveCount
             if self.activeTransferCount != total {
                 self.activeTransferCount = total
             }

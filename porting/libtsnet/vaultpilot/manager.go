@@ -67,6 +67,7 @@ func NewManager(tsDialer tsadapter.Dialer, logger *applog.Logger) *Manager {
 	mux.HandleFunc("/upload", m.handleUpload)
 	mux.HandleFunc("/download-stream", m.handleDownloadStream)
 	mux.HandleFunc("/mkdir", m.handleMkdir)
+	mux.HandleFunc("/ensure-dir", m.handleEnsureDir)
 	mux.HandleFunc("/rename", m.handleRename)
 	mux.HandleFunc("/delete", m.handleDelete)
 	mux.HandleFunc("/text/read", m.handleTextRead)
@@ -511,14 +512,16 @@ func (m *Manager) handleUpload(w http.ResponseWriter, r *http.Request) {
 		writeVaultJSON(w, http.StatusNotFound, map[string]any{"error": err.Error()})
 		return
 	}
-	backend, err := m.openBackend(spec)
+	backend, release, err := m.acquireBackend(spec, true)
 	if err != nil {
 		writeVaultJSON(w, http.StatusBadRequest, map[string]any{"error": err.Error()})
 		return
 	}
-	defer backend.Close()
+	healthy := true
+	defer func() { release(healthy) }()
 
 	if err := backend.Put(r.Context(), filePath, r.Body, size); err != nil {
+		healthy = false
 		writeVaultJSON(w, http.StatusBadGateway, map[string]any{"error": err.Error()})
 		return
 	}
@@ -680,6 +683,78 @@ func (m *Manager) handleMkdir(w http.ResponseWriter, r *http.Request) {
 		return
 	}
 	writeVaultJSON(w, http.StatusOK, map[string]any{"ok": true})
+}
+
+// handleEnsureDir recursively and idempotently creates every missing directory segment
+// along `path` across all VaultPilot backends (including Rclone Crypt encrypted dirs).
+func (m *Manager) handleEnsureDir(w http.ResponseWriter, r *http.Request) {
+	if r.Method != http.MethodPost {
+		writeVaultJSON(w, http.StatusMethodNotAllowed, map[string]any{"error": "POST required"})
+		return
+	}
+	var req struct {
+		MountID string     `json:"mountId"`
+		Mount   *MountSpec `json:"mount,omitempty"`
+		Path    string     `json:"path"`
+	}
+	if err := json.NewDecoder(r.Body).Decode(&req); err != nil {
+		writeVaultJSON(w, http.StatusBadRequest, map[string]any{"error": err.Error()})
+		return
+	}
+	target := cleanVirtualPath(req.Path)
+	if target == "/" {
+		writeVaultJSON(w, http.StatusOK, map[string]any{"ok": true, "path": "/"})
+		return
+	}
+
+	spec, err := m.resolveMount(req.MountID, req.Mount)
+	if err != nil {
+		writeVaultJSON(w, http.StatusNotFound, map[string]any{"error": err.Error()})
+		return
+	}
+	backend, release, err := m.acquireBackend(spec, true)
+	if err != nil {
+		writeVaultJSON(w, http.StatusBadRequest, map[string]any{"error": err.Error()})
+		return
+	}
+	healthy := true
+	defer func() { release(healthy) }()
+
+	parts := strings.Split(strings.Trim(target, "/"), "/")
+	isUnboundSMB := strings.EqualFold(strings.TrimSpace(string(spec.Source.Protocol)), "smb") && strings.TrimSpace(spec.Source.Share) == ""
+	cur := ""
+	for idx, seg := range parts {
+		if seg == "" {
+			continue
+		}
+		cur += "/" + seg
+		// When SMB mount has no default share configured, segment 0 is the share name itself.
+		if isUnboundSMB && idx == 0 {
+			continue
+		}
+		if st, sErr := backend.Stat(r.Context(), cur); sErr == nil {
+			if !st.IsDir {
+				writeVaultJSON(w, http.StatusConflict, map[string]any{"error": fmt.Sprintf("路径 %s 已存在同名文件", cur)})
+				return
+			}
+			continue
+		}
+		if mkErr := backend.Mkdir(r.Context(), cur); mkErr != nil {
+			// Re-check Stat in case of concurrent creation or backend returning 405/already-exists.
+			if st2, sErr2 := backend.Stat(r.Context(), cur); sErr2 == nil && st2.IsDir {
+				continue
+			}
+			low := strings.ToLower(mkErr.Error())
+			if strings.Contains(low, "405") || strings.Contains(low, "already exists") || strings.Contains(low, "file exists") {
+				continue
+			}
+			healthy = false
+			writeVaultJSON(w, http.StatusBadGateway, map[string]any{"error": fmt.Sprintf("创建目录 %s 失败: %v", cur, mkErr)})
+			return
+		}
+	}
+
+	writeVaultJSON(w, http.StatusOK, map[string]any{"ok": true, "path": target})
 }
 
 func (m *Manager) handleRename(w http.ResponseWriter, r *http.Request) {

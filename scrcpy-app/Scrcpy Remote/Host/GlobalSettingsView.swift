@@ -55,6 +55,7 @@ enum OmniDeskCacheManager {
         "VaultPreviewCache",
         "VaultHLS",
         "VaultUploadStage",
+        "VaultPhotoSyncStage",
         "ProxyMediaStage",
         "OmniDeskBackups",
         "ShellPilotDownloads",
@@ -110,7 +111,7 @@ enum OmniDeskCacheManager {
             let fm = FileManager.default
             let tmp = fm.temporaryDirectory
             for name in tempSubdirectories {
-                if skipUploadStage && name == "VaultUploadStage" {
+                if skipUploadStage && (name == "VaultUploadStage" || name == "VaultPhotoSyncStage") {
                     continue
                 }
                 let dir = tmp.appendingPathComponent(name, isDirectory: true)

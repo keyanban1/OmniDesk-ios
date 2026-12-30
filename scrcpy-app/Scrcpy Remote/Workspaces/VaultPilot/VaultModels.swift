@@ -13,6 +13,7 @@ enum VaultPilotTab: Int, Hashable {
     case sources = 0
     case browser = 1
     case transfers = 2
+    case photoSync = 3
 }
 
 enum VaultProtocol: String, Codable, CaseIterable, Identifiable {

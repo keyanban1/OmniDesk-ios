@@ -398,6 +398,7 @@ final class VaultPilotStore: ObservableObject {
 
     func handleForegroundResume() async {
         await syncMountsToGo()
+        VaultPhotoSyncManager.shared.triggerAutoSyncIfNeeded()
     }
 
     // MARK: - Testing & Importing
