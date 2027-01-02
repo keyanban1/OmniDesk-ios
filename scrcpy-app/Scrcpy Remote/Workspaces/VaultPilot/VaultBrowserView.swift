@@ -50,7 +50,7 @@ private struct VaultPickedMediaFile: Transferable {
 
 /// Concurrency-limited (max 4 in-flight) + ImageIO downsampled thumbnail cache
 /// so image-heavy folders (including Rclone Crypt) never spike iOS RAM.
-final class VaultThumbnailCache {
+final class VaultThumbnailCache: @unchecked Sendable {
     static let shared = VaultThumbnailCache()
 
     private let cache = NSCache<NSString, UIImage>()
@@ -240,146 +240,62 @@ struct VaultBrowserView: View {
         return result
     }
 
+    private var browserTaskID: String {
+        "\(workspaceManager.activeWorkspace == .vaultPilot)-\(store.selectedTab == .browser)-\(store.activeMount?.id ?? "")-\(store.cryptLockEpoch)-\(appLock.isLocked)"
+    }
+
     var body: some View {
         NavigationStack {
-            ZStack {
-                AppTheme.canvas.ignoresSafeArea()
-
-                if let mount = store.activeMount {
-                    VStack(spacing: 0) {
-                        mountAndBreadcrumbHeader(mount)
-
-                        if store.isMountLocked(mount) {
-                            lockedCryptView(mount)
-                        } else if store.isLoadingEntries && store.entries.isEmpty {
-                            VStack(spacing: 12) {
-                                ProgressView()
-                                Text(mount.isCrypt ? "正在解密目录列表…" : "正在加载目录…")
-                                    .font(.caption)
-                                    .foregroundStyle(.secondary)
-                            }
-                            .frame(maxWidth: .infinity, maxHeight: .infinity)
-                        } else if let err = store.browserError {
-                            VStack(spacing: 12) {
-                                Image(systemName: "exclamationmark.triangle.fill")
-                                    .font(.title)
-                                    .foregroundStyle(.orange)
-                                Text("加载目录失败")
-                                    .font(.headline)
-                                Text(err)
-                                    .font(.caption)
-                                    .foregroundStyle(.secondary)
-                                    .multilineTextAlignment(.center)
-                                Button("重试") {
-                                    Task { await store.loadCurrentDirectory() }
-                                }
-                                .buttonStyle(.borderedProminent)
-                                .controlSize(.small)
-                            }
-                            .padding(24)
-                            .pveCard()
-                            .padding(20)
-                            .frame(maxWidth: .infinity, maxHeight: .infinity)
-                        } else {
-                            ScrollView {
-                                LazyVStack(spacing: 10) {
-                                    if store.currentPath != "/" {
-                                        Button {
-                                            Task { await store.navigateUp() }
-                                        } label: {
-                                            HStack(spacing: 10) {
-                                                Image(systemName: "arrow.uturn.up")
-                                                    .font(.subheadline.weight(.semibold))
-                                                    .foregroundStyle(.secondary)
-                                                    .frame(width: 34, height: 34)
-                                                    .background(AppTheme.cardElevated, in: RoundedRectangle(cornerRadius: 9, style: .continuous))
-                                                Text("返回上一级目录")
-                                                    .font(.subheadline.weight(.medium))
-                                                    .foregroundStyle(.primary)
-                                                Spacer()
-                                            }
-                                            .pveCard(padding: 10, cornerRadius: 14)
-                                        }
-                                        .buttonStyle(.plain)
-                                    }
-
-                                    if filteredEntries.isEmpty {
-                                        VStack(spacing: 10) {
-                                            Image(systemName: "folder")
-                                                .font(.system(size: 34))
-                                                .foregroundStyle(.secondary)
-                                            Text(searchText.isEmpty ? "当前目录为空" : "没有匹配「\(searchText)」的文件")
-                                                .font(.subheadline)
-                                                .foregroundStyle(.secondary)
-                                        }
-                                        .frame(maxWidth: .infinity)
-                                        .padding(.vertical, 44)
-                                        .pveCard()
-                                    } else if store.isGridMode {
-                                        LazyVGrid(columns: gridColumns, spacing: 10) {
-                                            ForEach(filteredEntries) { entry in
-                                                gridCell(entry: entry, mount: mount)
-                                            }
-                                        }
-                                    } else {
-                                        ForEach(filteredEntries) { entry in
-                                            listRow(entry: entry, mount: mount)
-                                        }
-                                    }
-                                }
-                                .padding(.horizontal, 14)
-                                .padding(.top, 10)
-                                .padding(.bottom, 28)
-                            }
-                            .refreshable {
-                                await store.loadCurrentDirectory()
-                            }
-                        }
-                    }
-                } else {
-                    VStack(spacing: 12) {
-                        Image(systemName: "externaldrive.badge.plus")
-                            .font(.system(size: 40))
-                            .foregroundStyle(.secondary)
-                        Text("请先在「存储源」中添加并选择网盘")
-                            .font(.headline)
-                        Button("前往存储源") {
-                            store.selectedTab = .sources
-                        }
-                        .buttonStyle(.borderedProminent)
-                        .controlSize(.small)
-                    }
-                    .padding(24)
-                    .pveCard()
-                    .padding(20)
+            browserContentWithAlerts
+                .sheet(isPresented: $showPhotoPicker) {
+                    photoPickerSheetContent
                 }
-
-                if isPreparingQuickLook {
-                    VStack(spacing: 10) {
-                        ProgressView()
-                        Text("正在解密并准备文档预览…")
-                            .font(.caption)
-                            .foregroundStyle(.secondary)
-                    }
-                    .padding(20)
-                    .pveCard()
+                .onChange(of: selectedPhotoItems) { newItems in
+                    guard !newItems.isEmpty else { return }
+                    let picked = newItems
+                    selectedPhotoItems = []
+                    showPhotoPicker = false
+                    Task { await handlePickedPhotos(picked) }
                 }
-
-                if let msg = toastMsg {
-                    VStack {
-                        Spacer()
-                        Text(msg)
-                            .font(.caption.weight(.semibold))
-                            .foregroundStyle(.white)
-                            .padding(.horizontal, 14)
-                            .padding(.vertical, 8)
-                            .background(Capsule().fill(Color.black.opacity(0.82)))
-                            .padding(.bottom, 16)
+                .fullScreenCover(isPresented: Binding(get: { playingVideo != nil }, set: { if !$0 { playingVideo = nil } })) {
+                    if let target = playingVideo {
+                        VaultVideoPlayerSheet(mount: target.mount, entry: target.entry)
                     }
-                    .allowsHitTesting(false)
-                    .transition(.opacity)
                 }
-            }
+                .fullScreenCover(isPresented: Binding(get: { viewingImages != nil }, set: { if !$0 { viewingImages = nil } })) {
+                    if let target = viewingImages {
+                        VaultImageGallerySheet(
+                            mount: target.mount,
+                            images: target.entries,
+                            initialPath: target.initialPath
+                        )
+                    }
+                }
+                .sheet(isPresented: Binding(get: { playingAudio != nil }, set: { if !$0 { playingAudio = nil } })) {
+                    if let target = playingAudio {
+                        VaultAudioPlayerSheet(mount: target.mount, entry: target.entry)
+                    }
+                }
+                .sheet(isPresented: Binding(get: { editingText != nil }, set: { if !$0 { editingText = nil } })) {
+                    if let target = editingText {
+                        VaultTextEditorSheet(mount: target.mount, entry: target.entry)
+                    }
+                }
+                .sheet(isPresented: Binding(get: { quickLookURL != nil }, set: { if !$0 {
+                    if let old = quickLookURL {
+                        try? FileManager.default.removeItem(at: old)
+                    }
+                    quickLookURL = nil
+                } })) {
+                    if let u = quickLookURL {
+                        QuickLookPreviewSheet(url: u).ignoresSafeArea()
+                    }
+                }
+        }
+    }
+
+    private var browserContentWithAlerts: some View {
+        browserCanvas
             .navigationTitle(store.activeMount?.name ?? "文件浏览")
             .navigationBarTitleDisplayMode(.inline)
             .searchable(text: $searchText, prompt: "搜索当前目录")
@@ -387,109 +303,15 @@ struct VaultBrowserView: View {
             .toolbar {
                 if let mount = store.activeMount, !store.isMountLocked(mount) {
                     ToolbarItem(placement: .topBarTrailing) {
-                        Menu {
-                            Button {
-                                showFileImporter = true
-                            } label: {
-                                Label("上传文件（从「文件」App）", systemImage: "doc.badge.plus")
-                            }
-                            Button {
-                                showPhotoPicker = true
-                            } label: {
-                                Label("上传照片 / 视频（从相册）", systemImage: "photo.badge.plus")
-                            }
-                            Button {
-                                newFolderName = ""
-                                showNewFolderAlert = true
-                            } label: {
-                                Label("新建文件夹", systemImage: "folder.badge.plus")
-                            }
-
-                            Divider()
-
-                            Button {
-                                store.isGridMode.toggle()
-                            } label: {
-                                Label(store.isGridMode ? "切换为列表视图" : "切换为网格视图",
-                                      systemImage: store.isGridMode ? "list.bullet" : "square.grid.2x2")
-                            }
-
-                            Button {
-                                store.showThumbnails.toggle()
-                            } label: {
-                                Label(store.showThumbnails ? "关闭图片缩略图（省流量）" : "开启图片缩略图",
-                                      systemImage: store.showThumbnails ? "photo.fill" : "photo")
-                            }
-
-                            Menu("排序方式") {
-                                ForEach(VaultBrowserSort.allCases) { s in
-                                    Button {
-                                        store.sortBy = s
-                                    } label: {
-                                        HStack {
-                                            Text(s.label)
-                                            if store.sortBy == s { Image(systemName: "checkmark") }
-                                        }
-                                    }
-                                }
-                            }
-
-                            Divider()
-
-                            Button {
-                                Task { await store.loadCurrentDirectory() }
-                            } label: {
-                                Label("刷新当前目录", systemImage: "arrow.clockwise")
-                            }
-
-                            if mount.isCrypt && store.requireBiometricForCrypt {
-                                Button(role: .destructive) {
-                                    store.lockAllCryptMounts()
-                                    showToast("已锁定解密目录")
-                                } label: {
-                                    Label("立即锁定解密目录", systemImage: "lock.fill")
-                                }
-                            }
-                        } label: {
-                            Image(systemName: "ellipsis.circle.fill")
-                                .font(.title3)
-                        }
+                        browserToolbarMenu(mount: mount)
                     }
                 }
             }
-            .task(id: "\(workspaceManager.activeWorkspace == .vaultPilot)-\(store.selectedTab == .browser)-\(store.activeMount?.id ?? "")-\(store.cryptLockEpoch)-\(appLock.isLocked)") {
-                guard workspaceManager.activeWorkspace == .vaultPilot,
-                      store.selectedTab == .browser,
-                      let mount = store.activeMount else { return }
-                if store.isMountLocked(mount) {
-                    guard !appLock.isLocked else { return }
-                    let promptKey = "\(mount.id)-\(store.cryptLockEpoch)"
-                    guard lastAutoPromptKey != promptKey else { return }
-                    lastAutoPromptKey = promptKey
-                    if await store.authenticateCryptMount(mount) {
-                        await store.loadCurrentDirectory()
-                    }
-                } else if store.entries.isEmpty && !store.isLoadingEntries {
-                    await store.loadCurrentDirectory()
-                }
+            .task(id: browserTaskID) {
+                await handleBrowserTaskActivation()
             }
             .onChange(of: store.cryptLockEpoch) { _ in
-                if let target = playingVideo, store.isMountLocked(target.mount) {
-                    playingVideo = nil
-                }
-                if let target = viewingImages, store.isMountLocked(target.mount) {
-                    viewingImages = nil
-                }
-                if let target = playingAudio, store.isMountLocked(target.mount) {
-                    playingAudio = nil
-                }
-                if let target = editingText, store.isMountLocked(target.mount) {
-                    editingText = nil
-                }
-                if let qURL = quickLookURL, store.activeMount?.isCrypt == true {
-                    try? FileManager.default.removeItem(at: qURL)
-                    quickLookURL = nil
-                }
+                dismissLockedCryptPreviews()
             }
             .alert("新建文件夹", isPresented: $showNewFolderAlert) {
                 TextField("文件夹名称", text: $newFolderName)
@@ -549,88 +371,303 @@ struct VaultBrowserView: View {
             ) { result in
                 handleImportedFiles(result)
             }
-            .sheet(isPresented: $showPhotoPicker) {
-                NavigationStack {
-                    VStack(spacing: 18) {
-                        Image(systemName: "photo.on.rectangle.angled")
-                            .font(.system(size: 46))
-                            .foregroundStyle(Color.accentColor)
-                        Text("从系统相册选择照片或视频上传")
-                            .font(.headline)
-                        Text(store.activeMount?.isCrypt == true
-                             ? "所选媒体将通过 Rclone Crypt 实时流式加密后上传到当前目录。"
-                             : "所选媒体将直接上传到当前远程目录。")
-                            .font(.caption)
-                            .foregroundStyle(.secondary)
-                            .multilineTextAlignment(.center)
-                            .padding(.horizontal, 24)
+    }
 
-                        PhotosPicker(
-                            selection: $selectedPhotoItems,
-                            maxSelectionCount: 10,
-                            matching: .any(of: [.images, .videos])
-                        ) {
-                            Label("打开系统相册", systemImage: "photo.badge.plus")
-                                .font(.subheadline.weight(.semibold))
-                                .frame(maxWidth: .infinity)
-                                .padding(.vertical, 6)
-                        }
-                        .buttonStyle(.borderedProminent)
-                        .padding(.horizontal, 32)
+    private var browserCanvas: some View {
+        ZStack {
+            AppTheme.canvas.ignoresSafeArea()
+
+            if let mount = store.activeMount {
+                mountBrowserBody(mount: mount)
+            } else {
+                emptyMountPlaceholder
+            }
+
+            if isPreparingQuickLook {
+                VStack(spacing: 10) {
+                    ProgressView()
+                    Text("正在解密并准备文档预览…")
+                        .font(.caption)
+                        .foregroundStyle(.secondary)
+                }
+                .padding(20)
+                .pveCard()
+            }
+
+            if let msg = toastMsg {
+                VStack {
+                    Spacer()
+                    Text(msg)
+                        .font(.caption.weight(.semibold))
+                        .foregroundStyle(.white)
+                        .padding(.horizontal, 14)
+                        .padding(.vertical, 8)
+                        .background(Capsule().fill(Color.black.opacity(0.82)))
+                        .padding(.bottom, 16)
+                }
+                .allowsHitTesting(false)
+                .transition(.opacity)
+            }
+        }
+    }
+
+    @ViewBuilder
+    private func mountBrowserBody(mount: VaultMountItem) -> some View {
+        VStack(spacing: 0) {
+            mountAndBreadcrumbHeader(mount)
+
+            if store.isMountLocked(mount) {
+                lockedCryptView(mount)
+            } else if store.isLoadingEntries && store.entries.isEmpty {
+                VStack(spacing: 12) {
+                    ProgressView()
+                    Text(mount.isCrypt ? "正在解密目录列表…" : "正在加载目录…")
+                        .font(.caption)
+                        .foregroundStyle(.secondary)
+                }
+                .frame(maxWidth: .infinity, maxHeight: .infinity)
+            } else if let err = store.browserError {
+                VStack(spacing: 12) {
+                    Image(systemName: "exclamationmark.triangle.fill")
+                        .font(.title)
+                        .foregroundStyle(.orange)
+                    Text("加载目录失败")
+                        .font(.headline)
+                    Text(err)
+                        .font(.caption)
+                        .foregroundStyle(.secondary)
+                        .multilineTextAlignment(.center)
+                    Button("重试") {
+                        Task { await store.loadCurrentDirectory() }
                     }
-                    .frame(maxWidth: .infinity, maxHeight: .infinity)
-                    .background(AppTheme.canvas.ignoresSafeArea())
-                    .navigationTitle("上传相册媒体")
-                    .navigationBarTitleDisplayMode(.inline)
-                    .toolbar {
-                        ToolbarItem(placement: .topBarTrailing) {
-                            Button("取消") { showPhotoPicker = false }
+                    .buttonStyle(.borderedProminent)
+                    .controlSize(.small)
+                }
+                .padding(24)
+                .pveCard()
+                .padding(20)
+                .frame(maxWidth: .infinity, maxHeight: .infinity)
+            } else {
+                ScrollView {
+                    LazyVStack(spacing: 10) {
+                        if store.currentPath != "/" {
+                            Button {
+                                Task { await store.navigateUp() }
+                            } label: {
+                                HStack(spacing: 10) {
+                                    Image(systemName: "arrow.uturn.up")
+                                        .font(.subheadline.weight(.semibold))
+                                        .foregroundStyle(.secondary)
+                                        .frame(width: 34, height: 34)
+                                        .background(AppTheme.cardElevated, in: RoundedRectangle(cornerRadius: 9, style: .continuous))
+                                    Text("返回上一级目录")
+                                        .font(.subheadline.weight(.medium))
+                                        .foregroundStyle(.primary)
+                                    Spacer()
+                                }
+                                .pveCard(padding: 10, cornerRadius: 14)
+                            }
+                            .buttonStyle(.plain)
+                        }
+
+                        if filteredEntries.isEmpty {
+                            VStack(spacing: 10) {
+                                Image(systemName: "folder")
+                                    .font(.system(size: 34))
+                                    .foregroundStyle(.secondary)
+                                Text(searchText.isEmpty ? "当前目录为空" : "没有匹配「\(searchText)」的文件")
+                                    .font(.subheadline)
+                                    .foregroundStyle(.secondary)
+                            }
+                            .frame(maxWidth: .infinity)
+                            .padding(.vertical, 44)
+                            .pveCard()
+                        } else if store.isGridMode {
+                            LazyVGrid(columns: gridColumns, spacing: 10) {
+                                ForEach(filteredEntries) { entry in
+                                    gridCell(entry: entry, mount: mount)
+                                }
+                            }
+                        } else {
+                            ForEach(filteredEntries) { entry in
+                                listRow(entry: entry, mount: mount)
+                            }
+                        }
+                    }
+                    .padding(.horizontal, 14)
+                    .padding(.top, 10)
+                    .padding(.bottom, 28)
+                }
+                .refreshable {
+                    await store.loadCurrentDirectory()
+                }
+            }
+        }
+    }
+
+    private var emptyMountPlaceholder: some View {
+        VStack(spacing: 12) {
+            Image(systemName: "externaldrive.badge.plus")
+                .font(.system(size: 40))
+                .foregroundStyle(.secondary)
+            Text("请先在「存储源」中添加并选择网盘")
+                .font(.headline)
+            Button("前往存储源") {
+                store.selectedTab = .sources
+            }
+            .buttonStyle(.borderedProminent)
+            .controlSize(.small)
+        }
+        .padding(24)
+        .pveCard()
+        .padding(20)
+    }
+
+    private func browserToolbarMenu(mount: VaultMountItem) -> some View {
+        Menu {
+            Button {
+                showFileImporter = true
+            } label: {
+                Label("上传文件（从「文件」App）", systemImage: "doc.badge.plus")
+            }
+            Button {
+                showPhotoPicker = true
+            } label: {
+                Label("上传照片 / 视频（从相册）", systemImage: "photo.badge.plus")
+            }
+            Button {
+                newFolderName = ""
+                showNewFolderAlert = true
+            } label: {
+                Label("新建文件夹", systemImage: "folder.badge.plus")
+            }
+
+            Divider()
+
+            Button {
+                store.isGridMode.toggle()
+            } label: {
+                Label(store.isGridMode ? "切换为列表视图" : "切换为网格视图",
+                      systemImage: store.isGridMode ? "list.bullet" : "square.grid.2x2")
+            }
+
+            Button {
+                store.showThumbnails.toggle()
+            } label: {
+                Label(store.showThumbnails ? "关闭图片缩略图（省流量）" : "开启图片缩略图",
+                      systemImage: store.showThumbnails ? "photo.fill" : "photo")
+            }
+
+            Menu("排序方式") {
+                ForEach(VaultBrowserSort.allCases) { s in
+                    Button {
+                        store.sortBy = s
+                    } label: {
+                        HStack {
+                            Text(s.label)
+                            if store.sortBy == s { Image(systemName: "checkmark") }
                         }
                     }
                 }
-                .presentationDetents([.medium])
             }
-            .onChange(of: selectedPhotoItems) { newItems in
-                guard !newItems.isEmpty else { return }
-                let picked = newItems
-                selectedPhotoItems = []
-                showPhotoPicker = false
-                Task { await handlePickedPhotos(picked) }
+
+            Divider()
+
+            Button {
+                Task { await store.loadCurrentDirectory() }
+            } label: {
+                Label("刷新当前目录", systemImage: "arrow.clockwise")
             }
-            .fullScreenCover(isPresented: Binding(get: { playingVideo != nil }, set: { if !$0 { playingVideo = nil } })) {
-                if let target = playingVideo {
-                    VaultVideoPlayerSheet(mount: target.mount, entry: target.entry)
+
+            if mount.isCrypt && store.requireBiometricForCrypt {
+                Button(role: .destructive) {
+                    store.lockAllCryptMounts()
+                    showToast("已锁定解密目录")
+                } label: {
+                    Label("立即锁定解密目录", systemImage: "lock.fill")
                 }
             }
-            .fullScreenCover(isPresented: Binding(get: { viewingImages != nil }, set: { if !$0 { viewingImages = nil } })) {
-                if let target = viewingImages {
-                    VaultImageGallerySheet(
-                        mount: target.mount,
-                        images: target.entries,
-                        initialPath: target.initialPath
-                    )
+        } label: {
+            Image(systemName: "ellipsis.circle.fill")
+                .font(.title3)
+        }
+    }
+
+    private var photoPickerSheetContent: some View {
+        NavigationStack {
+            VStack(spacing: 18) {
+                Image(systemName: "photo.on.rectangle.angled")
+                    .font(.system(size: 46))
+                    .foregroundStyle(Color.accentColor)
+                Text("从系统相册选择照片或视频上传")
+                    .font(.headline)
+                Text(store.activeMount?.isCrypt == true
+                     ? "所选媒体将通过 Rclone Crypt 实时流式加密后上传到当前目录。"
+                     : "所选媒体将直接上传到当前远程目录。")
+                    .font(.caption)
+                    .foregroundStyle(.secondary)
+                    .multilineTextAlignment(.center)
+                    .padding(.horizontal, 24)
+
+                PhotosPicker(
+                    selection: $selectedPhotoItems,
+                    maxSelectionCount: 10,
+                    matching: .any(of: [.images, .videos])
+                ) {
+                    Label("打开系统相册", systemImage: "photo.badge.plus")
+                        .font(.subheadline.weight(.semibold))
+                        .frame(maxWidth: .infinity)
+                        .padding(.vertical, 6)
+                }
+                .buttonStyle(.borderedProminent)
+                .padding(.horizontal, 32)
+            }
+            .frame(maxWidth: .infinity, maxHeight: .infinity)
+            .background(AppTheme.canvas.ignoresSafeArea())
+            .navigationTitle("上传相册媒体")
+            .navigationBarTitleDisplayMode(.inline)
+            .toolbar {
+                ToolbarItem(placement: .topBarTrailing) {
+                    Button("取消") { showPhotoPicker = false }
                 }
             }
-            .sheet(isPresented: Binding(get: { playingAudio != nil }, set: { if !$0 { playingAudio = nil } })) {
-                if let target = playingAudio {
-                    VaultAudioPlayerSheet(mount: target.mount, entry: target.entry)
-                }
+        }
+        .presentationDetents([.medium])
+    }
+
+    private func handleBrowserTaskActivation() async {
+        guard workspaceManager.activeWorkspace == .vaultPilot,
+              store.selectedTab == .browser,
+              let mount = store.activeMount else { return }
+        if store.isMountLocked(mount) {
+            guard !appLock.isLocked else { return }
+            let promptKey = "\(mount.id)-\(store.cryptLockEpoch)"
+            guard lastAutoPromptKey != promptKey else { return }
+            lastAutoPromptKey = promptKey
+            if await store.authenticateCryptMount(mount) {
+                await store.loadCurrentDirectory()
             }
-            .sheet(isPresented: Binding(get: { editingText != nil }, set: { if !$0 { editingText = nil } })) {
-                if let target = editingText {
-                    VaultTextEditorSheet(mount: target.mount, entry: target.entry)
-                }
-            }
-            .sheet(isPresented: Binding(get: { quickLookURL != nil }, set: { if !$0 {
-                if let old = quickLookURL {
-                    try? FileManager.default.removeItem(at: old)
-                }
-                quickLookURL = nil
-            } })) {
-                if let u = quickLookURL {
-                    QuickLookPreviewSheet(url: u).ignoresSafeArea()
-                }
-            }
+        } else if store.entries.isEmpty && !store.isLoadingEntries {
+            await store.loadCurrentDirectory()
+        }
+    }
+
+    private func dismissLockedCryptPreviews() {
+        if let target = playingVideo, store.isMountLocked(target.mount) {
+            playingVideo = nil
+        }
+        if let target = viewingImages, store.isMountLocked(target.mount) {
+            viewingImages = nil
+        }
+        if let target = playingAudio, store.isMountLocked(target.mount) {
+            playingAudio = nil
+        }
+        if let target = editingText, store.isMountLocked(target.mount) {
+            editingText = nil
+        }
+        if let qURL = quickLookURL, store.activeMount?.isCrypt == true {
+            try? FileManager.default.removeItem(at: qURL)
+            quickLookURL = nil
         }
     }
 
