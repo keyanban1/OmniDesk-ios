@@ -105,13 +105,16 @@ func (m *Manager) Stop() {
 			_ = e.backend.Close()
 		}
 	}
+	ClearCipherCache()
 }
 
 func sourcePoolKey(src SourceConfig) string {
 	h := sha256.New()
-	_, _ = fmt.Fprintf(h, "%s\x00%s\x00%s\x00%s\x00%d\x00%s\x00%s\x00%s\x00%s\x00%s\x00%s\x00%v",
+	_, _ = fmt.Fprintf(h, "%s\x00%s\x00%s\x00%s\x00%d\x00%s\x00%s\x00%s\x00%s\x00%s\x00%s\x00%s\x00%s\x00%s\x00%s\x00%v\x00%s\x00%s\x00%v",
 		src.Protocol, src.Transport, src.URL, src.Host, src.Port,
-		src.Username, src.Password, src.PrivateKey, src.Share, src.Domain, src.BasePath, src.AllowInsecureTLS)
+		src.Username, src.Password, src.PrivateKey, src.PrivateKeyPass,
+		src.Share, src.Domain, src.Bucket, src.Region, src.AccessKey, src.SecretKey,
+		src.ForcePathStyle, src.TLSMode, src.BasePath, src.AllowInsecureTLS)
 	return hex.EncodeToString(h.Sum(nil))
 }
 
@@ -159,6 +162,7 @@ func (m *Manager) acquireBackend(spec MountSpec, poolable bool) (Backend, func(h
 	fromPool := false
 
 	if poolable && (spec.Source.Protocol == ProtoSFTP || spec.Source.Protocol == ProtoSMB) {
+		var expired []Backend
 		m.mu.Lock()
 		if list := m.idlePool[key]; len(list) > 0 {
 			now := time.Now()
@@ -170,11 +174,14 @@ func (m *Manager) acquireBackend(spec MountSpec, poolable bool) (Backend, func(h
 					fromPool = true
 					break
 				}
-				_ = entry.backend.Close()
+				expired = append(expired, entry.backend)
 			}
 			m.idlePool[key] = list
 		}
 		m.mu.Unlock()
+		for _, b := range expired {
+			_ = b.Close()
+		}
 	}
 
 	if base == nil {
@@ -270,9 +277,27 @@ func (m *Manager) handleMountsSync(w http.ResponseWriter, r *http.Request) {
 	for k, v := range payload.Mounts {
 		m.mounts[k] = v
 	}
+	// Clear cached Crypt headers/sizes so password/basePath edits take effect immediately.
+	m.cryptMetaCache = make(map[string]cryptCachedMeta)
 	count := len(m.mounts)
 	m.mu.Unlock()
 	writeVaultJSON(w, http.StatusOK, map[string]any{"ok": true, "count": count})
+}
+
+func (m *Manager) invalidateCryptMeta(mountID string, paths ...string) {
+	m.mu.Lock()
+	defer m.mu.Unlock()
+	for _, p := range paths {
+		clean := cleanVirtualPath(p)
+		delete(m.cryptMetaCache, mountID+"\x00"+clean)
+		// If a directory was renamed/deleted, also drop any cached children under it.
+		prefix := mountID + "\x00" + strings.TrimRight(clean, "/") + "/"
+		for k := range m.cryptMetaCache {
+			if strings.HasPrefix(k, prefix) {
+				delete(m.cryptMetaCache, k)
+			}
+		}
+	}
 }
 
 func (m *Manager) handleTest(w http.ResponseWriter, r *http.Request) {
@@ -386,6 +411,27 @@ func (m *Manager) handleStreamStatus(w http.ResponseWriter, r *http.Request) {
 	})
 }
 
+type errorTrackingReadSeeker struct {
+	io.ReadSeeker
+	hadError bool
+}
+
+func (e *errorTrackingReadSeeker) Read(p []byte) (int, error) {
+	n, err := e.ReadSeeker.Read(p)
+	if err != nil && !errors.Is(err, io.EOF) {
+		e.hadError = true
+	}
+	return n, err
+}
+
+func (e *errorTrackingReadSeeker) Seek(offset int64, whence int) (int64, error) {
+	pos, err := e.ReadSeeker.Seek(offset, whence)
+	if err != nil {
+		e.hadError = true
+	}
+	return pos, err
+}
+
 // handleStream serves any file (plain or Rclone Crypt) with full HTTP 206 Partial Content
 // Range support so AVPlayer, FFmpeg live remuxer, AsyncImage, and external players can seek instantly!
 func (m *Manager) handleStream(w http.ResponseWriter, r *http.Request) {
@@ -393,12 +439,6 @@ func (m *Manager) handleStream(w http.ResponseWriter, r *http.Request) {
 		writeVaultJSON(w, http.StatusMethodNotAllowed, map[string]any{"error": "GET/HEAD required"})
 		return
 	}
-	m.activeStreams.Add(1)
-	m.touchStreamActivity()
-	defer func() {
-		m.activeStreams.Add(-1)
-		m.touchStreamActivity()
-	}()
 	mountID := strings.TrimSpace(r.URL.Query().Get("mountId"))
 	filePath := cleanVirtualPath(r.URL.Query().Get("path"))
 	spec, err := m.resolveMount(mountID, nil)
@@ -457,6 +497,14 @@ func (m *Manager) handleStream(w http.ResponseWriter, r *http.Request) {
 	}
 	defer rs.Close()
 
+	// Only count stream activity once the file stream opened successfully (not on 400/404/502 errors).
+	m.activeStreams.Add(1)
+	m.touchStreamActivity()
+	defer func() {
+		m.activeStreams.Add(-1)
+		m.touchStreamActivity()
+	}()
+
 	if entry.MimeType != "" {
 		w.Header().Set("Content-Type", entry.MimeType)
 	}
@@ -468,11 +516,15 @@ func (m *Manager) handleStream(w http.ResponseWriter, r *http.Request) {
 	if modTime.IsZero() {
 		modTime = time.Now()
 	}
+	trackedRS := &errorTrackingReadSeeker{ReadSeeker: rs}
 	trackedW := &streamActivityWriter{
 		ResponseWriter: w,
 		onWrite:        m.touchStreamActivity,
 	}
-	http.ServeContent(trackedW, r, entry.Name, modTime, rs)
+	http.ServeContent(trackedW, r, entry.Name, modTime, trackedRS)
+	if trackedRS.hadError {
+		healthy = false
+	}
 }
 
 // parseBoundedRangeEnd parses a single bounded HTTP Range header ("bytes=start-end")
@@ -533,6 +585,7 @@ func (m *Manager) handleUpload(w http.ResponseWriter, r *http.Request) {
 		writeVaultJSON(w, http.StatusBadGateway, map[string]any{"error": err.Error()})
 		return
 	}
+	m.invalidateCryptMeta(mountID, filePath)
 	writeVaultJSON(w, http.StatusOK, map[string]any{"ok": true, "path": filePath})
 }
 
@@ -812,6 +865,7 @@ func (m *Manager) handleRename(w http.ResponseWriter, r *http.Request) {
 		writeVaultJSON(w, http.StatusBadGateway, map[string]any{"error": err.Error()})
 		return
 	}
+	m.invalidateCryptMeta(req.MountID, oldClean, newClean)
 	writeVaultJSON(w, http.StatusOK, map[string]any{"ok": true})
 }
 
@@ -850,6 +904,7 @@ func (m *Manager) handleDelete(w http.ResponseWriter, r *http.Request) {
 		writeVaultJSON(w, http.StatusBadGateway, map[string]any{"error": err.Error()})
 		return
 	}
+	m.invalidateCryptMeta(req.MountID, targetClean)
 	writeVaultJSON(w, http.StatusOK, map[string]any{"ok": true})
 }
 
@@ -939,12 +994,12 @@ func (m *Manager) handleTextWrite(w http.ResponseWriter, r *http.Request) {
 		writeVaultJSON(w, http.StatusBadRequest, map[string]any{"error": "不允许直接写入根目录 /"})
 		return
 	}
-	raw := []byte(req.Content)
-	if err := backend.Put(r.Context(), targetClean, strings.NewReader(req.Content), int64(len(raw))); err != nil {
+	if err := backend.Put(r.Context(), targetClean, strings.NewReader(req.Content), int64(len(req.Content))); err != nil {
 		writeVaultJSON(w, http.StatusBadGateway, map[string]any{"error": err.Error()})
 		return
 	}
-	writeVaultJSON(w, http.StatusOK, map[string]any{"ok": true, "size": len(raw)})
+	m.invalidateCryptMeta(req.MountID, targetClean)
+	writeVaultJSON(w, http.StatusOK, map[string]any{"ok": true, "size": len(req.Content)})
 }
 
 func (m *Manager) handleRcloneParse(w http.ResponseWriter, r *http.Request) {

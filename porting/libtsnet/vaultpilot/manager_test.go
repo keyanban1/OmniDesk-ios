@@ -390,3 +390,75 @@ func TestVaultPilotSecurityGuards(t *testing.T) {
 		t.Fatalf("expected scoped HLS token rewritten into playlist, got %q", string(m3u8Raw))
 	}
 }
+
+func TestCryptMetaCacheInvalidationOnOverwriteAndPlaintextPasswordSafety(t *testing.T) {
+	// 1. Plaintext >=22-char alphanumeric password must NOT be corrupted by revealOrPlain
+	plainPass := "MySuperStrongPlaintextPassword2027"
+	if got := revealOrPlain(plainPass); got != plainPass {
+		t.Fatalf("revealOrPlain corrupted plaintext password: got %q, want %q", got, plainPass)
+	}
+
+	// 2. Overwriting a Crypt file must invalidate cryptMetaCache so immediate stream uses new nonce!
+	dav := &simpleDAV{
+		files: make(map[string][]byte),
+		dirs:  map[string]bool{"/": true, "/vault": true},
+	}
+	davSrv := httptest.NewServer(dav)
+	defer davSrv.Close()
+
+	mgr := NewManager(nil, nil)
+	defer mgr.Stop()
+	mgrSrv := httptest.NewServer(mgr)
+	defer mgrSrv.Close()
+
+	syncPayload := map[string]any{
+		"mounts": map[string]MountSpec{
+			"c1": {
+				Source: SourceConfig{ID: "s1", Name: "DAV", Protocol: ProtoWebDAV, Transport: TransportDirect, URL: davSrv.URL},
+				Crypt:  &CryptConfig{ID: "c1", Name: "C1", SourceID: "s1", BasePath: "/vault", Password: "pw1", Salt: "s1", FilenameEncryption: "standard"},
+			},
+		},
+	}
+	syncBytes, _ := json.Marshal(syncPayload)
+	resp, err := http.Post(mgrSrv.URL+"/mounts/sync", "application/json", bytes.NewReader(syncBytes))
+	if err != nil || resp.StatusCode != 200 {
+		t.Fatalf("sync failed: %v", err)
+	}
+	_ = resp.Body.Close()
+
+	// Write version 1 and stream it (populates cryptMetaCache with nonce #1)
+	upURL := mgrSrv.URL + "/upload?mountId=c1&path=" + url.QueryEscape("/note.txt")
+	r1, err := http.Post(upURL, "application/octet-stream", strings.NewReader("version-1-content"))
+	if err != nil || r1.StatusCode != 200 {
+		t.Fatalf("upload v1 failed: %v", err)
+	}
+	_ = r1.Body.Close()
+
+	stURL := mgrSrv.URL + "/stream?mountId=c1&path=" + url.QueryEscape("/note.txt")
+	g1, err := http.Get(stURL)
+	if err != nil || g1.StatusCode != 200 {
+		t.Fatalf("stream v1 failed: %v", err)
+	}
+	b1, _ := io.ReadAll(g1.Body)
+	_ = g1.Body.Close()
+	if string(b1) != "version-1-content" {
+		t.Fatalf("v1 mismatch: %q", string(b1))
+	}
+
+	// Overwrite with version 2 (generates new random nonce #2) and immediately stream it
+	r2, err := http.Post(upURL, "application/octet-stream", strings.NewReader("version-2-brand-new-content"))
+	if err != nil || r2.StatusCode != 200 {
+		t.Fatalf("upload v2 failed: %v", err)
+	}
+	_ = r2.Body.Close()
+
+	g2, err := http.Get(stURL)
+	if err != nil || g2.StatusCode != 200 {
+		t.Fatalf("stream v2 after overwrite failed (stale cryptMetaCache?): err=%v status=%d", err, g2.StatusCode)
+	}
+	b2, _ := io.ReadAll(g2.Body)
+	_ = g2.Body.Close()
+	if string(b2) != "version-2-brand-new-content" {
+		t.Fatalf("v2 mismatch: %q", string(b2))
+	}
+}

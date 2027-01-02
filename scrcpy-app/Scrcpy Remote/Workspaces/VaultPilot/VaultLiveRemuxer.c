@@ -12,10 +12,47 @@
 #include <libavutil/opt.h>
 #include <libswresample/swresample.h>
 
+#include <stdatomic.h>
 #include <stdbool.h>
 #include <stdio.h>
 #include <stdlib.h>
 #include <string.h>
+
+struct VaultRemuxCancelToken {
+    atomic_int cancelled;
+    atomic_long duration_ms;
+};
+
+VaultRemuxCancelToken *vault_remux_token_create(void) {
+    VaultRemuxCancelToken *tok = (VaultRemuxCancelToken *)calloc(1, sizeof(VaultRemuxCancelToken));
+    if (tok) {
+        atomic_init(&tok->cancelled, 0);
+        atomic_init(&tok->duration_ms, 0);
+    }
+    return tok;
+}
+
+void vault_remux_token_cancel(VaultRemuxCancelToken *token) {
+    if (token) {
+        atomic_store_explicit(&token->cancelled, 1, memory_order_release);
+    }
+}
+
+double vault_remux_token_duration(const VaultRemuxCancelToken *token) {
+    if (!token) {
+        return 0.0;
+    }
+    long ms = atomic_load_explicit(&token->duration_ms, memory_order_acquire);
+    return ms > 0 ? ((double)ms / 1000.0) : 0.0;
+}
+
+void vault_remux_token_destroy(VaultRemuxCancelToken *token) {
+    free(token);
+}
+
+static bool vault_is_cancelled(const VaultRemuxCancelToken *tok) {
+    return tok != NULL && atomic_load_explicit(&tok->cancelled, memory_order_acquire) != 0;
+}
 
 static void vault_set_err(char *buf, size_t len, const char *prefix, int av_err) {
     if (!buf || len == 0) {
@@ -31,11 +68,8 @@ static void vault_set_err(char *buf, size_t len, const char *prefix, int av_err)
 }
 
 static int vault_interrupt_cb(void *opaque) {
-    VaultRemuxCancelToken *tok = (VaultRemuxCancelToken *)opaque;
-    if (tok && tok->cancelled) {
-        return 1;
-    }
-    return 0;
+    const VaultRemuxCancelToken *tok = (const VaultRemuxCancelToken *)opaque;
+    return vault_is_cancelled(tok) ? 1 : 0;
 }
 
 static bool is_hls_ts_compatible_video(enum AVCodecID id) {
@@ -85,7 +119,12 @@ static void audio_transcoder_free(VaultAudioTranscoder *tc) {
 static int audio_transcoder_init(VaultAudioTranscoder *tc, AVStream *in_audio_st) {
     memset(tc, 0, sizeof(*tc));
     const AVCodec *dec = avcodec_find_decoder(in_audio_st->codecpar->codec_id);
-    const AVCodec *enc = avcodec_find_encoder(AV_CODEC_ID_AAC);
+    // Prefer FFmpeg's built-in native AAC encoder (guarantees AV_SAMPLE_FMT_FLTP),
+    // falling back to platform encoder if unavailable.
+    const AVCodec *enc = avcodec_find_encoder_by_name("aac");
+    if (!enc) {
+        enc = avcodec_find_encoder(AV_CODEC_ID_AAC);
+    }
     if (!dec || !enc) {
         return AVERROR_DECODER_NOT_FOUND;
     }
@@ -111,7 +150,10 @@ static int audio_transcoder_init(VaultAudioTranscoder *tc, AVStream *in_audio_st
     if (tc->dec_ctx->ch_layout.nb_channels <= 0) {
         av_channel_layout_default(&tc->dec_ctx->ch_layout, 2);
     }
-    int target_rate = tc->dec_ctx->sample_rate > 0 ? tc->dec_ctx->sample_rate : 48000;
+    if (tc->dec_ctx->sample_rate <= 0) {
+        tc->dec_ctx->sample_rate = 48000;
+    }
+    int target_rate = tc->dec_ctx->sample_rate;
     if (target_rate != 44100 && target_rate != 48000) {
         target_rate = 48000;
     }
@@ -122,6 +164,11 @@ static int audio_transcoder_init(VaultAudioTranscoder *tc, AVStream *in_audio_st
     tc->enc_ctx->time_base = (AVRational){1, target_rate};
 
     ret = avcodec_open2(tc->enc_ctx, enc, NULL);
+    if (ret < 0 && strcmp(enc->name, "aac_at") == 0) {
+        // Apple AudioToolbox AAC encoder expects S16 interleaved samples.
+        tc->enc_ctx->sample_fmt = AV_SAMPLE_FMT_S16;
+        ret = avcodec_open2(tc->enc_ctx, enc, NULL);
+    }
     if (ret < 0) {
         audio_transcoder_free(tc);
         return ret;
@@ -189,7 +236,30 @@ static int drain_encoded_audio(VaultAudioTranscoder *tc,
         tc->enc_frame->pts = tc->next_pts;
         tc->next_pts += cur_samples;
 
-        if (avcodec_send_frame(tc->enc_ctx, tc->enc_frame) < 0) {
+        int send_ret = avcodec_send_frame(tc->enc_ctx, tc->enc_frame);
+        if (send_ret == AVERROR(EAGAIN)) {
+            // Drain pending packets before retrying send_frame.
+            while (avcodec_receive_packet(tc->enc_ctx, tc->enc_pkt) == 0) {
+                av_packet_rescale_ts(tc->enc_pkt, tc->enc_ctx->time_base, out_st->time_base);
+                if (tc->enc_pkt->dts == AV_NOPTS_VALUE) tc->enc_pkt->dts = tc->enc_pkt->pts;
+                if (tc->enc_pkt->dts != AV_NOPTS_VALUE) {
+                    if (last_dts[audio_out_idx] != AV_NOPTS_VALUE && tc->enc_pkt->dts <= last_dts[audio_out_idx]) {
+                        tc->enc_pkt->dts = last_dts[audio_out_idx] + 1;
+                        if (tc->enc_pkt->pts != AV_NOPTS_VALUE && tc->enc_pkt->pts < tc->enc_pkt->dts) {
+                            tc->enc_pkt->pts = tc->enc_pkt->dts;
+                        }
+                    }
+                    last_dts[audio_out_idx] = tc->enc_pkt->dts;
+                }
+                tc->enc_pkt->stream_index = audio_out_idx;
+                tc->enc_pkt->pos = -1;
+                int w_ret = av_interleaved_write_frame(out_ctx, tc->enc_pkt);
+                av_packet_unref(tc->enc_pkt);
+                if (w_ret < 0) return w_ret;
+            }
+            send_ret = avcodec_send_frame(tc->enc_ctx, tc->enc_frame);
+        }
+        if (send_ret < 0) {
             continue;
         }
         while (avcodec_receive_packet(tc->enc_ctx, tc->enc_pkt) == 0) {
@@ -242,12 +312,45 @@ static int drain_encoded_audio(VaultAudioTranscoder *tc,
     return 0;
 }
 
+static int flush_audio_resampler(VaultAudioTranscoder *tc,
+                                 AVFormatContext *out_ctx,
+                                 int audio_out_idx,
+                                 int64_t *last_dts) {
+    if (!tc || !tc->swr_ctx) return 0;
+    int delayed = (int)swr_get_delay(tc->swr_ctx, tc->enc_ctx->sample_rate);
+    if (delayed <= 0) return 0;
+    uint8_t **converted = NULL;
+    int linesize = 0;
+    if (av_samples_alloc_array_and_samples(
+            &converted,
+            &linesize,
+            tc->enc_ctx->ch_layout.nb_channels,
+            delayed,
+            tc->enc_ctx->sample_fmt,
+            0) < 0) {
+        return 0;
+    }
+    int produced = swr_convert(tc->swr_ctx, converted, delayed, NULL, 0);
+    if (produced > 0) {
+        int need = av_audio_fifo_size(tc->fifo) + produced;
+        if (av_audio_fifo_realloc(tc->fifo, need) >= 0) {
+            av_audio_fifo_write(tc->fifo, (void **)converted, produced);
+        }
+    }
+    if (converted) {
+        av_freep(&converted[0]);
+        av_freep(&converted);
+    }
+    return drain_encoded_audio(tc, out_ctx, audio_out_idx, last_dts, false);
+}
+
 static int transcode_audio_packet(VaultAudioTranscoder *tc,
                                   AVPacket *in_pkt,
                                   AVFormatContext *out_ctx,
                                   int audio_out_idx,
                                   int64_t *last_dts) {
-    if (avcodec_send_packet(tc->dec_ctx, in_pkt) < 0) {
+    int send_ret = avcodec_send_packet(tc->dec_ctx, in_pkt);
+    if (send_ret < 0 && send_ret != AVERROR(EAGAIN)) {
         return 0;
     }
     while (avcodec_receive_frame(tc->dec_ctx, tc->dec_frame) == 0) {
@@ -262,10 +365,11 @@ static int transcode_audio_packet(VaultAudioTranscoder *tc,
             }
             tc->pts_initialized = true;
         }
+        int in_rate = tc->dec_ctx->sample_rate > 0 ? tc->dec_ctx->sample_rate : 48000;
         int out_samples = (int)av_rescale_rnd(
-            swr_get_delay(tc->swr_ctx, tc->dec_ctx->sample_rate) + tc->dec_frame->nb_samples,
+            swr_get_delay(tc->swr_ctx, in_rate) + tc->dec_frame->nb_samples,
             tc->enc_ctx->sample_rate,
-            tc->dec_ctx->sample_rate,
+            in_rate,
             AV_ROUND_UP
         );
         if (out_samples <= 0) {
@@ -324,8 +428,12 @@ int vault_live_remux_to_hls(const char *input_url,
 
     char playlist_path[1024] = {0};
     char seg_pattern[1024] = {0};
-    snprintf(playlist_path, sizeof(playlist_path), "%s/index.m3u8", output_dir);
-    snprintf(seg_pattern, sizeof(seg_pattern), "%s/seg_%%05d.ts", output_dir);
+    int pl_n = snprintf(playlist_path, sizeof(playlist_path), "%s/index.m3u8", output_dir);
+    int sp_n = snprintf(seg_pattern, sizeof(seg_pattern), "%s/seg_%%05d.ts", output_dir);
+    if (pl_n < 0 || (size_t)pl_n >= sizeof(playlist_path) || sp_n < 0 || (size_t)sp_n >= sizeof(seg_pattern)) {
+        vault_set_err(err_buf, err_buf_len, "Output directory path too long", 0);
+        return AVERROR(ENAMETOOLONG);
+    }
 
     AVFormatContext *in_ctx = NULL;
     AVFormatContext *out_ctx = NULL;
@@ -347,6 +455,7 @@ int vault_live_remux_to_hls(const char *input_url,
     }
 
     in_ctx->flags |= AVFMT_FLAG_GENPTS | AVFMT_FLAG_DISCARD_CORRUPT;
+    av_dict_set(&in_opts, "protocol_whitelist", "http,tcp", 0);
     av_dict_set(&in_opts, "reconnect", "1", 0);
     av_dict_set(&in_opts, "reconnect_streamed", "1", 0);
     av_dict_set(&in_opts, "reconnect_delay_max", "3", 0);
@@ -357,7 +466,7 @@ int vault_live_remux_to_hls(const char *input_url,
     ret = avformat_open_input(&in_ctx, input_url, NULL, &in_opts);
     av_dict_free(&in_opts);
     if (ret < 0) {
-        if (cancel_token && cancel_token->cancelled) {
+        if (vault_is_cancelled(cancel_token)) {
             ret = 0;
         } else {
             vault_set_err(err_buf, err_buf_len, "Failed to open media stream", ret);
@@ -367,7 +476,7 @@ int vault_live_remux_to_hls(const char *input_url,
 
     ret = avformat_find_stream_info(in_ctx, NULL);
     if (ret < 0) {
-        if (cancel_token && cancel_token->cancelled) {
+        if (vault_is_cancelled(cancel_token)) {
             ret = 0;
         } else {
             vault_set_err(err_buf, err_buf_len, "Failed to inspect media streams", ret);
@@ -375,12 +484,15 @@ int vault_live_remux_to_hls(const char *input_url,
         goto cleanup;
     }
 
+    double detected_dur = 0.0;
+    if (in_ctx->duration > 0 && in_ctx->duration != AV_NOPTS_VALUE) {
+        detected_dur = (double)in_ctx->duration / (double)AV_TIME_BASE;
+    }
+    if (cancel_token && detected_dur > 0.0) {
+        atomic_store_explicit(&cancel_token->duration_ms, (long)(detected_dur * 1000.0), memory_order_release);
+    }
     if (out_duration_seconds) {
-        if (in_ctx->duration > 0 && in_ctx->duration != AV_NOPTS_VALUE) {
-            *out_duration_seconds = (double)in_ctx->duration / (double)AV_TIME_BASE;
-        } else {
-            *out_duration_seconds = 0.0;
-        }
+        *out_duration_seconds = detected_dur;
     }
 
     if (start_seconds > 0.5) {
@@ -389,6 +501,17 @@ int vault_live_remux_to_hls(const char *input_url,
     }
 
     int video_in_idx = av_find_best_stream(in_ctx, AVMEDIA_TYPE_VIDEO, -1, -1, NULL, 0);
+    // Skip embedded cover-art streams (MJPEG/PNG album art) so audio/MKV files aren't misclassified.
+    if (video_in_idx >= 0 && (in_ctx->streams[video_in_idx]->disposition & AV_DISPOSITION_ATTACHED_PIC)) {
+        video_in_idx = -1;
+        for (unsigned int i = 0; i < in_ctx->nb_streams; i++) {
+            AVStream *st = in_ctx->streams[i];
+            if (st->codecpar->codec_type == AVMEDIA_TYPE_VIDEO && !(st->disposition & AV_DISPOSITION_ATTACHED_PIC)) {
+                video_in_idx = (int)i;
+                break;
+            }
+        }
+    }
     int audio_in_idx = av_find_best_stream(in_ctx, AVMEDIA_TYPE_AUDIO, -1, video_in_idx, NULL, 0);
 
     if (video_in_idx >= 0 && !is_hls_ts_compatible_video(in_ctx->streams[video_in_idx]->codecpar->codec_id)) {
@@ -488,7 +611,7 @@ int vault_live_remux_to_hls(const char *input_url,
     int64_t last_dts[2] = {AV_NOPTS_VALUE, AV_NOPTS_VALUE};
 
     while ((ret = av_read_frame(in_ctx, pkt)) >= 0) {
-        if (cancel_token && cancel_token->cancelled) {
+        if (vault_is_cancelled(cancel_token)) {
             av_packet_unref(pkt);
             ret = 0;
             break;
@@ -498,7 +621,7 @@ int vault_live_remux_to_hls(const char *input_url,
             int t_ret = transcode_audio_packet(&audio_tc, pkt, out_ctx, audio_out_idx, last_dts);
             av_packet_unref(pkt);
             if (t_ret < 0) {
-                if (cancel_token && cancel_token->cancelled) {
+                if (vault_is_cancelled(cancel_token)) {
                     ret = 0;
                     break;
                 }
@@ -522,22 +645,27 @@ int vault_live_remux_to_hls(const char *input_url,
         AVStream *in_st = in_ctx->streams[pkt->stream_index];
         AVStream *out_st = out_ctx->streams[out_idx];
 
+        bool synthetic_ts = false;
         if (pkt->dts == AV_NOPTS_VALUE && pkt->pts != AV_NOPTS_VALUE) {
             pkt->dts = pkt->pts;
         } else if (pkt->pts == AV_NOPTS_VALUE && pkt->dts != AV_NOPTS_VALUE) {
             pkt->pts = pkt->dts;
         } else if (pkt->dts == AV_NOPTS_VALUE && pkt->pts == AV_NOPTS_VALUE) {
             // Raw .ts recordings often start with timestamp-less packets before the first PES header.
+            // last_dts is already in out_st->time_base, so do NOT rescale synthetic timestamps again.
             if (out_idx >= 0 && out_idx < 2 && last_dts[out_idx] != AV_NOPTS_VALUE) {
                 pkt->dts = last_dts[out_idx] + 1;
                 pkt->pts = pkt->dts;
+                synthetic_ts = true;
             } else {
                 av_packet_unref(pkt);
                 continue;
             }
         }
 
-        av_packet_rescale_ts(pkt, in_st->time_base, out_st->time_base);
+        if (!synthetic_ts) {
+            av_packet_rescale_ts(pkt, in_st->time_base, out_st->time_base);
+        }
 
         if (out_idx >= 0 && out_idx < 2 && pkt->dts != AV_NOPTS_VALUE) {
             if (last_dts[out_idx] != AV_NOPTS_VALUE && pkt->dts <= last_dts[out_idx]) {
@@ -558,7 +686,7 @@ int vault_live_remux_to_hls(const char *input_url,
         int w_ret = av_interleaved_write_frame(out_ctx, pkt);
         av_packet_unref(pkt);
         if (w_ret < 0) {
-            if (cancel_token && cancel_token->cancelled) {
+            if (vault_is_cancelled(cancel_token)) {
                 ret = 0;
                 break;
             }
@@ -568,19 +696,20 @@ int vault_live_remux_to_hls(const char *input_url,
         }
     }
 
-    if (ret == AVERROR_EOF || (cancel_token && cancel_token->cancelled)) {
+    if (ret == AVERROR_EOF || vault_is_cancelled(cancel_token)) {
         ret = 0;
     } else if (ret < 0) {
         vault_set_err(err_buf, err_buf_len, "Error reading source media stream", ret);
         goto cleanup;
     }
 
-    if (transcode_audio && (!cancel_token || !cancel_token->cancelled)) {
+    if (transcode_audio && !vault_is_cancelled(cancel_token)) {
         (void)transcode_audio_packet(&audio_tc, NULL, out_ctx, audio_out_idx, last_dts);
+        (void)flush_audio_resampler(&audio_tc, out_ctx, audio_out_idx, last_dts);
         (void)drain_encoded_audio(&audio_tc, out_ctx, audio_out_idx, last_dts, true);
     }
 
-    if (!cancel_token || !cancel_token->cancelled) {
+    if (!vault_is_cancelled(cancel_token)) {
         (void)av_write_trailer(out_ctx);
     }
 

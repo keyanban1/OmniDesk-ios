@@ -48,18 +48,61 @@ private struct VaultPickedMediaFile: Transferable {
     }
 }
 
-/// Concurrency-limited (max 4 in-flight) + ImageIO downsampled thumbnail cache
-/// so image-heavy folders (including Rclone Crypt) never spike iOS RAM.
+private actor VaultThumbnailConcurrencyGate {
+    private let limit: Int
+    private var active: Int = 0
+    private var waiters: [CheckedContinuation<Void, Never>] = []
+
+    init(limit: Int = 4) {
+        self.limit = max(1, limit)
+    }
+
+    func acquire() async {
+        if active < limit {
+            active += 1
+            return
+        }
+        await withCheckedContinuation { cont in
+            waiters.append(cont)
+        }
+    }
+
+    func release() {
+        if !waiters.isEmpty {
+            let next = waiters.removeFirst()
+            next.resume()
+        } else {
+            active = max(0, active - 1)
+        }
+    }
+}
+
+/// Async concurrency-limited (max 4 in-flight) + ImageIO downsampled thumbnail cache.
+/// Uses structured cancellation and a generation counter so locking a Crypt mount
+/// immediately prevents in-flight thumbnails from repopulating the cache.
 final class VaultThumbnailCache: @unchecked Sendable {
     static let shared = VaultThumbnailCache()
 
     private let cache = NSCache<NSString, UIImage>()
-    private let semaphore = DispatchSemaphore(value: 4)
-    private let queue = DispatchQueue(label: "omnidesk.vault.thumbs", qos: .utility, attributes: .concurrent)
+    private let gate = VaultThumbnailConcurrencyGate(limit: 4)
+    private let session: URLSession
+    private let genLock = NSLock()
+    private var generation: UInt64 = 0
 
     private init() {
         cache.countLimit = 140
         cache.totalCostLimit = 48 * 1024 * 1024
+        let cfg = URLSessionConfiguration.ephemeral
+        cfg.timeoutIntervalForRequest = 20
+        cfg.timeoutIntervalForResource = 25
+        cfg.urlCache = nil
+        self.session = URLSession(configuration: cfg)
+    }
+
+    private func currentGeneration() -> UInt64 {
+        genLock.lock()
+        defer { genLock.unlock() }
+        return generation
     }
 
     func cachedImage(for key: String) -> UIImage? {
@@ -67,6 +110,9 @@ final class VaultThumbnailCache: @unchecked Sendable {
     }
 
     func clear() {
+        genLock.lock()
+        generation &+= 1
+        genLock.unlock()
         cache.removeAllObjects()
     }
 
@@ -74,43 +120,35 @@ final class VaultThumbnailCache: @unchecked Sendable {
         if let hit = cache.object(forKey: cacheKey as NSString) {
             return hit
         }
-        return await withCheckedContinuation { cont in
-            queue.async { [weak self] in
-                guard let self else {
-                    cont.resume(returning: nil)
-                    return
-                }
-                self.semaphore.wait()
-                defer { self.semaphore.signal() }
+        let startGen = currentGeneration()
+        await gate.acquire()
+        defer { Task { await gate.release() } }
 
-                if let hit = self.cache.object(forKey: cacheKey as NSString) {
-                    cont.resume(returning: hit)
-                    return
-                }
+        guard !Task.isCancelled, currentGeneration() == startGen else { return nil }
+        if let hit = cache.object(forKey: cacheKey as NSString) {
+            return hit
+        }
 
-                var req = URLRequest(url: url, cachePolicy: .reloadIgnoringLocalCacheData, timeoutInterval: 20)
-                req.httpMethod = "GET"
+        var req = URLRequest(url: url, cachePolicy: .reloadIgnoringLocalCacheData, timeoutInterval: 20)
+        req.httpMethod = "GET"
 
-                let sem = DispatchSemaphore(value: 0)
-                var fetchedData: Data?
-                let task = URLSession.shared.dataTask(with: req) { data, resp, _ in
-                    if let http = resp as? HTTPURLResponse, (200..<300).contains(http.statusCode) {
-                        fetchedData = data
-                    }
-                    sem.signal()
-                }
-                task.resume()
-                _ = sem.wait(timeout: .now() + 20)
-
-                guard let data = fetchedData,
-                      let img = Self.downsample(data: data, maxPixelSize: maxPixelSize) else {
-                    cont.resume(returning: nil)
-                    return
-                }
-                let cost = Int(img.size.width * img.size.height * img.scale * img.scale * 4)
-                self.cache.setObject(img, forKey: cacheKey as NSString, cost: max(1, cost))
-                cont.resume(returning: img)
+        do {
+            let (data, resp) = try await session.data(for: req)
+            guard !Task.isCancelled, currentGeneration() == startGen else { return nil }
+            guard let http = resp as? HTTPURLResponse, (200..<300).contains(http.statusCode) else {
+                return nil
             }
+            let img = await Task.detached(priority: .utility) {
+                Self.downsample(data: data, maxPixelSize: maxPixelSize)
+            }.value
+            guard let img, !Task.isCancelled, currentGeneration() == startGen else {
+                return nil
+            }
+            let cost = Int(img.size.width * img.size.height * img.scale * img.scale * 4)
+            cache.setObject(img, forKey: cacheKey as NSString, cost: max(1, cost))
+            return img
+        } catch {
+            return nil
         }
     }
 
@@ -1005,47 +1043,72 @@ struct VaultBrowserView: View {
 
     private func handleImportedFiles(_ result: Result<[URL], Error>) {
         guard let mount = store.activeMount else { return }
+        let targetDir = store.currentPath
         switch result {
         case .failure(let err):
             showToast("选择文件失败：\(err.localizedDescription)")
         case .success(let urls):
-            let stageDir = FileManager.default.temporaryDirectory.appendingPathComponent("VaultUploadStage", isDirectory: true)
-            try? FileManager.default.createDirectory(at: stageDir, withIntermediateDirectories: true)
-            var started = 0
-            for srcURL in urls {
-                let secured = srcURL.startAccessingSecurityScopedResource()
-                defer { if secured { srcURL.stopAccessingSecurityScopedResource() } }
-                let staged = stageDir.appendingPathComponent("\(UUID().uuidString.prefix(8))_\(srcURL.lastPathComponent)")
-                do {
-                    try FileManager.default.copyItem(at: srcURL, to: staged)
-                    store.startUpload(localFileURL: staged, filename: srcURL.lastPathComponent, toMount: mount, remoteDir: store.currentPath)
-                    started += 1
-                } catch {
-                    showToast("读取「\(srcURL.lastPathComponent)」失败")
+            Task {
+                let stagedFiles: [(url: URL, name: String)] = await Task.detached(priority: .userInitiated) {
+                    let stageDir = FileManager.default.temporaryDirectory.appendingPathComponent("VaultUploadStage", isDirectory: true)
+                    try? FileManager.default.createDirectory(at: stageDir, withIntermediateDirectories: true)
+                    var results: [(URL, String)] = []
+                    for srcURL in urls {
+                        let secured = srcURL.startAccessingSecurityScopedResource()
+                        defer { if secured { srcURL.stopAccessingSecurityScopedResource() } }
+                        var isDir: ObjCBool = false
+                        if FileManager.default.fileExists(atPath: srcURL.path, isDirectory: &isDir), isDir.boolValue {
+                            continue
+                        }
+                        let staged = stageDir.appendingPathComponent("\(UUID().uuidString.prefix(8))_\(srcURL.lastPathComponent)")
+                        do {
+                            try FileManager.default.copyItem(at: srcURL, to: staged)
+                            results.append((staged, srcURL.lastPathComponent))
+                        } catch {
+                            continue
+                        }
+                    }
+                    return results
+                }.value
+
+                for file in stagedFiles {
+                    store.startUpload(localFileURL: file.url, filename: file.name, toMount: mount, remoteDir: targetDir)
                 }
-            }
-            if started > 0 {
-                showToast(mount.isCrypt ? "已开始流式加密上传 \(started) 个文件" : "已开始上传 \(started) 个文件")
+                if !stagedFiles.isEmpty {
+                    showToast(mount.isCrypt ? "已开始流式加密上传 \(stagedFiles.count) 个文件" : "已开始上传 \(stagedFiles.count) 个文件")
+                } else {
+                    showToast("未能读取所选文件（暂不支持直接上传文件夹）")
+                }
             }
         }
     }
 
     private func handlePickedPhotos(_ items: [PhotosPickerItem]) async {
         guard let mount = store.activeMount else { return }
+        // Snapshot destination directory before async photo export loop so navigating away doesn't upload to wrong folder.
+        let targetDir = store.currentPath
         var started = 0
+        var failed = 0
         for item in items {
-            if let picked = try? await item.loadTransferable(type: VaultPickedMediaFile.self) {
-                store.startUpload(
-                    localFileURL: picked.url,
-                    filename: picked.filename,
-                    toMount: mount,
-                    remoteDir: store.currentPath
-                )
-                started += 1
+            do {
+                if let picked = try await item.loadTransferable(type: VaultPickedMediaFile.self) {
+                    store.startUpload(
+                        localFileURL: picked.url,
+                        filename: picked.filename,
+                        toMount: mount,
+                        remoteDir: targetDir
+                    )
+                    started += 1
+                }
+            } catch {
+                failed += 1
             }
         }
         if started > 0 {
-            showToast(mount.isCrypt ? "已开始加密上传 \(started) 个媒体文件" : "已开始上传 \(started) 个媒体文件")
+            let suffix = failed > 0 ? "（\(failed) 项导出失败）" : ""
+            showToast((mount.isCrypt ? "已开始加密上传 \(started) 个媒体文件" : "已开始上传 \(started) 个媒体文件") + suffix)
+        } else if failed > 0 {
+            showToast("相册媒体导出失败（\(failed) 项）")
         }
     }
 

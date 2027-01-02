@@ -597,8 +597,8 @@ final class VaultPilotStore: ObservableObject {
         }
 
         for cr in parsed.crypts {
-            let mappedSourceId = sourceIDMap[cr.sourceId] ?? sources.first?.id ?? ""
-            guard !mappedSourceId.isEmpty else { continue }
+            // Do NOT fall back to an unrelated existing source when a [crypt] remote is missing from rclone.conf.
+            guard let mappedSourceId = sourceIDMap[cr.sourceId], !mappedSourceId.isEmpty else { continue }
             let newCryptId = UUID().uuidString
             let fnEnc = VaultFilenameEncryption(rawValue: cr.filenameEncryption) ?? .standard
             let profile = VaultCryptProfile(
@@ -701,6 +701,7 @@ final class VaultPilotStore: ObservableObject {
             await existing.value
             return
         }
+        inFlightListTask?.cancel()
         inFlightListKey = reqKey
         let task = Task { @MainActor [weak self] in
             guard let self else { return }
@@ -725,7 +726,11 @@ final class VaultPilotStore: ObservableObject {
         }
         isLoadingEntries = true
         browserError = nil
-        defer { isLoadingEntries = false }
+        defer {
+            if activeMount?.id == expectedMountId && currentPath == expectedPath {
+                isLoadingEntries = false
+            }
+        }
 
         do {
             try BridgeClient.shared.ensureRunning()
@@ -1017,10 +1022,12 @@ final class VaultPilotStore: ObservableObject {
                         body: "\(doneName)（\(Formatters.bytes(finalBytes))）"
                     )
                 }
-            } catch is CancellationError {
-                self.markTransfer(id: id, state: .cancelled, error: "已取消")
             } catch {
-                self.markTransfer(id: id, state: .failed, error: error.localizedDescription)
+                if Self.isCancellationError(error) {
+                    self.markTransfer(id: id, state: .cancelled, error: "已取消")
+                } else {
+                    self.markTransfer(id: id, state: .failed, error: error.localizedDescription)
+                }
             }
         }
         activeTransferTasks[id] = task
@@ -1043,7 +1050,8 @@ final class VaultPilotStore: ObservableObject {
             remotePath: remotePath,
             receivedBytes: 0,
             totalBytes: fileSize,
-            state: .running
+            state: .running,
+            isCrypt: mount.isCrypt
         )
         transfers.insert(item, at: 0)
         persistTransfers()
@@ -1061,12 +1069,10 @@ final class VaultPilotStore: ObservableObject {
                 await self.syncMountsToGo()
 
                 let base = BridgeClient.shared.baseURLString
+                let encMount = mount.id.addingPercentEncoding(withAllowedCharacters: Self.strictQueryValueAllowed) ?? mount.id
+                let encPath = remotePath.addingPercentEncoding(withAllowedCharacters: Self.strictQueryValueAllowed) ?? remotePath
                 var comps = URLComponents(string: "\(base)/_bridge/vault/upload")
-                comps?.queryItems = [
-                    URLQueryItem(name: "mountId", value: mount.id),
-                    URLQueryItem(name: "path", value: remotePath),
-                    URLQueryItem(name: "size", value: "\(fileSize)")
-                ]
+                comps?.percentEncodedQuery = "mountId=\(encMount)&path=\(encPath)&size=\(fileSize)"
                 guard let url = comps?.url else {
                     throw NSError(domain: "VaultPilotStore", code: -1, userInfo: [NSLocalizedDescriptionKey: "无效的上传地址"])
                 }
@@ -1119,10 +1125,12 @@ final class VaultPilotStore: ObservableObject {
                 if self.activeMount?.id == mount.id && self.currentPath == remoteDir {
                     await self.loadCurrentDirectory()
                 }
-            } catch is CancellationError {
-                self.markTransfer(id: id, state: .cancelled, error: "已取消")
             } catch {
-                self.markTransfer(id: id, state: .failed, error: error.localizedDescription)
+                if Self.isCancellationError(error) {
+                    self.markTransfer(id: id, state: .cancelled, error: "已取消")
+                } else {
+                    self.markTransfer(id: id, state: .failed, error: error.localizedDescription)
+                }
             }
         }
         activeTransferTasks[id] = task
@@ -1322,8 +1330,13 @@ final class VaultPilotStore: ObservableObject {
     private func sanitizeFilename(_ raw: String) -> String {
         let cleaned = raw.trimmingCharacters(in: .whitespacesAndNewlines)
             .replacingOccurrences(of: "/", with: "_")
+            .replacingOccurrences(of: "\\", with: "_")
             .replacingOccurrences(of: ":", with: "_")
-        return cleaned.isEmpty ? "file-\(Int(Date().timeIntervalSince1970))" : cleaned
+            .replacingOccurrences(of: "\0", with: "")
+        if cleaned.isEmpty || cleaned == "." || cleaned == ".." {
+            return "file-\(Int(Date().timeIntervalSince1970))"
+        }
+        return cleaned
     }
 
     private func uniqueDestinationURL(for filename: String) -> URL {

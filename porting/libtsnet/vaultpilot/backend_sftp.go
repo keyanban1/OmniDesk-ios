@@ -372,6 +372,12 @@ func (b *sftpBackend) Stat(ctx context.Context, filePath string) (FileEntry, err
 }
 
 func (b *sftpBackend) OpenRange(ctx context.Context, filePath string, offset, length int64) (io.ReadCloser, int64, error) {
+	if offset < 0 {
+		offset = 0
+	}
+	if length == 0 {
+		return io.NopCloser(bytes.NewReader(nil)), 0, nil
+	}
 	st, err := b.Stat(ctx, filePath)
 	if err != nil {
 		return nil, 0, err
@@ -409,7 +415,10 @@ func (b *sftpBackend) OpenRange(ctx context.Context, filePath string, offset, le
 	}
 
 	end := st.Size
-	if length >= 0 && offset+length < end {
+	if offset > end {
+		offset = end
+	}
+	if length >= 0 && length < end-offset {
 		end = offset + length
 	}
 	return &sftpRangeReader{
@@ -429,6 +438,9 @@ type sftpRangeReader struct {
 }
 
 func (r *sftpRangeReader) Read(p []byte) (int, error) {
+	if len(p) == 0 {
+		return 0, nil
+	}
 	if r.closed || r.pos >= r.end {
 		return 0, io.EOF
 	}
@@ -659,8 +671,12 @@ func (b *sftpBackend) closeHandleLocked(handle []byte) {
 	var buf bytes.Buffer
 	putU32(&buf, b.nextID())
 	putBytes(&buf, handle)
-	if err := b.writePacketLocked(fxpClose, buf.Bytes()); err == nil {
-		_, _, _ = b.readPacketLocked()
+	if err := b.writePacketLocked(fxpClose, buf.Bytes()); err != nil {
+		b.closeLocked()
+		return
+	}
+	if _, _, err := b.readPacketLocked(); err != nil {
+		b.closeLocked()
 	}
 }
 

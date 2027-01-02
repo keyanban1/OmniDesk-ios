@@ -8,6 +8,27 @@
 
 import Foundation
 
+private final class VaultRemuxTokenBox: @unchecked Sendable {
+    let raw: OpaquePointer
+
+    init?() {
+        guard let ptr = vault_remux_token_create() else { return nil }
+        self.raw = ptr
+    }
+
+    func cancel() {
+        vault_remux_token_cancel(raw)
+    }
+
+    var probedDuration: Double {
+        vault_remux_token_duration(raw)
+    }
+
+    func destroy() {
+        vault_remux_token_destroy(raw)
+    }
+}
+
 @MainActor
 final class VaultRemuxManager {
     static let shared = VaultRemuxManager()
@@ -15,7 +36,7 @@ final class VaultRemuxManager {
     struct ActiveSession {
         let id: String
         let tempDir: URL
-        let cancelPtr: UnsafeMutablePointer<VaultRemuxCancelToken>
+        let tokenBox: VaultRemuxTokenBox
         let workerTask: Task<Void, Never>
     }
 
@@ -51,8 +72,10 @@ final class VaultRemuxManager {
             body: RegBody(sessionId: sessionId, dir: tempDir.path)
         )
 
-        let cancelPtr = UnsafeMutablePointer<VaultRemuxCancelToken>.allocate(capacity: 1)
-        cancelPtr.initialize(to: VaultRemuxCancelToken(cancelled: 0))
+        guard let tokenBox = VaultRemuxTokenBox() else {
+            try? FileManager.default.removeItem(at: tempDir)
+            throw NSError(domain: "VaultRemuxManager", code: -3, userInfo: [NSLocalizedDescriptionKey: "无法分配转码会话令牌"])
+        }
 
         let stateBox = RemuxStateBox()
         let srcString = sourceStreamURL.absoluteString
@@ -65,7 +88,7 @@ final class VaultRemuxManager {
                 srcString,
                 outDirPath,
                 startSeconds,
-                cancelPtr,
+                tokenBox.raw,
                 &duration,
                 &errBuf,
                 errBuf.count
@@ -77,55 +100,58 @@ final class VaultRemuxManager {
         activeSessions[sessionId] = ActiveSession(
             id: sessionId,
             tempDir: tempDir,
-            cancelPtr: cancelPtr,
+            tokenBox: tokenBox,
             workerTask: worker
         )
 
-        // Wait until index.m3u8 exists and contains at least one .ts segment (usually ~1-2s).
-        let playlistFile = tempDir.appendingPathComponent("index.m3u8")
-        let deadline = Date().addingTimeInterval(25)
-        while Date() < deadline {
-            if let snapshot = stateBox.snapshot(), snapshot.finished {
-                if snapshot.code != 0 {
-                    await stopSession(sessionId)
-                    let msg = snapshot.errorMessage.isEmpty ? "FFmpeg 转封装失败 (code \(snapshot.code))" : snapshot.errorMessage
-                    throw NSError(domain: "VaultRemuxManager", code: Int(snapshot.code), userInfo: [NSLocalizedDescriptionKey: msg])
+        // Ensure cancellation or error during the startup wait ALWAYS tears down the FFmpeg worker & temp dir!
+        do {
+            let playlistFile = tempDir.appendingPathComponent("index.m3u8")
+            let deadline = Date().addingTimeInterval(25)
+            while Date() < deadline {
+                try Task.checkCancellation()
+                if let snapshot = stateBox.snapshot(), snapshot.finished {
+                    if snapshot.code != 0 {
+                        let msg = snapshot.errorMessage.isEmpty ? "FFmpeg 转封装失败 (code \(snapshot.code))" : snapshot.errorMessage
+                        throw NSError(domain: "VaultRemuxManager", code: Int(snapshot.code), userInfo: [NSLocalizedDescriptionKey: msg])
+                    }
+                    break
                 }
-                break
+                if let text = try? String(contentsOf: playlistFile, encoding: .utf8),
+                   text.contains(".ts") {
+                    break
+                }
+                try await Task.sleep(nanoseconds: 150_000_000)
             }
-            if let text = try? String(contentsOf: playlistFile, encoding: .utf8),
-               text.contains(".ts") {
-                break
+
+            try Task.checkCancellation()
+            guard FileManager.default.fileExists(atPath: playlistFile.path) else {
+                throw NSError(
+                    domain: "VaultRemuxManager",
+                    code: -1,
+                    userInfo: [NSLocalizedDescriptionKey: "实时转封装超时，建议点击右上角使用外部播放器打开"]
+                )
             }
-            try await Task.sleep(nanoseconds: 150_000_000)
-        }
 
-        guard FileManager.default.fileExists(atPath: playlistFile.path) else {
+            let base = BridgeClient.shared.baseURLString
+            let scoped = VaultPilotStore.scopedHLSToken(masterToken: BridgeClient.shared.currentToken, sessionId: sessionId)
+            guard let hlsURL = URL(string: "\(base)/_bridge/vault/hls/\(sessionId)/index.m3u8?token=\(scoped)") else {
+                throw NSError(domain: "VaultRemuxManager", code: -2, userInfo: [NSLocalizedDescriptionKey: "无法生成本地 HLS 播放地址"])
+            }
+
+            let dur = max(tokenBox.probedDuration, stateBox.snapshot()?.duration ?? 0)
+            return ReadyPlaylist(sessionId: sessionId, playlistURL: hlsURL, durationSeconds: dur)
+        } catch {
             await stopSession(sessionId)
-            throw NSError(
-                domain: "VaultRemuxManager",
-                code: -1,
-                userInfo: [NSLocalizedDescriptionKey: "实时转封装超时，建议点击右上角使用外部播放器打开"]
-            )
+            throw error
         }
-
-        let base = BridgeClient.shared.baseURLString
-        let scoped = VaultPilotStore.scopedHLSToken(masterToken: BridgeClient.shared.currentToken, sessionId: sessionId)
-        guard let hlsURL = URL(string: "\(base)/_bridge/vault/hls/\(sessionId)/index.m3u8?token=\(scoped)") else {
-            await stopSession(sessionId)
-            throw NSError(domain: "VaultRemuxManager", code: -2, userInfo: [NSLocalizedDescriptionKey: "无法生成本地 HLS 播放地址"])
-        }
-
-        let dur = stateBox.snapshot()?.duration ?? 0
-        return ReadyPlaylist(sessionId: sessionId, playlistURL: hlsURL, durationSeconds: dur)
     }
 
     func stopSession(_ sessionId: String) async {
         guard let sess = activeSessions.removeValue(forKey: sessionId) else { return }
-        sess.cancelPtr.pointee.cancelled = 1
+        sess.tokenBox.cancel()
         await sess.workerTask.value
-        sess.cancelPtr.deinitialize(count: 1)
-        sess.cancelPtr.deallocate()
+        sess.tokenBox.destroy()
 
         struct UnregBody: Encodable {
             let sessionId: String

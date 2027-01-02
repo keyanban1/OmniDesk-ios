@@ -5,6 +5,8 @@ import (
 	"fmt"
 	"strconv"
 	"strings"
+	"unicode"
+	"unicode/utf8"
 )
 
 // ParseRcloneConf parses an rclone.conf INI snippet and converts supported sections
@@ -16,6 +18,7 @@ func ParseRcloneConf(raw string) RcloneParseResult {
 	var curName string
 
 	scanner := bufio.NewScanner(strings.NewReader(raw))
+	scanner.Buffer(make([]byte, 0, 64*1024), 2*1024*1024)
 	for scanner.Scan() {
 		line := strings.TrimSpace(scanner.Text())
 		if line == "" || strings.HasPrefix(line, "#") || strings.HasPrefix(line, ";") {
@@ -191,14 +194,18 @@ func ParseRcloneConf(raw string) RcloneParseResult {
 		// For S3 remotes, rclone crypt `remote = my_s3:bucket/folder` carries bucket as first segment.
 		if sourceID != "" && subPath != "" {
 			for idx := range result.Sources {
-				if result.Sources[idx].ID == sourceID && result.Sources[idx].Protocol == ProtoS3 && result.Sources[idx].Bucket == "" {
+				if result.Sources[idx].ID == sourceID && result.Sources[idx].Protocol == ProtoS3 {
 					trimmed := strings.TrimPrefix(subPath, "/")
 					parts := strings.SplitN(trimmed, "/", 2)
-					result.Sources[idx].Bucket = parts[0]
-					if len(parts) == 2 {
-						subPath = "/" + parts[1]
-					} else {
-						subPath = "/"
+					if result.Sources[idx].Bucket == "" {
+						result.Sources[idx].Bucket = parts[0]
+					}
+					if parts[0] == result.Sources[idx].Bucket {
+						if len(parts) == 2 {
+							subPath = "/" + parts[1]
+						} else {
+							subPath = "/"
+						}
 					}
 					break
 				}
@@ -236,6 +243,10 @@ func ParseRcloneConf(raw string) RcloneParseResult {
 		result.Crypts = append(result.Crypts, cryptCfg)
 	}
 
+	if scanErr := scanner.Err(); scanErr != nil {
+		result.Warnings = append(result.Warnings, fmt.Sprintf("解析 rclone.conf 时遇到异常行: %v", scanErr))
+	}
+
 	return result
 }
 
@@ -244,10 +255,22 @@ func revealOrPlain(raw string) string {
 	if trimmed == "" {
 		return ""
 	}
-	if rev, err := RevealPassword(trimmed); err == nil {
+	if rev, err := RevealPassword(trimmed); err == nil && isLikelyPlaintextPassword(rev) {
 		return rev
 	}
 	return trimmed
+}
+
+func isLikelyPlaintextPassword(s string) bool {
+	if s == "" || !utf8.ValidString(s) {
+		return false
+	}
+	for _, r := range s {
+		if r == 0 || (unicode.IsControl(r) && r != '\t') {
+			return false
+		}
+	}
+	return true
 }
 
 func sanitizeRemoteID(name string) string {

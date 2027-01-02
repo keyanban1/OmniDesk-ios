@@ -116,6 +116,13 @@ var (
 	cipherCache   = make(map[string]*RcloneCipher)
 )
 
+// ClearCipherCache evicts derived Crypt keys from memory (called on Manager.Stop).
+func ClearCipherCache() {
+	cipherCacheMu.Lock()
+	cipherCache = make(map[string]*RcloneCipher)
+	cipherCacheMu.Unlock()
+}
+
 func cryptCacheKey(cfg CryptConfig) string {
 	dirEnc := true
 	if cfg.DirectoryNameEncryption != nil {
@@ -718,7 +725,16 @@ func (r *CryptReadSeeker) ensureHeader() error {
 	wantFromZero := (r.pos / rcloneBlockDataSize) == 0
 	reqLen := int64(rcloneFileHeaderSize)
 	if wantFromZero {
-		reqLen = -1
+		if r.hintEnd >= 0 {
+			endBlk := r.hintEnd / rcloneBlockDataSize
+			bounded := int64(rcloneFileHeaderSize) + (endBlk+1)*rcloneBlockSize
+			if r.cipherSize > 0 && bounded > r.cipherSize {
+				bounded = r.cipherSize
+			}
+			reqLen = bounded
+		} else {
+			reqLen = -1
+		}
 	}
 	rc, err := r.openRange(r.ctx, 0, reqLen)
 	if err != nil {

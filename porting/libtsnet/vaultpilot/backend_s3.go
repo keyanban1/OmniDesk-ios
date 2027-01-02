@@ -356,7 +356,18 @@ func (b *s3Backend) Stat(ctx context.Context, filePath string) (FileEntry, error
 	}
 	_ = resp.Body.Close()
 	if resp.StatusCode == http.StatusNotFound {
-		// Check if it is a virtual directory prefix.
+		// Check for empty directory marker object ("prefix/") before listing.
+		if dirKey := strings.TrimSuffix(key, "/") + "/"; dirKey != "/" {
+			if dReq, dErr := b.signedRequest(ctx, http.MethodHead, dirKey, nil, nil, 0, nil); dErr == nil {
+				if dResp, doErr := b.client.Do(dReq); doErr == nil {
+					_ = dResp.Body.Close()
+					if dResp.StatusCode >= 200 && dResp.StatusCode < 300 {
+						return FileEntry{Name: path.Base(cleanPath), Path: cleanPath, IsDir: true}, nil
+					}
+				}
+			}
+		}
+		// Check if it is a non-empty virtual directory prefix.
 		if entries, lErr := b.List(ctx, cleanPath); lErr == nil && len(entries) > 0 {
 			return FileEntry{Name: path.Base(cleanPath), Path: cleanPath, IsDir: true}, nil
 		}
@@ -377,10 +388,16 @@ func (b *s3Backend) Stat(ctx context.Context, filePath string) (FileEntry, error
 }
 
 func (b *s3Backend) OpenRange(ctx context.Context, filePath string, offset, length int64) (io.ReadCloser, int64, error) {
+	if offset < 0 {
+		offset = 0
+	}
+	if length == 0 {
+		return io.NopCloser(strings.NewReader("")), 0, nil
+	}
 	key := b.keyFor(filePath)
 	extra := map[string]string{}
-	if offset > 0 || length >= 0 {
-		if length >= 0 {
+	if offset > 0 || length > 0 {
+		if length > 0 {
 			extra["Range"] = fmt.Sprintf("bytes=%d-%d", offset, offset+length-1)
 		} else {
 			extra["Range"] = fmt.Sprintf("bytes=%d-", offset)
@@ -394,19 +411,41 @@ func (b *s3Backend) OpenRange(ctx context.Context, filePath string, offset, leng
 	if err != nil {
 		return nil, 0, fmt.Errorf("S3 读取对象失败: %w", err)
 	}
+	if resp.StatusCode == http.StatusRequestedRangeNotSatisfiable && offset == 0 {
+		cr := strings.TrimSpace(resp.Header.Get("Content-Range"))
+		_ = resp.Body.Close()
+		if strings.HasSuffix(cr, "/0") {
+			return io.NopCloser(strings.NewReader("")), 0, nil
+		}
+		if st, sErr := b.Stat(ctx, filePath); sErr == nil && !st.IsDir && st.Size == 0 {
+			return io.NopCloser(strings.NewReader("")), 0, nil
+		}
+		return nil, 0, fmt.Errorf("S3 GET 返回 HTTP %d", resp.StatusCode)
+	}
 	if resp.StatusCode < 200 || resp.StatusCode >= 300 {
 		_ = resp.Body.Close()
 		return nil, 0, fmt.Errorf("S3 GET 返回 HTTP %d", resp.StatusCode)
 	}
 	totalSize := resp.ContentLength
+	body := resp.Body
 	if cr := resp.Header.Get("Content-Range"); cr != "" {
 		if slash := strings.LastIndexByte(cr, '/'); slash != -1 {
 			if tot, pErr := strconv.ParseInt(strings.TrimSpace(cr[slash+1:]), 10, 64); pErr == nil {
 				totalSize = tot
 			}
 		}
+	} else if resp.StatusCode == http.StatusOK {
+		if offset > 0 {
+			if _, err := io.CopyN(io.Discard, body, offset); err != nil {
+				_ = body.Close()
+				return nil, 0, err
+			}
+		}
+		if length > 0 {
+			body = &limitedReadCloser{r: io.LimitReader(body, length), c: body}
+		}
 	}
-	return resp.Body, totalSize, nil
+	return body, totalSize, nil
 }
 
 func (b *s3Backend) Put(ctx context.Context, filePath string, r io.Reader, size int64) error {
@@ -482,27 +521,45 @@ func (b *s3Backend) Delete(ctx context.Context, targetPath string, isDir bool) e
 	if prefix != "" && !strings.HasSuffix(prefix, "/") {
 		prefix += "/"
 	}
-	// Recursively delete all objects under prefix
-	q := url.Values{}
-	q.Set("list-type", "2")
-	q.Set("prefix", prefix)
-	req, err := b.signedRequest(ctx, http.MethodGet, "", q, nil, 0, nil)
-	if err != nil {
-		return err
-	}
-	resp, err := b.client.Do(req)
-	if err != nil {
-		return err
-	}
-	raw, _ := io.ReadAll(io.LimitReader(resp.Body, 16*1024*1024))
-	_ = resp.Body.Close()
-	var res s3ListBucketResult
-	if err := xml.Unmarshal(raw, &res); err == nil {
+	// Recursively paginate and delete all objects under prefix.
+	continuation := ""
+	for {
+		q := url.Values{}
+		q.Set("list-type", "2")
+		q.Set("prefix", prefix)
+		if continuation != "" {
+			q.Set("continuation-token", continuation)
+		}
+		req, err := b.signedRequest(ctx, http.MethodGet, "", q, nil, 0, nil)
+		if err != nil {
+			return err
+		}
+		resp, err := b.client.Do(req)
+		if err != nil {
+			return err
+		}
+		raw, rErr := io.ReadAll(io.LimitReader(resp.Body, 16*1024*1024))
+		status := resp.StatusCode
+		_ = resp.Body.Close()
+		if rErr != nil {
+			return rErr
+		}
+		if status < 200 || status >= 300 {
+			return fmt.Errorf("S3 列出待删除对象失败: HTTP %d", status)
+		}
+		var res s3ListBucketResult
+		if err := xml.Unmarshal(raw, &res); err != nil {
+			return fmt.Errorf("解析 S3 删除列表失败: %w", err)
+		}
 		for _, obj := range res.Contents {
 			if dErr := b.deleteKey(ctx, obj.Key); dErr != nil {
 				return dErr
 			}
 		}
+		if !res.IsTruncated || res.NextContinuationToken == "" {
+			break
+		}
+		continuation = res.NextContinuationToken
 	}
 	if prefix != "" {
 		_ = b.deleteKey(ctx, prefix)

@@ -6,6 +6,7 @@ import (
 	"fmt"
 	"io"
 	"net"
+	"os"
 	"path"
 	"strconv"
 	"strings"
@@ -63,7 +64,7 @@ func (b *smbBackend) ensureSessionLocked(ctx context.Context) error {
 			Domain:   strings.TrimSpace(b.cfg.Domain),
 		},
 	}
-	sess, err := d.Dial(conn)
+	sess, err := d.DialContext(ctx, conn)
 	if err != nil {
 		_ = conn.Close()
 		return fmt.Errorf("SMB NTLM 认证失败: %w", err)
@@ -214,9 +215,11 @@ func (b *smbBackend) List(ctx context.Context, dirPath string) ([]FileEntry, err
 	if smbDir == "" {
 		smbDir = "."
 	}
-	infos, err := share.ReadDir(smbDir)
+	infos, err := share.WithContext(ctx).ReadDir(smbDir)
 	if err != nil {
-		b.closeLocked()
+		if !os.IsNotExist(err) {
+			b.closeLocked()
+		}
 		return nil, fmt.Errorf("读取 SMB 目录失败: %w", err)
 	}
 

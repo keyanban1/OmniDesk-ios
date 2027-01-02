@@ -179,11 +179,24 @@ final class VaultPhotoSyncManager: ObservableObject {
     }
 
     @Published var config: VaultPhotoSyncConfig {
-        didSet { persistConfig() }
+        didSet {
+            persistConfig()
+            if config.targetLedgerKey != oldValue.targetLedgerKey && !phase.isRunning {
+                failedItems.removeAll()
+                recentEvents.removeAll()
+                if case .completed = phase { phase = .idle }
+                if case .failed = phase { phase = .idle }
+            }
+            if config.wifiOnly && hasResolvedNetworkPath && !isOnWiFi && phase.isRunning {
+                pauseSync(reason: "已开启仅 Wi-Fi 同步，当前非 Wi-Fi 已暂停")
+            }
+        }
     }
     @Published private(set) var authorizationStatus: PHAuthorizationStatus = PHPhotoLibrary.authorizationStatus(for: .readWrite)
-    @Published private(set) var isOnWiFi: Bool = true
+    @Published private(set) var isOnWiFi: Bool = false
     @Published private(set) var isNetworkAvailable: Bool = true
+    private var hasResolvedNetworkPath: Bool = false
+    private var pendingAutoSyncAfterPathCheck: Bool = false
 
     // Live sync state
     @Published private(set) var phase: VaultPhotoSyncPhase = .idle
@@ -209,9 +222,11 @@ final class VaultPhotoSyncManager: ObservableObject {
     /// Per-target incremental ledger: [targetLedgerKey: [itemKey: VaultPhotoSyncedRecord]]
     private var ledger: [String: [String: VaultPhotoSyncedRecord]] = [:]
     private var syncTask: Task<Void, Never>? = nil
+    private var activeRunId: UUID? = nil
     private var lastAutoTriggerAt: Date = .distantPast
     private let pathMonitor = NWPathMonitor()
     private let monitorQueue = DispatchQueue(label: "omnidesk.vault.photosync.net", qos: .utility)
+    private let ledgerQueue = DispatchQueue(label: "omnidesk.vault.photosync.ledger", qos: .utility)
 
     private init() {
         let ud = UserDefaults.standard
@@ -272,10 +287,15 @@ final class VaultPhotoSyncManager: ObservableObject {
             let available = path.status == .satisfied
             Task { @MainActor [weak self] in
                 guard let self else { return }
+                let firstResolution = !self.hasResolvedNetworkPath
+                self.hasResolvedNetworkPath = true
                 self.isOnWiFi = wifi
                 self.isNetworkAvailable = available
                 if self.phase.isRunning && self.config.wifiOnly && !wifi {
                     self.pauseSync(reason: "已离开 Wi-Fi，自动暂停同步")
+                } else if firstResolution && self.pendingAutoSyncAfterPathCheck {
+                    self.pendingAutoSyncAfterPathCheck = false
+                    self.triggerAutoSyncIfNeeded()
                 }
             }
         }
@@ -363,7 +383,13 @@ final class VaultPhotoSyncManager: ObservableObject {
         guard targetMount != nil else { return }
         refreshAuthorizationStatus()
         guard authorizationStatus == .authorized || authorizationStatus == .limited else { return }
-        if config.wifiOnly && !isOnWiFi { return }
+        if config.wifiOnly {
+            if !hasResolvedNetworkPath {
+                pendingAutoSyncAfterPathCheck = true
+                return
+            }
+            guard isOnWiFi else { return }
+        }
         guard Date().timeIntervalSince(lastAutoTriggerAt) >= 60 else { return }
 
         lastAutoTriggerAt = Date()
@@ -376,18 +402,21 @@ final class VaultPhotoSyncManager: ObservableObject {
             phase = .failed("请先选择一个目标存储源或 Crypt 加密盘")
             return
         }
-        if config.wifiOnly && !isOnWiFi {
+        if config.wifiOnly && hasResolvedNetworkPath && !isOnWiFi {
             phase = .paused("当前非 Wi-Fi 网络（已开启仅 Wi-Fi 同步）")
             return
         }
 
         let snapshotConfig = config
         let retryFilter: Set<String>? = retryOnlyFailures ? Set(failedItems.map { $0.id }) : nil
+        let runId = UUID()
+        activeRunId = runId
 
         syncTask?.cancel()
         syncTask = Task { @MainActor [weak self] in
             guard let self else { return }
             await self.runSyncPipeline(
+                runId: runId,
                 mount: mount,
                 cfg: snapshotConfig,
                 retryFilter: retryFilter,
@@ -398,6 +427,7 @@ final class VaultPhotoSyncManager: ObservableObject {
 
     func pauseSync(reason: String = "已手动暂停") {
         guard phase.isRunning || syncTask != nil else { return }
+        activeRunId = nil
         syncTask?.cancel()
         syncTask = nil
         phase = .paused(reason)
@@ -409,25 +439,31 @@ final class VaultPhotoSyncManager: ObservableObject {
     // MARK: - Core Sync Pipeline
 
     private func runSyncPipeline(
+        runId: UUID,
         mount: VaultMountItem,
         cfg: VaultPhotoSyncConfig,
         retryFilter: Set<String>?,
         isAutoTrigger: Bool
     ) async {
         defer {
-            BackgroundKeepAliveManager.shared.updateTransferActivity(photoSyncCount: 0)
-            saveLedgerToDisk()
-            syncTask = nil
+            Self.cleanupStageDirectory(runId: runId)
+            if self.activeRunId == runId {
+                self.activeRunId = nil
+                self.syncTask = nil
+                BackgroundKeepAliveManager.shared.updateTransferActivity(photoSyncCount: 0)
+                self.saveLedgerToDisk()
+            }
         }
 
         // 1. Verify / request Photo Library permission
         refreshAuthorizationStatus()
         if authorizationStatus != .authorized && authorizationStatus != .limited {
             if isAutoTrigger {
-                phase = .idle
+                if activeRunId == runId { phase = .idle }
                 return
             }
             let granted = await requestPhotoPermission()
+            guard activeRunId == runId else { return }
             guard granted else {
                 phase = .failed("未获得相册访问权限，请在系统设置中允许 OmniDesk 访问照片")
                 return
@@ -457,12 +493,12 @@ final class VaultPhotoSyncManager: ObservableObject {
             try BridgeClient.shared.ensureRunning()
             await VaultPilotStore.shared.syncMountsToGo()
         } catch {
+            guard activeRunId == runId else { return }
             phase = .failed("内置网络核心启动失败：\(error.localizedDescription)")
             return
         }
 
-        // Clean any orphaned temp stage directory from earlier crashed runs
-        Self.cleanupStageDirectory()
+        guard activeRunId == runId else { return }
 
         // 3. Scan Photo Library off MainActor
         let ledgerKey = cfg.targetLedgerKey
@@ -472,6 +508,7 @@ final class VaultPhotoSyncManager: ObservableObject {
             Self.scanPhotoLibrary(cfg: cfg, existingLedger: existingLedger, retryFilter: retryFilter)
         }.value
 
+        guard activeRunId == runId else { return }
         if Task.isCancelled {
             if case .paused = phase { return }
             phase = .paused("已暂停")
@@ -482,6 +519,12 @@ final class VaultPhotoSyncManager: ObservableObject {
         skippedAlreadySyncedCount = scanResult.alreadySyncedCount
         let candidates = scanResult.candidates
         totalPendingCount = candidates.count
+
+        // Prune retry failures whose assets were deleted from Photos since last attempt.
+        if retryFilter != nil {
+            let foundIds = Set(candidates.map(\.ledgerItemKey))
+            failedItems.removeAll { !foundIds.contains($0.id) }
+        }
 
         if candidates.isEmpty {
             let now = Date()
@@ -496,18 +539,21 @@ final class VaultPhotoSyncManager: ObservableObject {
         AppLogger.shared.info("photosync", "Starting photo sync to \(mount.name)\(cfg.normalizedRootPath): pending=\(candidates.count), alreadySynced=\(skippedAlreadySyncedCount)")
 
         var ensuredDirs = Set<String>()
-        var remoteDirCache: [String: [String: Int64]] = [:]
+        // Per remoteDir: lowercased filename -> (actualName, size)
+        var remoteDirCache: [String: [String: (name: String, size: Int64)]] = [:]
         var unsavedLedgerMutations = 0
+        var consecutiveFailures = 0
         let rootPath = cfg.normalizedRootPath
 
         // 4. Process candidates sequentially (zero-RAM disk stage -> upload -> delete temp)
         for item in candidates {
+            guard activeRunId == runId else { return }
             if Task.isCancelled {
                 if case .paused = phase { return }
                 phase = .paused("已暂停")
                 return
             }
-            if cfg.wifiOnly && !isOnWiFi {
+            if cfg.wifiOnly && hasResolvedNetworkPath && !isOnWiFi {
                 phase = .paused("已离开 Wi-Fi，自动暂停同步")
                 return
             }
@@ -530,34 +576,38 @@ final class VaultPhotoSyncManager: ObservableObject {
                     ensuredDirs.insert(remoteDir)
                 }
 
-                // Populate remote directory listing cache once per directory for dedup & conflict check
+                // Populate remote directory listing cache once per directory; propagate error instead of caching empty map!
                 if remoteDirCache[remoteDir] == nil {
-                    let listing = (try? await listRemoteFiles(mountId: mount.id, path: remoteDir)) ?? [:]
-                    remoteDirCache[remoteDir] = listing
+                    let listing = try await listRemoteFiles(mountId: mount.id, path: remoteDir)
+                    var lowerMap: [String: (name: String, size: Int64)] = [:]
+                    for (name, sz) in listing {
+                        lowerMap[name.lowercased()] = (name, sz)
+                    }
+                    remoteDirCache[remoteDir] = lowerMap
                 }
 
                 var dirMap = remoteDirCache[remoteDir] ?? [:]
 
-                // Fast-path remote dedup BEFORE PhotoKit export if expected size already matches
+                // Fast-path remote dedup BEFORE PhotoKit export (checks both preferred name and hashed collision name)
                 if cfg.skipRemoteExisting,
                    item.expectedSize > 0,
-                   let remoteSize = dirMap[item.preferredFilename],
-                   remoteSize == item.expectedSize {
-                    let fullPath = Self.joinRemotePath(dir: remoteDir, name: item.preferredFilename)
+                   let match = Self.findRemoteSizeMatch(preferred: item.preferredFilename, assetId: item.assetLocalIdentifier, expectedSize: item.expectedSize, in: dirMap) {
+                    let fullPath = Self.joinRemotePath(dir: remoteDir, name: match.name)
                     recordLedger(
                         targetKey: ledgerKey,
                         itemKey: item.ledgerItemKey,
                         record: VaultPhotoSyncedRecord(
                             remotePath: fullPath,
-                            sizeBytes: remoteSize,
+                            sizeBytes: match.size,
                             modTimestamp: item.modTimestamp,
                             syncedAt: Date()
                         )
                     )
                     skippedRemoteCount += 1
                     processedCount += 1
+                    consecutiveFailures = 0
                     failedItems.removeAll { $0.id == item.ledgerItemKey }
-                    appendEvent(filename: item.preferredFilename, remotePath: fullPath, outcome: .skippedRemote, detail: "远端已存在同名同大小文件")
+                    appendEvent(filename: match.name, remotePath: fullPath, outcome: .skippedRemote, detail: "远端已存在同名同大小文件")
                     unsavedLedgerMutations += 1
                     if unsavedLedgerMutations >= 10 {
                         saveLedgerToDisk()
@@ -566,13 +616,14 @@ final class VaultPhotoSyncManager: ObservableObject {
                     continue
                 }
 
-                // Export asset resource directly to temp file (zero RAM spike, no iCloud download)
+                // Export asset resource directly to per-run temp file (zero RAM spike, cancellable, no iCloud download)
                 let stagedURL: URL
                 do {
-                    stagedURL = try await Self.exportCandidateToTempFile(item)
+                    stagedURL = try await Self.exportCandidateToTempFile(item, runId: runId)
                 } catch VaultPhotoExportError.icloudOnly {
                     skippedCloudCount += 1
                     processedCount += 1
+                    failedItems.removeAll { $0.id == item.ledgerItemKey }
                     appendEvent(filename: item.preferredFilename, remotePath: remoteDir, outcome: .skippedCloud, detail: "仅存于 iCloud，已跳过")
                     continue
                 }
@@ -581,14 +632,15 @@ final class VaultPhotoSyncManager: ObservableObject {
                     try? FileManager.default.removeItem(at: stagedURL)
                 }
 
+                guard activeRunId == runId else { return }
+
                 let actualSize = (try? FileManager.default.attributesOfItem(atPath: stagedURL.path)[.size] as? Int64) ?? 0
                 currentFileTotalBytes = actualSize
 
-                // Second-chance exact size dedup after export (in case KVC fileSize wasn't available)
+                // Second-chance exact size dedup after export
                 if cfg.skipRemoteExisting,
-                   let remoteSize = dirMap[item.preferredFilename],
-                   remoteSize == actualSize {
-                    let fullPath = Self.joinRemotePath(dir: remoteDir, name: item.preferredFilename)
+                   let match = Self.findRemoteSizeMatch(preferred: item.preferredFilename, assetId: item.assetLocalIdentifier, expectedSize: actualSize, in: dirMap) {
+                    let fullPath = Self.joinRemotePath(dir: remoteDir, name: match.name)
                     recordLedger(
                         targetKey: ledgerKey,
                         itemKey: item.ledgerItemKey,
@@ -601,8 +653,9 @@ final class VaultPhotoSyncManager: ObservableObject {
                     )
                     skippedRemoteCount += 1
                     processedCount += 1
+                    consecutiveFailures = 0
                     failedItems.removeAll { $0.id == item.ledgerItemKey }
-                    appendEvent(filename: item.preferredFilename, remotePath: fullPath, outcome: .skippedRemote, detail: "远端已存在同名同大小文件")
+                    appendEvent(filename: match.name, remotePath: fullPath, outcome: .skippedRemote, detail: "远端已存在同名同大小文件")
                     unsavedLedgerMutations += 1
                     if unsavedLedgerMutations >= 10 {
                         saveLedgerToDisk()
@@ -611,10 +664,10 @@ final class VaultPhotoSyncManager: ObservableObject {
                     continue
                 }
 
-                // Resolve collision if another distinct photo shares the exact same filename in this folder
+                // Case-insensitive collision resolution so edited lowercase .mov never overwrites uppercase .MOV
                 let finalFilename = Self.resolveNonCollidingFilename(
                     preferred: item.preferredFilename,
-                    existingNames: Set(dirMap.keys),
+                    existingLowerNames: Set(dirMap.keys),
                     assetId: item.assetLocalIdentifier
                 )
                 let finalRemotePath = Self.joinRemotePath(dir: remoteDir, name: finalFilename)
@@ -623,14 +676,17 @@ final class VaultPhotoSyncManager: ObservableObject {
 
                 // Stream upload temp file directly to Go /_bridge/vault/upload
                 try await uploadStagedFile(
+                    runId: runId,
                     localFileURL: stagedURL,
                     fileSize: actualSize,
                     mountId: mount.id,
                     remotePath: finalRemotePath
                 )
 
+                guard activeRunId == runId else { return }
+
                 // Record success in remote cache + incremental ledger
-                dirMap[finalFilename] = actualSize
+                dirMap[finalFilename.lowercased()] = (finalFilename, actualSize)
                 remoteDirCache[remoteDir] = dirMap
 
                 recordLedger(
@@ -646,6 +702,7 @@ final class VaultPhotoSyncManager: ObservableObject {
                 uploadedCount += 1
                 sessionUploadedBytes += actualSize
                 processedCount += 1
+                consecutiveFailures = 0
                 failedItems.removeAll { $0.id == item.ledgerItemKey }
                 appendEvent(
                     filename: finalFilename,
@@ -659,6 +716,7 @@ final class VaultPhotoSyncManager: ObservableObject {
                     unsavedLedgerMutations = 0
                 }
             } catch {
+                guard activeRunId == runId else { return }
                 if Task.isCancelled || VaultPilotStore.isCancellationError(error) {
                     if case .paused = phase { return }
                     phase = .paused("已暂停")
@@ -677,6 +735,7 @@ final class VaultPhotoSyncManager: ObservableObject {
                 failedItems.removeAll { $0.id == fail.id }
                 failedItems.insert(fail, at: 0)
                 processedCount += 1
+                consecutiveFailures += 1
                 appendEvent(
                     filename: item.preferredFilename,
                     remotePath: Self.joinRemotePath(dir: remoteDir, name: item.preferredFilename),
@@ -684,8 +743,22 @@ final class VaultPhotoSyncManager: ObservableObject {
                     detail: errMsg
                 )
                 AppLogger.shared.warn("photosync", "Upload failed for \(item.preferredFilename): \(errMsg)")
+
+                if consecutiveFailures >= 5 {
+                    saveLedgerToDisk()
+                    resetActiveFileStats()
+                    phase = .paused("连续 5 次传输失败（网络或服务端异常），已自动暂停")
+                    BackgroundKeepAliveManager.shared.notifyTransferCompleted(
+                        title: "相册同步已暂停",
+                        body: "\(mount.name)：连续失败 5 项，请检查网络或存储源后重试",
+                        isError: true
+                    )
+                    return
+                }
             }
         }
+
+        guard activeRunId == runId else { return }
 
         // 5. Finalize & notify if completed in background
         saveLedgerToDisk()
@@ -781,7 +854,14 @@ final class VaultPhotoSyncManager: ObservableObject {
         return map
     }
 
+    private static let strictQueryValueAllowed: CharacterSet = {
+        var cs = CharacterSet.alphanumerics
+        cs.insert(charactersIn: "-._~")
+        return cs
+    }()
+
     private func uploadStagedFile(
+        runId: UUID,
         localFileURL: URL,
         fileSize: Int64,
         mountId: String,
@@ -791,12 +871,10 @@ final class VaultPhotoSyncManager: ObservableObject {
         let base = BridgeClient.shared.baseURLString
         let token = BridgeClient.shared.currentToken
 
+        let encMount = mountId.addingPercentEncoding(withAllowedCharacters: Self.strictQueryValueAllowed) ?? mountId
+        let encPath = remotePath.addingPercentEncoding(withAllowedCharacters: Self.strictQueryValueAllowed) ?? remotePath
         var comps = URLComponents(string: "\(base)/_bridge/vault/upload")
-        comps?.queryItems = [
-            URLQueryItem(name: "mountId", value: mountId),
-            URLQueryItem(name: "path", value: remotePath),
-            URLQueryItem(name: "size", value: String(fileSize))
-        ]
+        comps?.percentEncodedQuery = "mountId=\(encMount)&path=\(encPath)&size=\(fileSize)"
         guard let url = comps?.url else {
             throw URLError(.badURL)
         }
@@ -815,7 +893,7 @@ final class VaultPhotoSyncManager: ObservableObject {
 
         let progressDelegate = PhotoSyncUploadProgressDelegate { [weak self] sent, total, speed in
             Task { @MainActor [weak self] in
-                guard let self else { return }
+                guard let self, self.activeRunId == runId else { return }
                 self.currentFileSentBytes = sent
                 if total > 0 {
                     self.currentFileTotalBytes = total
@@ -885,8 +963,14 @@ final class VaultPhotoSyncManager: ObservableObject {
                 return
             }
 
-            let creationDate = asset.creationDate ?? asset.modificationDate ?? Date()
-            let modTs = floor((asset.modificationDate ?? creationDate).timeIntervalSince1970)
+            let rawDate = asset.creationDate ?? asset.modificationDate
+            let creationDate = rawDate ?? Date(timeIntervalSince1970: 0)
+            let modTs: TimeInterval = {
+                if let d = asset.modificationDate ?? asset.creationDate {
+                    return floor(d.timeIntervalSince1970)
+                }
+                return 0
+            }()
             let resources = PHAssetResource.assetResources(for: asset)
             guard !resources.isEmpty else { return }
 
@@ -911,7 +995,7 @@ final class VaultPhotoSyncManager: ObservableObject {
                     alreadySynced += 1
                 } else {
                     let name = resolvePreferredFilename(primary, allResources: resources, asset: asset, creationDate: creationDate)
-                    let size = (primary.value(forKey: "fileSize") as? Int64) ?? 0
+                    let size = (primary.value(forKey: "fileSize") as? NSNumber)?.int64Value ?? 0
                     pending.append(VaultPhotoSyncCandidate(
                         ledgerItemKey: itemKey,
                         assetLocalIdentifier: asset.localIdentifier,
@@ -948,7 +1032,7 @@ final class VaultPhotoSyncManager: ObservableObject {
                     alreadySynced += 1
                 } else {
                     let name = resolvePreferredFilename(liveVideo, allResources: resources, asset: asset, creationDate: creationDate)
-                    let size = (liveVideo.value(forKey: "fileSize") as? Int64) ?? 0
+                    let size = (liveVideo.value(forKey: "fileSize") as? NSNumber)?.int64Value ?? 0
                     pending.append(VaultPhotoSyncCandidate(
                         ledgerItemKey: itemKey,
                         assetLocalIdentifier: asset.localIdentifier,
@@ -1022,19 +1106,28 @@ final class VaultPhotoSyncManager: ObservableObject {
            let ext = utType.preferredFilenameExtension, !ext.isEmpty {
             return ext.lowercased()
         }
-        return fallbackMediaType == .video ? "mov" : "jpg"
+        switch resource.type {
+        case .video, .fullSizeVideo, .pairedVideo, .fullSizePairedVideo:
+            return "mov"
+        default:
+            return fallbackMediaType == .video ? "mov" : "jpg"
+        }
     }
 
     private nonisolated static func sanitizeFilename(_ raw: String) -> String {
         let cleaned = raw
             .replacingOccurrences(of: "/", with: "_")
             .replacingOccurrences(of: "\\", with: "_")
+            .replacingOccurrences(of: ":", with: "_")
             .replacingOccurrences(of: "\0", with: "")
             .trimmingCharacters(in: .whitespacesAndNewlines)
+        if cleaned == "." || cleaned == ".." {
+            return ""
+        }
         return cleaned
     }
 
-    private nonisolated static func exportCandidateToTempFile(_ candidate: VaultPhotoSyncCandidate) async throws -> URL {
+    private nonisolated static func exportCandidateToTempFile(_ candidate: VaultPhotoSyncCandidate, runId: UUID) async throws -> URL {
         let fetched = PHAsset.fetchAssets(withLocalIdentifiers: [candidate.assetLocalIdentifier], options: nil)
         guard let asset = fetched.firstObject else {
             throw VaultPhotoExportError.resourceUnavailable
@@ -1049,29 +1142,54 @@ final class VaultPhotoSyncManager: ObservableObject {
 
         let stageDir = FileManager.default.temporaryDirectory
             .appendingPathComponent("VaultPhotoSyncStage", isDirectory: true)
+            .appendingPathComponent(runId.uuidString, isDirectory: true)
         try FileManager.default.createDirectory(at: stageDir, withIntermediateDirectories: true)
         let destURL = stageDir.appendingPathComponent("\(UUID().uuidString.prefix(8))_\(candidate.preferredFilename)")
         if FileManager.default.fileExists(atPath: destURL.path) {
             try? FileManager.default.removeItem(at: destURL)
         }
+        guard FileManager.default.createFile(atPath: destURL.path, contents: nil) else {
+            throw VaultPhotoExportError.exportFailed("无法创建临时导出文件")
+        }
+        let handle = try FileHandle(forWritingTo: destURL)
 
         let opts = PHAssetResourceRequestOptions()
         // Never download iCloud-only assets over network per user preference.
         opts.isNetworkAccessAllowed = false
 
-        return try await withCheckedThrowingContinuation { cont in
-            PHAssetResourceManager.default().writeData(for: res, toFile: destURL, options: opts) { error in
-                if let error {
-                    try? FileManager.default.removeItem(at: destURL)
-                    if Self.isCloudUnavailableError(error) {
-                        cont.resume(throwing: VaultPhotoExportError.icloudOnly)
-                    } else {
-                        cont.resume(throwing: VaultPhotoExportError.exportFailed(error.localizedDescription))
+        let requestBox = PhotoKitExportRequestBox(fileHandle: handle, destURL: destURL)
+
+        return try await withTaskCancellationHandler {
+            try await withCheckedThrowingContinuation { cont in
+                let reqId = PHAssetResourceManager.default().requestData(
+                    for: res,
+                    options: opts,
+                    dataReceivedHandler: { chunk in
+                        requestBox.write(chunk)
+                    },
+                    completionHandler: { error in
+                        let writeErr = requestBox.finishAndClose()
+                        if let error {
+                            try? FileManager.default.removeItem(at: destURL)
+                            if (error as NSError).code == PHPhotosError.userCancelled.rawValue || Task.isCancelled {
+                                cont.resume(throwing: CancellationError())
+                            } else if Self.isCloudUnavailableError(error) {
+                                cont.resume(throwing: VaultPhotoExportError.icloudOnly)
+                            } else {
+                                cont.resume(throwing: VaultPhotoExportError.exportFailed(error.localizedDescription))
+                            }
+                        } else if let writeErr {
+                            try? FileManager.default.removeItem(at: destURL)
+                            cont.resume(throwing: VaultPhotoExportError.exportFailed(writeErr.localizedDescription))
+                        } else {
+                            cont.resume(returning: destURL)
+                        }
                     }
-                } else {
-                    cont.resume(returning: destURL)
-                }
+                )
+                requestBox.setRequestID(reqId)
             }
+        } onCancel: {
+            requestBox.cancel()
         }
     }
 
@@ -1121,12 +1239,36 @@ final class VaultPhotoSyncManager: ObservableObject {
         return cleanDir == "/" ? "/\(name)" : "\(cleanDir)/\(name)"
     }
 
+    private nonisolated static func makeHashedCollisionName(preferred: String, assetId: String) -> String {
+        let ns = preferred as NSString
+        let ext = ns.pathExtension
+        let stem = ns.deletingPathExtension
+        let hash = shortHash(assetId)
+        return ext.isEmpty ? "\(stem)_\(hash)" : "\(stem)_\(hash).\(ext)"
+    }
+
+    private nonisolated static func findRemoteSizeMatch(
+        preferred: String,
+        assetId: String,
+        expectedSize: Int64,
+        in dirMap: [String: (name: String, size: Int64)]
+    ) -> (name: String, size: Int64)? {
+        if let entry = dirMap[preferred.lowercased()], entry.size == expectedSize {
+            return entry
+        }
+        let hashed = makeHashedCollisionName(preferred: preferred, assetId: assetId)
+        if let entry = dirMap[hashed.lowercased()], entry.size == expectedSize {
+            return entry
+        }
+        return nil
+    }
+
     private nonisolated static func resolveNonCollidingFilename(
         preferred: String,
-        existingNames: Set<String>,
+        existingLowerNames: Set<String>,
         assetId: String
     ) -> String {
-        if !existingNames.contains(preferred) {
+        if !existingLowerNames.contains(preferred.lowercased()) {
             return preferred
         }
         let ns = preferred as NSString
@@ -1134,16 +1276,17 @@ final class VaultPhotoSyncManager: ObservableObject {
         let stem = ns.deletingPathExtension
         let hash = shortHash(assetId)
         let firstTry = ext.isEmpty ? "\(stem)_\(hash)" : "\(stem)_\(hash).\(ext)"
-        if !existingNames.contains(firstTry) {
+        if !existingLowerNames.contains(firstTry.lowercased()) {
             return firstTry
         }
         for idx in 2...99 {
             let candidate = ext.isEmpty ? "\(stem)_\(hash)_\(idx)" : "\(stem)_\(hash)_\(idx).\(ext)"
-            if !existingNames.contains(candidate) {
+            if !existingLowerNames.contains(candidate.lowercased()) {
                 return candidate
             }
         }
-        return "\(stem)_\(UUID().uuidString.prefix(6)).\(ext)"
+        let randSuffix = UUID().uuidString.prefix(6)
+        return ext.isEmpty ? "\(stem)_\(randSuffix)" : "\(stem)_\(randSuffix).\(ext)"
     }
 
     private nonisolated static func shortHash(_ input: String) -> String {
@@ -1151,9 +1294,10 @@ final class VaultPhotoSyncManager: ObservableObject {
         return digest.prefix(2).map { String(format: "%02x", $0) }.joined()
     }
 
-    private nonisolated static func cleanupStageDirectory() {
+    private nonisolated static func cleanupStageDirectory(runId: UUID) {
         let dir = FileManager.default.temporaryDirectory
             .appendingPathComponent("VaultPhotoSyncStage", isDirectory: true)
+            .appendingPathComponent(runId.uuidString, isDirectory: true)
         if FileManager.default.fileExists(atPath: dir.path) {
             try? FileManager.default.removeItem(at: dir)
         }
@@ -1189,10 +1333,65 @@ final class VaultPhotoSyncManager: ObservableObject {
     private func saveLedgerToDisk() {
         let snapshot = ledger
         let url = Self.ledgerFileURL
-        DispatchQueue.global(qos: .utility).async {
+        ledgerQueue.async {
             if let data = try? JSONEncoder().encode(snapshot) {
                 try? data.write(to: url, options: .atomic)
             }
+        }
+    }
+}
+
+private final class PhotoKitExportRequestBox: @unchecked Sendable {
+    private let lock = NSLock()
+    private var fileHandle: FileHandle?
+    private let destURL: URL
+    private var requestID: PHAssetResourceDataRequestID = PHInvalidAssetResourceDataRequestID
+    private var cancelled = false
+    private var writeError: Error? = nil
+
+    init(fileHandle: FileHandle, destURL: URL) {
+        self.fileHandle = fileHandle
+        self.destURL = destURL
+    }
+
+    func setRequestID(_ id: PHAssetResourceDataRequestID) {
+        lock.lock()
+        requestID = id
+        let shouldCancel = cancelled
+        lock.unlock()
+        if shouldCancel && id != PHInvalidAssetResourceDataRequestID {
+            PHAssetResourceManager.default().cancelDataRequest(id)
+        }
+    }
+
+    func write(_ chunk: Data) {
+        lock.lock()
+        defer { lock.unlock() }
+        guard !cancelled, writeError == nil, let fh = fileHandle else { return }
+        do {
+            try fh.write(contentsOf: chunk)
+        } catch {
+            writeError = error
+        }
+    }
+
+    func finishAndClose() -> Error? {
+        lock.lock()
+        let fh = fileHandle
+        fileHandle = nil
+        let err = writeError
+        lock.unlock()
+        try? fh?.close()
+        return err
+    }
+
+    func cancel() {
+        lock.lock()
+        cancelled = true
+        let id = requestID
+        lock.unlock()
+        if id != PHInvalidAssetResourceDataRequestID {
+            PHAssetResourceManager.default().cancelDataRequest(id)
         }
     }
 }

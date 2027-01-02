@@ -52,6 +52,7 @@ struct VaultVideoPlayerSheet: View {
     @State private var errorMessage: String? = nil
     @State private var activeRemuxSessionId: String? = nil
     @State private var remuxDuration: Double = 0
+    @State private var remuxStartOffset: Double = 0
     @State private var playbackRate: Float = 1.0
     @State private var toastMsg: String? = nil
     @State private var progressTimer: Timer? = nil
@@ -274,6 +275,7 @@ struct VaultVideoPlayerSheet: View {
         } catch {}
 
         await store.syncMountsToGo()
+        guard !Task.isCancelled else { return }
         guard let rawStreamURL = store.streamURL(mountId: mount.id, remotePath: entry.path) else {
             isPreparing = false
             errorMessage = "Go 桥接服务未就绪"
@@ -282,24 +284,37 @@ struct VaultVideoPlayerSheet: View {
 
         let resumeAt = store.savedPosition(mountId: mount.id, remotePath: entry.path)
         var playURL = rawStreamURL
+        remuxStartOffset = 0
 
         if entry.needsLiveRemux {
             statusMessage = "正在通过 FFmpeg 实时无损转封装 (\(entry.fileExtension.uppercased()) → HLS)…"
             do {
+                let startOff = resumeAt > 5 ? resumeAt : 0
                 let ready = try await VaultRemuxManager.shared.startLiveHLS(
                     sourceStreamURL: rawStreamURL,
-                    startSeconds: resumeAt > 5 ? resumeAt : 0
+                    startSeconds: startOff
                 )
+                if Task.isCancelled {
+                    await VaultRemuxManager.shared.stopSession(ready.sessionId)
+                    return
+                }
                 activeRemuxSessionId = ready.sessionId
                 remuxDuration = ready.durationSeconds
+                remuxStartOffset = startOff
                 playURL = ready.playlistURL
             } catch {
+                if Task.isCancelled { return }
                 isPreparing = false
                 errorMessage = error.localizedDescription
                 return
             }
         } else {
             statusMessage = mount.isCrypt ? "正在解密并缓冲视频流…" : "正在加载视频流…"
+        }
+
+        guard !Task.isCancelled else {
+            await stopExistingRemux()
+            return
         }
 
         let item = AVPlayerItem(url: playURL)
@@ -328,7 +343,20 @@ struct VaultVideoPlayerSheet: View {
 
         if !entry.needsLiveRemux && resumeAt > 5 {
             await avPlayer.seek(to: CMTime(seconds: resumeAt, preferredTimescale: 600))
+            guard !Task.isCancelled else {
+                avPlayer.pause()
+                self.player = nil
+                return
+            }
             showToast("已从 \(formatTime(resumeAt)) 续播")
+        } else if entry.needsLiveRemux && remuxStartOffset > 5 {
+            showToast("已从 \(formatTime(remuxStartOffset)) 续播")
+        }
+        guard !Task.isCancelled else {
+            avPlayer.pause()
+            self.player = nil
+            await stopExistingRemux()
+            return
         }
         avPlayer.play()
         avPlayer.rate = playbackRate
@@ -346,9 +374,10 @@ struct VaultVideoPlayerSheet: View {
 
     private func saveCurrentProgress() {
         guard let player else { return }
-        let cur = player.currentTime().seconds
+        let rawCur = player.currentTime().seconds
+        let cur = rawCur.isFinite ? (rawCur + remuxStartOffset) : 0
         let itemDur = player.currentItem?.duration.seconds ?? 0
-        let total = (itemDur.isFinite && itemDur > 0) ? itemDur : remuxDuration
+        let total = (remuxDuration > 0) ? remuxDuration : ((itemDur.isFinite && itemDur > 0) ? itemDur : 0)
         if cur.isFinite && cur >= 3 {
             store.recordPlayback(mount: mount, entry: entry, position: cur, duration: total)
         }
@@ -537,7 +566,7 @@ struct VaultImageGallerySheet: View {
     }
 }
 
-final class VaultGalleryImageCache {
+final class VaultGalleryImageCache: @unchecked Sendable {
     static let shared = VaultGalleryImageCache()
 
     private let cache = NSCache<NSString, UIImage>()
@@ -689,7 +718,11 @@ struct VaultAudioPlayerSheet: View {
     @State private var currentSeconds: Double = 0
     @State private var durationSeconds: Double = 1
     @State private var speed: Float = 1.0
+    @State private var isDraggingSlider = false
+    @State private var audioErrorMsg: String? = nil
     @State private var timer: Timer? = nil
+    @State private var statusCancellable: AnyCancellable? = nil
+    @State private var endCancellable: AnyCancellable? = nil
 
     var body: some View {
         NavigationStack {
@@ -716,16 +749,24 @@ struct VaultAudioPlayerSheet: View {
                 }
                 .padding(.horizontal, 20)
 
+                if let err = audioErrorMsg {
+                    Text(err)
+                        .font(.caption)
+                        .foregroundStyle(Color.orange)
+                        .multilineTextAlignment(.center)
+                        .padding(.horizontal, 24)
+                }
+
                 VStack(spacing: 6) {
                     Slider(
-                        value: Binding(
-                            get: { currentSeconds },
-                            set: { newVal in
-                                currentSeconds = newVal
-                                player?.seek(to: CMTime(seconds: newVal, preferredTimescale: 600))
+                        value: $currentSeconds,
+                        in: 0...max(1, durationSeconds),
+                        onEditingChanged: { editing in
+                            isDraggingSlider = editing
+                            if !editing {
+                                player?.seek(to: CMTime(seconds: currentSeconds, preferredTimescale: 600))
                             }
-                        ),
-                        in: 0...max(1, durationSeconds)
+                        }
                     )
                     HStack {
                         Text(formatSec(currentSeconds))
@@ -785,26 +826,53 @@ struct VaultAudioPlayerSheet: View {
                     Button("关闭") { dismiss() }
                 }
             }
-            .onAppear { startAudio() }
+            .task { await startAudio() }
             .onDisappear {
                 timer?.invalidate()
+                timer = nil
+                statusCancellable?.cancel()
+                statusCancellable = nil
+                endCancellable?.cancel()
+                endCancellable = nil
                 player?.pause()
                 player = nil
             }
         }
     }
 
-    private func startAudio() {
+    private func startAudio() async {
+        audioErrorMsg = nil
         try? AVAudioSession.sharedInstance().setCategory(.playback, mode: .default)
         try? AVAudioSession.sharedInstance().setActive(true)
-        guard let url = store.streamURL(mountId: mount.id, remotePath: entry.path) else { return }
-        let p = AVPlayer(url: url)
+        await store.syncMountsToGo()
+        guard !Task.isCancelled else { return }
+        guard let url = store.streamURL(mountId: mount.id, remotePath: entry.path) else {
+            audioErrorMsg = "本地流媒体服务未就绪"
+            return
+        }
+        let item = AVPlayerItem(url: url)
+        let p = AVPlayer(playerItem: item)
         player = p
+
+        statusCancellable = item.publisher(for: \.status)
+            .receive(on: DispatchQueue.main)
+            .sink { status in
+                guard status == .failed else { return }
+                isPlaying = false
+                audioErrorMsg = item.error?.localizedDescription ?? "音频格式不受系统原生支持或流读取失败"
+            }
+        endCancellable = NotificationCenter.default.publisher(for: .AVPlayerItemDidPlayToEndTime, object: item)
+            .receive(on: DispatchQueue.main)
+            .sink { _ in
+                isPlaying = false
+            }
+
         p.play()
         isPlaying = true
+        timer?.invalidate()
         timer = Timer.scheduledTimer(withTimeInterval: 0.5, repeats: true) { _ in
             Task { @MainActor in
-                guard let player else { return }
+                guard let player, !isDraggingSlider else { return }
                 let cur = player.currentTime().seconds
                 if cur.isFinite { currentSeconds = cur }
                 if let dur = player.currentItem?.duration.seconds, dur.isFinite, dur > 0 {
@@ -848,6 +916,7 @@ struct VaultTextEditorSheet: View {
     @State private var isSaving = false
     @State private var isEditing = false
     @State private var errorMsg: String? = nil
+    @State private var saveErrorMsg: String? = nil
     @State private var statusMsg: String? = nil
 
     var body: some View {
@@ -863,6 +932,22 @@ struct VaultTextEditorSheet: View {
                     .padding(10)
                     .frame(maxWidth: .infinity, alignment: .leading)
                     .background(Color.orange.opacity(0.14))
+                }
+
+                if let saveErr = saveErrorMsg {
+                    HStack(spacing: 6) {
+                        Image(systemName: "exclamationmark.triangle.fill")
+                            .foregroundStyle(Color.red)
+                        Text(saveErr)
+                            .font(.caption2)
+                            .foregroundStyle(Color.red)
+                        Spacer()
+                        Button("关闭") { saveErrorMsg = nil }
+                            .font(.caption2.bold())
+                    }
+                    .padding(10)
+                    .frame(maxWidth: .infinity, alignment: .leading)
+                    .background(Color.red.opacity(0.12))
                 }
 
                 if let msg = statusMsg {
@@ -956,7 +1041,9 @@ struct VaultTextEditorSheet: View {
     private func loadText() async {
         isLoading = true
         errorMsg = nil
+        saveErrorMsg = nil
         defer { isLoading = false }
+        await store.syncMountsToGo()
         do {
             let res = try await store.readTextFile(mountId: mount.id, remotePath: entry.path)
             content = res.content
@@ -970,6 +1057,7 @@ struct VaultTextEditorSheet: View {
     private func saveText() async {
         isSaving = true
         statusMsg = nil
+        saveErrorMsg = nil
         defer { isSaving = false }
         do {
             try await store.writeTextFile(mountId: mount.id, remotePath: entry.path, content: content)
@@ -977,7 +1065,7 @@ struct VaultTextEditorSheet: View {
             isEditing = false
             statusMsg = mount.isCrypt ? "已实时加密并保存回远端" : "已保存回远端"
         } catch {
-            errorMsg = "保存失败：\(error.localizedDescription)"
+            saveErrorMsg = "保存失败（未丢失编辑内容）：\(error.localizedDescription)"
         }
     }
 }

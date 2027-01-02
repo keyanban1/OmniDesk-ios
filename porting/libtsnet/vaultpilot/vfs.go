@@ -174,7 +174,9 @@ func (cb *CryptBackend) List(ctx context.Context, dirPath string) ([]FileEntry, 
 		}
 		plainSize := entry.Size
 		if !entry.IsDir {
-			if ds, err := DecryptedSize(entry.Size); err == nil {
+			if entry.Size < 0 {
+				plainSize = -1
+			} else if ds, err := DecryptedSize(entry.Size); err == nil {
 				plainSize = ds
 			} else {
 				continue

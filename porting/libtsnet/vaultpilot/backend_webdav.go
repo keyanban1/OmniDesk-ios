@@ -227,7 +227,15 @@ func (b *webdavBackend) List(ctx context.Context, dirPath string) ([]FileEntry, 
 		if name == "" || name == "." || name == "/" {
 			continue
 		}
-		size, _ := strconv.ParseInt(strings.TrimSpace(prop.ContentLength), 10, 64)
+		rawLen := strings.TrimSpace(prop.ContentLength)
+		size := int64(-1)
+		if isDir {
+			size = 0
+		} else if rawLen != "" {
+			if parsed, pErr := strconv.ParseInt(rawLen, 10, 64); pErr == nil && parsed >= 0 {
+				size = parsed
+			}
+		}
 		mimeType := strings.TrimSpace(prop.ContentType)
 		if mimeType == "" || isDir {
 			mimeType = guessMimeType(name, isDir)
@@ -311,12 +319,18 @@ func (b *webdavBackend) Stat(ctx context.Context, filePath string) (FileEntry, e
 }
 
 func (b *webdavBackend) OpenRange(ctx context.Context, filePath string, offset, length int64) (io.ReadCloser, int64, error) {
+	if offset < 0 {
+		offset = 0
+	}
+	if length == 0 {
+		return io.NopCloser(strings.NewReader("")), 0, nil
+	}
 	req, err := b.newReq(ctx, http.MethodGet, b.resolveURL(filePath, false), nil)
 	if err != nil {
 		return nil, 0, err
 	}
-	if offset > 0 || length >= 0 {
-		if length >= 0 {
+	if offset > 0 || length > 0 {
+		if length > 0 {
 			req.Header.Set("Range", fmt.Sprintf("bytes=%d-%d", offset, offset+length-1))
 		} else {
 			req.Header.Set("Range", fmt.Sprintf("bytes=%d-", offset))
@@ -326,26 +340,42 @@ func (b *webdavBackend) OpenRange(ctx context.Context, filePath string, offset, 
 	if err != nil {
 		return nil, 0, fmt.Errorf("WebDAV 读取失败: %w", err)
 	}
+	if resp.StatusCode == http.StatusRequestedRangeNotSatisfiable && offset == 0 {
+		cr := strings.TrimSpace(resp.Header.Get("Content-Range"))
+		_ = resp.Body.Close()
+		if strings.HasSuffix(cr, "/0") {
+			return io.NopCloser(strings.NewReader("")), 0, nil
+		}
+		if st, sErr := b.Stat(ctx, filePath); sErr == nil && !st.IsDir && st.Size == 0 {
+			return io.NopCloser(strings.NewReader("")), 0, nil
+		}
+		return nil, 0, fmt.Errorf("WebDAV GET 返回 HTTP %d", resp.StatusCode)
+	}
 	if resp.StatusCode < 200 || resp.StatusCode >= 300 {
 		_ = resp.Body.Close()
 		return nil, 0, fmt.Errorf("WebDAV GET 返回 HTTP %d", resp.StatusCode)
 	}
 
 	totalSize := resp.ContentLength
+	body := resp.Body
 	if cr := resp.Header.Get("Content-Range"); cr != "" {
 		if slash := strings.LastIndexByte(cr, '/'); slash != -1 {
 			if tot, pErr := strconv.ParseInt(strings.TrimSpace(cr[slash+1:]), 10, 64); pErr == nil {
 				totalSize = tot
 			}
 		}
-	} else if offset > 0 && resp.StatusCode == http.StatusOK {
-		// Server ignored Range header; discard leading bytes cleanly.
-		if _, err := io.CopyN(io.Discard, resp.Body, offset); err != nil {
-			_ = resp.Body.Close()
-			return nil, 0, err
+	} else if resp.StatusCode == http.StatusOK {
+		if offset > 0 {
+			if _, err := io.CopyN(io.Discard, body, offset); err != nil {
+				_ = body.Close()
+				return nil, 0, err
+			}
+		}
+		if length > 0 {
+			body = &limitedReadCloser{r: io.LimitReader(body, length), c: body}
 		}
 	}
-	return resp.Body, totalSize, nil
+	return body, totalSize, nil
 }
 
 func (b *webdavBackend) Put(ctx context.Context, filePath string, r io.Reader, size int64) error {
