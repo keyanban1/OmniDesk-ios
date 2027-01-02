@@ -47,6 +47,10 @@ final class VaultPilotStore: ObservableObject {
     @Published var currentPath: String = "/"
     @Published var entries: [VaultFileEntry] = []
     @Published var isLoadingEntries: Bool = false
+    @Published private(set) var loadedDirectoryKey: String? = nil
+    @Published private(set) var lastLoadedAt: Date? = nil
+    @Published private(set) var loadingPhaseText: String = ""
+    @Published private(set) var loadingStartedAt: Date? = nil
     @Published var browserError: String? = nil
     @Published var isGridMode: Bool = false {
         didSet { UserDefaults.standard.set(isGridMode, forKey: Keys.isGridMode) }
@@ -164,6 +168,30 @@ final class VaultPilotStore: ObservableObject {
         return allMounts.first
     }
 
+    var currentDirectoryKey: String? {
+        guard let mount = activeMount else { return nil }
+        return "\(mount.id)::\(currentPath)"
+    }
+
+    /// True when the currently displayed `entries` have not yet been loaded for `(activeMount, currentPath)`.
+    var isAwaitingCurrentDirectory: Bool {
+        guard let key = currentDirectoryKey else { return false }
+        return loadedDirectoryKey != key
+    }
+
+    /// Resets transient directory list state cleanly (used when switching mounts/paths or locking Crypt).
+    private func resetDirectoryState(keepError: Bool = false) {
+        entries = []
+        loadedDirectoryKey = nil
+        lastLoadedAt = nil
+        isLoadingEntries = false
+        loadingPhaseText = ""
+        loadingStartedAt = nil
+        if !keepError {
+            browserError = nil
+        }
+    }
+
     // MARK: - Crypt Biometric Lock (Face ID / Touch ID + System Passcode)
 
     func isMountLocked(_ mount: VaultMountItem) -> Bool {
@@ -253,8 +281,7 @@ final class VaultPilotStore: ObservableObject {
             inFlightListTask?.cancel()
             inFlightListTask = nil
             inFlightListKey = nil
-            entries = []
-            browserError = nil
+            resetDirectoryState()
         }
         if hadUnlocked || (activeMount?.isCrypt == true && requireBiometricForCrypt) {
             VaultThumbnailCache.shared.clear()
@@ -363,8 +390,7 @@ final class VaultPilotStore: ObservableObject {
             inFlightListKey = nil
             activeMountId = allMounts.first?.id
             currentPath = "/"
-            entries = []
-            browserError = nil
+            resetDirectoryState()
         }
         VaultThumbnailCache.shared.clear()
         VaultGalleryImageCache.shared.clear()
@@ -400,8 +426,7 @@ final class VaultPilotStore: ObservableObject {
             inFlightListKey = nil
             activeMountId = allMounts.first?.id
             currentPath = "/"
-            entries = []
-            browserError = nil
+            resetDirectoryState()
         }
         VaultThumbnailCache.shared.clear()
         VaultGalleryImageCache.shared.clear()
@@ -681,23 +706,43 @@ final class VaultPilotStore: ObservableObject {
             let unlocked = await authenticateCryptMount(mount)
             guard unlocked else { return }
         }
+        inFlightListTask?.cancel()
+        inFlightListTask = nil
+        inFlightListKey = nil
+        let cleanInitialPath = Self.cleanVirtualPath(initialPath)
         activeMountId = mount.id
-        currentPath = initialPath
+        currentPath = cleanInitialPath
         entries = []
+        loadedDirectoryKey = nil
+        lastLoadedAt = nil
         browserError = nil
+        isLoadingEntries = true
+        loadingStartedAt = Date()
+        loadingPhaseText = mount.isCrypt ? "正在连接并解密存储源…" : "正在连接存储源…"
         selectedTab = .browser
-        await syncMountsToGo()
         await loadCurrentDirectory()
+    }
+
+    func cancelDirectoryLoad() {
+        guard isLoadingEntries || inFlightListTask != nil else { return }
+        inFlightListTask?.cancel()
+        inFlightListTask = nil
+        inFlightListKey = nil
+        isLoadingEntries = false
+        loadingPhaseText = ""
+        loadingStartedAt = nil
+        if entries.isEmpty && isAwaitingCurrentDirectory {
+            browserError = "已取消加载目录"
+        }
     }
 
     func loadCurrentDirectory() async {
         guard let mount = activeMount else {
-            entries = []
+            resetDirectoryState()
             return
         }
         if isMountLocked(mount) {
-            entries = []
-            browserError = nil
+            resetDirectoryState()
             return
         }
         let targetMountId = mount.id
@@ -728,21 +773,35 @@ final class VaultPilotStore: ObservableObject {
     private func performLoadDirectory(expectedMountId: String?, expectedPath: String) async {
         guard let mount = activeMount, mount.id == expectedMountId else { return }
         guard !isMountLocked(mount) else {
-            entries = []
-            browserError = nil
+            resetDirectoryState()
             return
         }
+        let isRefreshingSameDir = (loadedDirectoryKey == "\(mount.id)::\(expectedPath)") && !entries.isEmpty
+        var resolvedPath = expectedPath
         isLoadingEntries = true
+        if loadingStartedAt == nil {
+            loadingStartedAt = Date()
+        }
+        loadingPhaseText = isRefreshingSameDir
+            ? (mount.isCrypt ? "正在刷新并解密目录…" : "正在刷新当前目录…")
+            : "正在连接远程存储…"
         browserError = nil
         defer {
-            if activeMount?.id == expectedMountId && currentPath == expectedPath {
+            if activeMount?.id == expectedMountId && currentPath == resolvedPath {
                 isLoadingEntries = false
+                loadingPhaseText = ""
+                loadingStartedAt = nil
             }
         }
 
         do {
             try BridgeClient.shared.ensureRunning()
             await syncMountsToGo()
+            guard !Task.isCancelled, activeMount?.id == mount.id, currentPath == expectedPath else { return }
+            loadingPhaseText = isRefreshingSameDir
+                ? (mount.isCrypt ? "正在重新解密文件列表…" : "正在拉取最新文件列表…")
+                : (mount.isCrypt ? "正在读取并解密目录…" : "正在读取远程目录…")
+
             struct ListReq: Encodable {
                 let mountId: String
                 let path: String
@@ -755,8 +814,12 @@ final class VaultPilotStore: ObservableObject {
             )
             // Ignore stale response if user navigated elsewhere while request was in flight.
             guard activeMount?.id == mount.id && currentPath == expectedPath else { return }
-            currentPath = resp.path
+            let cleanRespPath = Self.cleanVirtualPath(resp.path)
+            resolvedPath = cleanRespPath
+            currentPath = cleanRespPath
             entries = resp.entries
+            loadedDirectoryKey = "\(mount.id)::\(cleanRespPath)"
+            lastLoadedAt = Date()
         } catch {
             if Self.isCancellationError(error) { return }
             guard activeMount?.id == mount.id && currentPath == expectedPath else { return }
@@ -765,15 +828,30 @@ final class VaultPilotStore: ObservableObject {
     }
 
     func navigateInto(_ dirPath: String) async {
-        currentPath = dirPath
+        let normalized = Self.cleanVirtualPath(dirPath)
+        if normalized == currentPath && loadedDirectoryKey == currentDirectoryKey && !isLoadingEntries {
+            await loadCurrentDirectory()
+            return
+        }
+        inFlightListTask?.cancel()
+        inFlightListTask = nil
+        inFlightListKey = nil
+        currentPath = normalized
+        entries = []
+        loadedDirectoryKey = nil
+        lastLoadedAt = nil
+        browserError = nil
+        isLoadingEntries = true
+        loadingStartedAt = Date()
+        loadingPhaseText = activeMount?.isCrypt == true ? "正在读取并解密目录…" : "正在读取远程目录…"
         await loadCurrentDirectory()
     }
 
     func navigateUp() async {
         guard currentPath != "/" else { return }
         let parent = (currentPath as NSString).deletingLastPathComponent
-        currentPath = parent.isEmpty ? "/" : parent
-        await loadCurrentDirectory()
+        let target = parent.isEmpty ? "/" : parent
+        await navigateInto(target)
     }
 
     private static let strictQueryValueAllowed: CharacterSet = {
@@ -1297,8 +1375,7 @@ final class VaultPilotStore: ObservableObject {
         if overwrite || activeMountId == nil || !allMounts.contains(where: { $0.id == activeMountId }) {
             activeMountId = allMounts.first?.id
             currentPath = "/"
-            entries = []
-            browserError = nil
+            resetDirectoryState()
         }
         testResults = [:]
 

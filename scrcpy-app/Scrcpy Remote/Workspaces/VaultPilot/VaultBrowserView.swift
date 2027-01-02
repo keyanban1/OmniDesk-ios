@@ -179,37 +179,271 @@ private struct VaultDownsampledThumbnailView: View {
     let fallbackColor: Color
 
     @State private var image: UIImage? = nil
+    @State private var isLoading: Bool = false
 
     var body: some View {
-        Group {
+        ZStack {
             if let image {
                 Image(uiImage: image)
                     .resizable()
                     .scaledToFill()
                     .frame(width: size, height: size)
                     .clipShape(RoundedRectangle(cornerRadius: 10, style: .continuous))
+                    .transition(.opacity)
             } else {
                 ZStack {
                     RoundedRectangle(cornerRadius: 10, style: .continuous)
-                        .fill(fallbackColor.opacity(0.16))
+                        .fill(fallbackColor.opacity(isLoading ? 0.12 : 0.16))
                         .frame(width: size, height: size)
                     Image(systemName: fallbackIcon)
                         .font(.system(size: size * 0.42, weight: .semibold))
-                        .foregroundStyle(fallbackColor)
+                        .foregroundStyle(fallbackColor.opacity(isLoading ? 0.45 : 1.0))
+                    if isLoading {
+                        ProgressView()
+                            .controlSize(.mini)
+                            .tint(fallbackColor)
+                    }
                 }
             }
         }
+        .animation(.easeInOut(duration: 0.18), value: image != nil)
         .task(id: cacheKey) {
             if let hit = VaultThumbnailCache.shared.cachedImage(for: cacheKey) {
                 image = hit
+                isLoading = false
                 return
             }
-            image = await VaultThumbnailCache.shared.loadThumbnail(
+            image = nil
+            isLoading = true
+            let loaded = await VaultThumbnailCache.shared.loadThumbnail(
                 url: url,
                 cacheKey: cacheKey,
                 maxPixelSize: max(160, size * 3)
             )
+            if !Task.isCancelled {
+                image = loaded
+                isLoading = false
+            }
         }
+    }
+}
+
+/// Animated indeterminate shimmer bar shown at the top of the directory browser while loading.
+private struct VaultIndeterminateProgressBar: View {
+    let tint: Color
+    @State private var sweep = false
+
+    var body: some View {
+        GeometryReader { geo in
+            let barWidth = max(48, geo.size.width * 0.36)
+            ZStack(alignment: .leading) {
+                tint.opacity(0.14)
+                Capsule()
+                    .fill(
+                        LinearGradient(
+                            colors: [tint.opacity(0.25), tint, tint.opacity(0.25)],
+                            startPoint: .leading,
+                            endPoint: .trailing
+                        )
+                    )
+                    .frame(width: barWidth)
+                    .offset(x: sweep ? geo.size.width : -barWidth)
+            }
+            .clipped()
+        }
+        .frame(height: 2.5)
+        .onAppear {
+            withAnimation(.linear(duration: 1.15).repeatForever(autoreverses: false)) {
+                sweep = true
+            }
+        }
+    }
+}
+
+/// Prominent live loading status strip below the breadcrumb bar (covers initial load, folder switch, and pull-to-refresh).
+private struct VaultDirectoryLoadingBanner: View {
+    let phaseText: String
+    let folderLabel: String
+    let tint: Color
+    let startedAt: Date?
+    let onCancel: () -> Void
+
+    var body: some View {
+        VStack(spacing: 0) {
+            VaultIndeterminateProgressBar(tint: tint)
+
+            HStack(spacing: 9) {
+                ProgressView()
+                    .controlSize(.small)
+                    .tint(tint)
+
+                VStack(alignment: .leading, spacing: 1) {
+                    HStack(spacing: 6) {
+                        Text(phaseText.isEmpty ? "正在加载目录…" : phaseText)
+                            .font(.caption.weight(.semibold))
+                            .foregroundStyle(.primary)
+                            .lineLimit(1)
+
+                        Text(folderLabel)
+                            .font(.caption2.weight(.medium))
+                            .foregroundStyle(tint)
+                            .padding(.horizontal, 6)
+                            .padding(.vertical, 1)
+                            .background(tint.opacity(0.13), in: Capsule())
+                            .lineLimit(1)
+                    }
+
+                    if let start = startedAt {
+                        TimelineView(.periodic(from: start, by: 1.0)) { context in
+                            let elapsed = max(0, Int(context.date.timeIntervalSince(start)))
+                            if elapsed >= 2 {
+                                Text(elapsed >= 8
+                                     ? "已等待 \(elapsed)s · 远程存储或 Tailscale 节点响应较慢…"
+                                     : "已用 \(elapsed)s")
+                                    .font(.caption2.monospacedDigit())
+                                    .foregroundStyle(.secondary)
+                                    .lineLimit(1)
+                            }
+                        }
+                    }
+                }
+
+                Spacer(minLength: 4)
+
+                Button("取消") {
+                    onCancel()
+                }
+                .font(.caption.weight(.semibold))
+                .foregroundStyle(.secondary)
+                .padding(.horizontal, 8)
+                .padding(.vertical, 4)
+                .background(AppTheme.cardElevated, in: Capsule())
+                .buttonStyle(.plain)
+            }
+            .padding(.horizontal, 14)
+            .padding(.vertical, 8)
+            .background(AppTheme.card.opacity(0.96))
+
+            Divider()
+        }
+    }
+}
+
+/// Shimmer placeholder skeleton matching either list rows or 3-column grid cells.
+private struct VaultBrowserSkeletonContent: View {
+    let isGridMode: Bool
+    let gridColumns: [GridItem]
+    @State private var pulse = false
+
+    private var fillColor: Color {
+        Color.primary.opacity(pulse ? 0.12 : 0.05)
+    }
+
+    var body: some View {
+        Group {
+            if isGridMode {
+                LazyVGrid(columns: gridColumns, spacing: 10) {
+                    ForEach(0..<9, id: \.self) { _ in
+                        VStack(spacing: 8) {
+                            RoundedRectangle(cornerRadius: 10, style: .continuous)
+                                .fill(fillColor)
+                                .frame(width: 68, height: 68)
+                            RoundedRectangle(cornerRadius: 4, style: .continuous)
+                                .fill(fillColor)
+                                .frame(width: 64, height: 10)
+                            RoundedRectangle(cornerRadius: 4, style: .continuous)
+                                .fill(fillColor)
+                                .frame(width: 40, height: 8)
+                        }
+                        .frame(maxWidth: .infinity)
+                        .padding(8)
+                        .background(AppTheme.card, in: RoundedRectangle(cornerRadius: 14, style: .continuous))
+                    }
+                }
+            } else {
+                ForEach(0..<7, id: \.self) { idx in
+                    HStack(spacing: 12) {
+                        RoundedRectangle(cornerRadius: 10, style: .continuous)
+                            .fill(fillColor)
+                            .frame(width: 42, height: 42)
+
+                        VStack(alignment: .leading, spacing: 7) {
+                            RoundedRectangle(cornerRadius: 4, style: .continuous)
+                                .fill(fillColor)
+                                .frame(width: idx.isMultiple(of: 2) ? 175 : 132, height: 12)
+                            RoundedRectangle(cornerRadius: 4, style: .continuous)
+                                .fill(fillColor)
+                                .frame(width: idx.isMultiple(of: 2) ? 84 : 108, height: 9)
+                        }
+
+                        Spacer()
+
+                        Circle()
+                            .fill(fillColor)
+                            .frame(width: 24, height: 24)
+                    }
+                    .pveCard(padding: 11, cornerRadius: 15)
+                }
+            }
+        }
+        .allowsHitTesting(false)
+        .onAppear {
+            withAnimation(.easeInOut(duration: 0.9).repeatForever(autoreverses: true)) {
+                pulse = true
+            }
+        }
+    }
+}
+
+/// Compact completion summary displayed at the bottom of a loaded directory.
+private struct VaultDirectorySummaryFooter: View {
+    let entries: [VaultFileEntry]
+    let totalCount: Int
+    let isFiltered: Bool
+    let lastLoadedAt: Date?
+
+    private static let timeFormatter: DateFormatter = {
+        let f = DateFormatter()
+        f.dateFormat = "HH:mm:ss"
+        return f
+    }()
+
+    var body: some View {
+        let dirCount = entries.filter(\.isDir).count
+        let fileCount = entries.count - dirCount
+        let totalBytes = entries.reduce(Int64(0)) { $0 + ($1.isDir ? 0 : $1.size) }
+
+        HStack(spacing: 6) {
+            Image(systemName: "checkmark.circle.fill")
+                .font(.caption2)
+                .foregroundStyle(.green)
+
+            Text(summaryText(dirCount: dirCount, fileCount: fileCount, totalBytes: totalBytes))
+                .font(.caption2)
+                .foregroundStyle(.secondary)
+                .lineLimit(2)
+        }
+        .frame(maxWidth: .infinity)
+        .padding(.vertical, 10)
+    }
+
+    private func summaryText(dirCount: Int, fileCount: Int, totalBytes: Int64) -> String {
+        var parts: [String] = []
+        if isFiltered {
+            parts.append("筛选显示 \(entries.count) / \(totalCount) 项")
+        } else {
+            parts.append("已加载完成")
+            if dirCount > 0 { parts.append("\(dirCount) 个文件夹") }
+            if fileCount > 0 { parts.append("\(fileCount) 个文件") }
+            if dirCount == 0 && fileCount == 0 { parts.append("0 项") }
+        }
+        if totalBytes > 0 {
+            parts.append(Formatters.bytes(totalBytes))
+        }
+        if let updated = lastLoadedAt {
+            parts.append("\(Self.timeFormatter.string(from: updated)) 更新")
+        }
+        return parts.joined(separator: " · ")
     }
 }
 
@@ -451,20 +685,29 @@ struct VaultBrowserView: View {
 
     @ViewBuilder
     private func mountBrowserBody(mount: VaultMountItem) -> some View {
+        let accentTint: Color = mount.isCrypt ? Color.purple : mount.protocolType.accentColor
+        let currentFolderLabel = breadcrumbSegments.last?.label ?? "根目录"
+        let isDirectoryLoading = store.isLoadingEntries || (store.isAwaitingCurrentDirectory && store.browserError == nil)
+
         VStack(spacing: 0) {
             mountAndBreadcrumbHeader(mount)
 
+            if !store.isMountLocked(mount) && isDirectoryLoading {
+                VaultDirectoryLoadingBanner(
+                    phaseText: store.loadingPhaseText.isEmpty
+                        ? (mount.isCrypt ? "正在读取并解密目录…" : "正在读取远程目录…")
+                        : store.loadingPhaseText,
+                    folderLabel: currentFolderLabel,
+                    tint: accentTint,
+                    startedAt: store.loadingStartedAt,
+                    onCancel: { store.cancelDirectoryLoad() }
+                )
+                .transition(.move(edge: .top).combined(with: .opacity))
+            }
+
             if store.isMountLocked(mount) {
                 lockedCryptView(mount)
-            } else if store.isLoadingEntries && store.entries.isEmpty {
-                VStack(spacing: 12) {
-                    ProgressView()
-                    Text(mount.isCrypt ? "正在解密目录列表…" : "正在加载目录…")
-                        .font(.caption)
-                        .foregroundStyle(.secondary)
-                }
-                .frame(maxWidth: .infinity, maxHeight: .infinity)
-            } else if let err = store.browserError {
+            } else if let err = store.browserError, store.entries.isEmpty {
                 VStack(spacing: 12) {
                     Image(systemName: "exclamationmark.triangle.fill")
                         .font(.title)
@@ -475,11 +718,20 @@ struct VaultBrowserView: View {
                         .font(.caption)
                         .foregroundStyle(.secondary)
                         .multilineTextAlignment(.center)
-                    Button("重试") {
-                        Task { await store.loadCurrentDirectory() }
+                    HStack(spacing: 10) {
+                        if store.currentPath != "/" {
+                            Button("返回上一级") {
+                                Task { await store.navigateUp() }
+                            }
+                            .buttonStyle(.bordered)
+                            .controlSize(.small)
+                        }
+                        Button("重试") {
+                            Task { await store.loadCurrentDirectory() }
+                        }
+                        .buttonStyle(.borderedProminent)
+                        .controlSize(.small)
                     }
-                    .buttonStyle(.borderedProminent)
-                    .controlSize(.small)
                 }
                 .padding(24)
                 .pveCard()
@@ -488,6 +740,24 @@ struct VaultBrowserView: View {
             } else {
                 ScrollView {
                     LazyVStack(spacing: 10) {
+                        if let err = store.browserError, !store.entries.isEmpty {
+                            HStack(spacing: 8) {
+                                Image(systemName: "exclamationmark.triangle.fill")
+                                    .foregroundStyle(.orange)
+                                Text("刷新失败：\(err)")
+                                    .font(.caption)
+                                    .foregroundStyle(.primary)
+                                    .lineLimit(2)
+                                Spacer()
+                                Button("重试") {
+                                    Task { await store.loadCurrentDirectory() }
+                                }
+                                .font(.caption.weight(.semibold))
+                            }
+                            .padding(10)
+                            .background(Color.orange.opacity(0.12), in: RoundedRectangle(cornerRadius: 12, style: .continuous))
+                        }
+
                         if store.currentPath != "/" {
                             Button {
                                 Task { await store.navigateUp() }
@@ -508,7 +778,12 @@ struct VaultBrowserView: View {
                             .buttonStyle(.plain)
                         }
 
-                        if filteredEntries.isEmpty {
+                        if isDirectoryLoading && store.entries.isEmpty {
+                            VaultBrowserSkeletonContent(
+                                isGridMode: store.isGridMode,
+                                gridColumns: gridColumns
+                            )
+                        } else if filteredEntries.isEmpty {
                             VStack(spacing: 10) {
                                 Image(systemName: "folder")
                                     .font(.system(size: 34))
@@ -526,10 +801,23 @@ struct VaultBrowserView: View {
                                     gridCell(entry: entry, mount: mount)
                                 }
                             }
+                            .opacity(store.isLoadingEntries ? 0.65 : 1.0)
+                            .animation(.easeInOut(duration: 0.18), value: store.isLoadingEntries)
                         } else {
                             ForEach(filteredEntries) { entry in
                                 listRow(entry: entry, mount: mount)
                             }
+                            .opacity(store.isLoadingEntries ? 0.65 : 1.0)
+                            .animation(.easeInOut(duration: 0.18), value: store.isLoadingEntries)
+                        }
+
+                        if !isDirectoryLoading && store.browserError == nil {
+                            VaultDirectorySummaryFooter(
+                                entries: filteredEntries,
+                                totalCount: store.entries.count,
+                                isFiltered: !searchText.trimmingCharacters(in: .whitespacesAndNewlines).isEmpty,
+                                lastLoadedAt: store.lastLoadedAt
+                            )
                         }
                     }
                     .padding(.horizontal, 14)
@@ -541,6 +829,7 @@ struct VaultBrowserView: View {
                 }
             }
         }
+        .animation(.easeInOut(duration: 0.2), value: isDirectoryLoading)
     }
 
     private var emptyMountPlaceholder: some View {
@@ -693,7 +982,7 @@ struct VaultBrowserView: View {
             if await store.authenticateCryptMount(mount) {
                 await store.loadCurrentDirectory()
             }
-        } else if store.entries.isEmpty && !store.isLoadingEntries {
+        } else if store.isAwaitingCurrentDirectory && !store.isLoadingEntries && store.browserError == nil {
             await store.loadCurrentDirectory()
         }
     }
@@ -836,8 +1125,32 @@ struct VaultBrowserView: View {
                     }
                 }
 
-                if store.isLoadingEntries {
-                    ProgressView().controlSize(.mini)
+                if !store.isMountLocked(mount) {
+                    if store.isLoadingEntries || (store.isAwaitingCurrentDirectory && store.browserError == nil) {
+                        HStack(spacing: 4) {
+                            ProgressView().controlSize(.mini)
+                            Text("加载中")
+                                .font(.caption2.weight(.semibold))
+                                .foregroundStyle(.secondary)
+                        }
+                        .padding(.horizontal, 7)
+                        .padding(.vertical, 3)
+                        .background(AppTheme.cardElevated, in: Capsule())
+                    } else if store.browserError == nil {
+                        HStack(spacing: 4) {
+                            Circle()
+                                .fill(Color.green)
+                                .frame(width: 6, height: 6)
+                            Text(searchText.trimmingCharacters(in: .whitespacesAndNewlines).isEmpty
+                                 ? "\(store.entries.count) 项"
+                                 : "\(filteredEntries.count)/\(store.entries.count)")
+                                .font(.caption2.weight(.semibold).monospacedDigit())
+                                .foregroundStyle(.secondary)
+                        }
+                        .padding(.horizontal, 7)
+                        .padding(.vertical, 3)
+                        .background(AppTheme.cardElevated, in: Capsule())
+                    }
                 }
             }
             .padding(.horizontal, 14)
