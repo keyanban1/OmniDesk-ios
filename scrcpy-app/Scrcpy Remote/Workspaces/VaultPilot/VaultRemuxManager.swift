@@ -8,7 +8,7 @@
 
 import Foundation
 
-private final class VaultRemuxTokenBox: @unchecked Sendable {
+fileprivate final class VaultRemuxTokenBox: @unchecked Sendable {
     let raw: OpaquePointer
 
     init?() {
@@ -33,7 +33,7 @@ private final class VaultRemuxTokenBox: @unchecked Sendable {
 final class VaultRemuxManager {
     static let shared = VaultRemuxManager()
 
-    struct ActiveSession {
+    private struct ActiveSession {
         let id: String
         let tempDir: URL
         let tokenBox: VaultRemuxTokenBox
