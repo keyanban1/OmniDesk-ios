@@ -57,6 +57,9 @@ final class VaultPilotStore: ObservableObject {
     @Published var showThumbnails: Bool = true {
         didSet { UserDefaults.standard.set(showThumbnails, forKey: Keys.showThumbnails) }
     }
+    @Published var enableVideoPiP: Bool = true {
+        didSet { UserDefaults.standard.set(enableVideoPiP, forKey: Keys.enableVideoPiP) }
+    }
 
     // Biometric lock protection for Rclone Crypt decrypted directories
     @Published private(set) var requireBiometricForCrypt: Bool = true
@@ -89,6 +92,7 @@ final class VaultPilotStore: ObservableObject {
         static let isGridMode = "omnidesk.vaultpilot.grid_mode"
         static let sortBy = "omnidesk.vaultpilot.sort_by"
         static let showThumbnails = "omnidesk.vaultpilot.show_thumbs"
+        static let enableVideoPiP = "omnidesk.vaultpilot.video_pip"
         static let requireBiometricForCrypt = "omnidesk.vaultpilot.crypt_biometric_lock"
     }
 
@@ -267,7 +271,8 @@ final class VaultPilotStore: ObservableObject {
         requireBiometricForCrypt: Bool?,
         isGridMode: Bool?,
         sortBy rawSort: String?,
-        showThumbnails: Bool?
+        showThumbnails: Bool?,
+        enableVideoPiP: Bool? = nil
     ) {
         if let bio = requireBiometricForCrypt {
             self.requireBiometricForCrypt = bio
@@ -281,6 +286,9 @@ final class VaultPilotStore: ObservableObject {
         }
         if let thumbs = showThumbnails {
             self.showThumbnails = thumbs
+        }
+        if let pip = enableVideoPiP {
+            self.enableVideoPiP = pip
         }
     }
 
@@ -1380,6 +1388,9 @@ final class VaultPilotStore: ObservableObject {
         }
         if ud.object(forKey: Keys.showThumbnails) != nil {
             showThumbnails = ud.bool(forKey: Keys.showThumbnails)
+        }
+        if ud.object(forKey: Keys.enableVideoPiP) != nil {
+            enableVideoPiP = ud.bool(forKey: Keys.enableVideoPiP)
         }
         if ud.object(forKey: Keys.requireBiometricForCrypt) != nil {
             requireBiometricForCrypt = ud.bool(forKey: Keys.requireBiometricForCrypt)

@@ -144,6 +144,7 @@ struct OmniDeskBackupBundle: Codable {
     var vaultIsGridMode: Bool? = nil
     var vaultSortBy: String? = nil
     var vaultShowThumbnails: Bool? = nil
+    var vaultEnableVideoPiP: Bool? = nil
 
     enum CodingKeys: String, CodingKey {
         case version, exportedAt, appVersion, tailscale
@@ -155,7 +156,7 @@ struct OmniDeskBackupBundle: Codable {
         case dockerHosts, dockerSecrets, dockerActiveHostId
         case shellHosts, shellHostSecrets, shellKeys, shellKeySecrets, shellSnippets, shellForwards, shellExtraKeys, sshKnownHosts
         case vaultSources, vaultSourceSecrets, vaultCrypts, vaultCryptSecrets
-        case vaultPhotoSyncConfig, vaultRequireBiometricForCrypt, vaultIsGridMode, vaultSortBy, vaultShowThumbnails
+        case vaultPhotoSyncConfig, vaultRequireBiometricForCrypt, vaultIsGridMode, vaultSortBy, vaultShowThumbnails, vaultEnableVideoPiP
     }
 
     init() {}
@@ -207,6 +208,7 @@ struct OmniDeskBackupBundle: Codable {
         vaultIsGridMode = try c.decodeIfPresent(Bool.self, forKey: .vaultIsGridMode)
         vaultSortBy = try c.decodeIfPresent(String.self, forKey: .vaultSortBy)
         vaultShowThumbnails = try c.decodeIfPresent(Bool.self, forKey: .vaultShowThumbnails)
+        vaultEnableVideoPiP = try c.decodeIfPresent(Bool.self, forKey: .vaultEnableVideoPiP)
     }
 }
 
@@ -415,6 +417,7 @@ enum OmniDeskBackupManager {
         bundle.vaultIsGridMode = vaultStore.isGridMode
         bundle.vaultSortBy = vaultStore.sortBy.rawValue
         bundle.vaultShowThumbnails = vaultStore.showThumbnails
+        bundle.vaultEnableVideoPiP = vaultStore.enableVideoPiP
 
         let encoder = JSONEncoder()
         encoder.dateEncodingStrategy = .iso8601
@@ -656,7 +659,8 @@ enum OmniDeskBackupManager {
                 requireBiometricForCrypt: bundle.vaultRequireBiometricForCrypt,
                 isGridMode: bundle.vaultIsGridMode,
                 sortBy: bundle.vaultSortBy,
-                showThumbnails: bundle.vaultShowThumbnails
+                showThumbnails: bundle.vaultShowThumbnails,
+                enableVideoPiP: bundle.vaultEnableVideoPiP
             )
         }
         VaultPhotoSyncManager.shared.handleBackupRestore(

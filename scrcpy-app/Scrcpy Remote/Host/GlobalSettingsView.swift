@@ -154,6 +154,7 @@ struct GlobalSettingsView: View {
     @ObservedObject private var logStore = OmniDeskLogStore.shared
     @ObservedObject private var lockManager = AppLockManager.shared
     @ObservedObject private var keepAlive = BackgroundKeepAliveManager.shared
+    @ObservedObject private var vaultStore = VaultPilotStore.shared
     @AppStorage("app_appearance") private var appearanceRaw: String = AppAppearance.system.rawValue
     @State private var cacheFootprint = OmniDeskCacheManager.CacheFootprint()
     @State private var isClearingCache = false
@@ -357,6 +358,17 @@ struct GlobalSettingsView: View {
                     Text("后台传输保活（ProxyWeb · VaultPilot）")
                 } footer: {
                     Text("仅在存在进行中的上传/下载或外部播放器串流时启用混音静音保活（不打断音乐/视频播放），让 Tailscale、代理、Rclone Crypt 与 FFmpeg 封装在最小化后持续运行；上传/下载完成后立即停止，外部串流每 2 分钟监测一次流量，空闲满 4 分钟自动关闭。")
+                }
+
+                // 2.65 VaultPilot Playback Preferences
+                Section {
+                    Toggle(isOn: $vaultStore.enableVideoPiP) {
+                        Label("视频画中画（小窗播放）", systemImage: "pip.fill")
+                    }
+                } header: {
+                    Text("VaultPilot 媒体播放")
+                } footer: {
+                    Text("关闭后，内置视频播放器将隐藏画中画按钮，切换应用或返回桌面时也不会自动弹出小窗播放。")
                 }
 
                 // 2.7 Storage & Temporary Cache Management

@@ -19,12 +19,13 @@ import UIKit
 
 private struct VaultAVPlayerContainer: UIViewControllerRepresentable {
     let player: AVPlayer
+    let allowsPictureInPicture: Bool
 
     func makeUIViewController(context: Context) -> AVPlayerViewController {
         let vc = AVPlayerViewController()
         vc.player = player
-        vc.allowsPictureInPicturePlayback = true
-        vc.canStartPictureInPictureAutomaticallyFromInline = true
+        vc.allowsPictureInPicturePlayback = allowsPictureInPicture
+        vc.canStartPictureInPictureAutomaticallyFromInline = allowsPictureInPicture
         vc.showsPlaybackControls = true
         vc.videoGravity = .resizeAspect
         return vc
@@ -33,6 +34,12 @@ private struct VaultAVPlayerContainer: UIViewControllerRepresentable {
     func updateUIViewController(_ uiViewController: AVPlayerViewController, context: Context) {
         if uiViewController.player !== player {
             uiViewController.player = player
+        }
+        if uiViewController.allowsPictureInPicturePlayback != allowsPictureInPicture {
+            uiViewController.allowsPictureInPicturePlayback = allowsPictureInPicture
+        }
+        if uiViewController.canStartPictureInPictureAutomaticallyFromInline != allowsPictureInPicture {
+            uiViewController.canStartPictureInPictureAutomaticallyFromInline = allowsPictureInPicture
         }
     }
 }
@@ -64,7 +71,7 @@ struct VaultVideoPlayerSheet: View {
             Color.black.ignoresSafeArea()
 
             if let player {
-                VaultAVPlayerContainer(player: player)
+                VaultAVPlayerContainer(player: player, allowsPictureInPicture: store.enableVideoPiP)
                     .ignoresSafeArea()
             }
 
@@ -171,6 +178,18 @@ struct VaultVideoPlayerSheet: View {
                                         if abs(playbackRate - r) < 0.01 { Image(systemName: "checkmark") }
                                     }
                                 }
+                            }
+                        }
+
+                        Section("画中画") {
+                            Button {
+                                store.enableVideoPiP.toggle()
+                                showToast(store.enableVideoPiP ? "已开启画中画（小窗播放）" : "已关闭画中画（小窗播放）")
+                            } label: {
+                                Label(
+                                    store.enableVideoPiP ? "关闭小窗播放（画中画）" : "开启小窗播放（画中画）",
+                                    systemImage: store.enableVideoPiP ? "pip.fill" : "pip"
+                                )
                             }
                         }
 

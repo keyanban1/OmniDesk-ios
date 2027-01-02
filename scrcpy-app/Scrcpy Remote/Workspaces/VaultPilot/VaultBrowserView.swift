@@ -596,6 +596,14 @@ struct VaultBrowserView: View {
                       systemImage: store.showThumbnails ? "photo.fill" : "photo")
             }
 
+            Button {
+                store.enableVideoPiP.toggle()
+                showToast(store.enableVideoPiP ? "已开启视频小窗播放（画中画）" : "已关闭视频小窗播放（画中画）")
+            } label: {
+                Label(store.enableVideoPiP ? "关闭视频小窗播放（画中画）" : "开启视频小窗播放（画中画）",
+                      systemImage: store.enableVideoPiP ? "pip.fill" : "pip")
+            }
+
             Menu("排序方式") {
                 ForEach(VaultBrowserSort.allCases) { s in
                     Button {
