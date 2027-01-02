@@ -118,6 +118,24 @@ final class SSHKeyStore {
         return loadKnownHostsLocked()[key]
     }
 
+    func exportKnownHosts() -> [String: SSHKnownHostEntry] {
+        lock.lock()
+        defer { lock.unlock() }
+        return loadKnownHostsLocked()
+    }
+
+    func restoreKnownHosts(_ incoming: [String: SSHKnownHostEntry], overwrite: Bool) {
+        lock.lock()
+        defer { lock.unlock() }
+        var map = overwrite ? [:] : loadKnownHostsLocked()
+        for (k, v) in incoming {
+            if overwrite || map[k] == nil {
+                map[k] = v
+            }
+        }
+        saveKnownHostsLocked(map)
+    }
+
     func recordKnownHost(host: String, port: String, fingerprint: String, keyType: String) {
         guard !fingerprint.isEmpty else { return }
         lock.lock()

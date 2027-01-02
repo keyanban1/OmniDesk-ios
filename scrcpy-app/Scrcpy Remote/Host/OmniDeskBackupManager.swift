@@ -4,7 +4,8 @@
 //
 //  Full-app AES-256-GCM passphrase-encrypted backup & restore (.omnidesk)
 //  covering all 6 workspaces (LinkDesk, NodePilot, ProxyWeb, DockerPilot, ShellPilot, VaultPilot),
-//  Keychain secrets, SSH keys, Rclone Crypt keys, snippets, extra keys, and shared Tailscale settings.
+//  Keychain secrets, SSH keys & known hosts, Rclone Crypt keys, Photo Sync config,
+//  ProxyWeb incognito fingerprint preferences, snippets, extra keys, and shared Tailscale settings.
 //
 
 import CommonCrypto
@@ -44,6 +45,50 @@ struct OmniDeskBackupTailscale: Codable {
     var oauthClientSecret: String = ""
     var oauthTag: String = ""
     var authKeyExpiresAt: String = ""
+    var authKeyGeneratedViaOAuth: Bool = false
+
+    enum CodingKeys: String, CodingKey {
+        case hostname, authKey, controlUrl, acceptRoutes, autoStart
+        case oauthClientID, oauthClientSecret, oauthTag, authKeyExpiresAt, authKeyGeneratedViaOAuth
+    }
+
+    init(
+        hostname: String = "",
+        authKey: String = "",
+        controlUrl: String = "",
+        acceptRoutes: Bool = true,
+        autoStart: Bool = false,
+        oauthClientID: String = "",
+        oauthClientSecret: String = "",
+        oauthTag: String = "",
+        authKeyExpiresAt: String = "",
+        authKeyGeneratedViaOAuth: Bool = false
+    ) {
+        self.hostname = hostname
+        self.authKey = authKey
+        self.controlUrl = controlUrl
+        self.acceptRoutes = acceptRoutes
+        self.autoStart = autoStart
+        self.oauthClientID = oauthClientID
+        self.oauthClientSecret = oauthClientSecret
+        self.oauthTag = oauthTag
+        self.authKeyExpiresAt = authKeyExpiresAt
+        self.authKeyGeneratedViaOAuth = authKeyGeneratedViaOAuth
+    }
+
+    init(from decoder: Decoder) throws {
+        let c = try decoder.container(keyedBy: CodingKeys.self)
+        hostname = try c.decodeIfPresent(String.self, forKey: .hostname) ?? ""
+        authKey = try c.decodeIfPresent(String.self, forKey: .authKey) ?? ""
+        controlUrl = try c.decodeIfPresent(String.self, forKey: .controlUrl) ?? ""
+        acceptRoutes = try c.decodeIfPresent(Bool.self, forKey: .acceptRoutes) ?? true
+        autoStart = try c.decodeIfPresent(Bool.self, forKey: .autoStart) ?? false
+        oauthClientID = try c.decodeIfPresent(String.self, forKey: .oauthClientID) ?? ""
+        oauthClientSecret = try c.decodeIfPresent(String.self, forKey: .oauthClientSecret) ?? ""
+        oauthTag = try c.decodeIfPresent(String.self, forKey: .oauthTag) ?? ""
+        authKeyExpiresAt = try c.decodeIfPresent(String.self, forKey: .authKeyExpiresAt) ?? ""
+        authKeyGeneratedViaOAuth = try c.decodeIfPresent(Bool.self, forKey: .authKeyGeneratedViaOAuth) ?? false
+    }
 }
 
 struct OmniDeskBackupBundle: Codable {
@@ -60,15 +105,24 @@ struct OmniDeskBackupBundle: Codable {
     // 2. NodePilot (PVE)
     var pveServers: [ServerProfile] = []
     var pveSecrets: [String: ServerSecret] = [:]
+    var pveActiveServerId: String? = nil
 
     // 3. ProxyWeb
     var proxyProfiles: [ProxyProfile] = []
     var proxyPasswords: [String: String] = [:]
     var proxyBookmarks: [ProxyBookmark] = []
+    var proxyActiveProfileId: String? = nil
+    var proxyIsIncognito: Bool? = nil
+    var proxyAllowSelfSignedWebCert: Bool? = nil
+    var proxyDefaultDesktopMode: Bool? = nil
+    var proxyIncognitoTimezone: String? = nil
+    var proxyIncognitoLanguage: String? = nil
+    var proxyIncognitoBlockWebRTC: Bool? = nil
 
     // 4. DockerPilot
     var dockerHosts: [DockerHostProfile] = []
     var dockerSecrets: [String: OmniDeskBackupDockerSecrets] = [:]
+    var dockerActiveHostId: String? = nil
 
     // 5. ShellPilot
     var shellHosts: [ShellHostProfile] = []
@@ -78,15 +132,85 @@ struct OmniDeskBackupBundle: Codable {
     var shellSnippets: [ShellSnippet] = []
     var shellForwards: [ShellPortForwardProfile] = []
     var shellExtraKeys: [SSHExtraKeyItem] = []
+    var sshKnownHosts: [String: SSHKnownHostEntry]? = nil
 
     // 6. VaultPilot (Optional for backward compatibility with older backups)
     var vaultSources: [VaultSourceProfile]? = nil
     var vaultSourceSecrets: [String: VaultSourceSecrets]? = nil
     var vaultCrypts: [VaultCryptProfile]? = nil
     var vaultCryptSecrets: [String: VaultCryptSecrets]? = nil
+    var vaultPhotoSyncConfig: VaultPhotoSyncConfig? = nil
+    var vaultRequireBiometricForCrypt: Bool? = nil
+    var vaultIsGridMode: Bool? = nil
+    var vaultSortBy: String? = nil
+    var vaultShowThumbnails: Bool? = nil
+
+    enum CodingKeys: String, CodingKey {
+        case version, exportedAt, appVersion, tailscale
+        case linkDeskSessions, linkDeskActions
+        case pveServers, pveSecrets, pveActiveServerId
+        case proxyProfiles, proxyPasswords, proxyBookmarks
+        case proxyActiveProfileId, proxyIsIncognito, proxyAllowSelfSignedWebCert, proxyDefaultDesktopMode
+        case proxyIncognitoTimezone, proxyIncognitoLanguage, proxyIncognitoBlockWebRTC
+        case dockerHosts, dockerSecrets, dockerActiveHostId
+        case shellHosts, shellHostSecrets, shellKeys, shellKeySecrets, shellSnippets, shellForwards, shellExtraKeys, sshKnownHosts
+        case vaultSources, vaultSourceSecrets, vaultCrypts, vaultCryptSecrets
+        case vaultPhotoSyncConfig, vaultRequireBiometricForCrypt, vaultIsGridMode, vaultSortBy, vaultShowThumbnails
+    }
+
+    init() {}
+
+    init(from decoder: Decoder) throws {
+        let c = try decoder.container(keyedBy: CodingKeys.self)
+        version = try c.decodeIfPresent(Int.self, forKey: .version) ?? 1
+        exportedAt = try c.decodeIfPresent(Date.self, forKey: .exportedAt) ?? Date()
+        appVersion = try c.decodeIfPresent(String.self, forKey: .appVersion) ?? ""
+        tailscale = try c.decodeIfPresent(OmniDeskBackupTailscale.self, forKey: .tailscale)
+
+        linkDeskSessions = try c.decodeIfPresent([ScrcpySessionModel].self, forKey: .linkDeskSessions) ?? []
+        linkDeskActions = try c.decodeIfPresent([ScrcpyAction].self, forKey: .linkDeskActions) ?? []
+
+        pveServers = try c.decodeIfPresent([ServerProfile].self, forKey: .pveServers) ?? []
+        pveSecrets = try c.decodeIfPresent([String: ServerSecret].self, forKey: .pveSecrets) ?? [:]
+        pveActiveServerId = try c.decodeIfPresent(String.self, forKey: .pveActiveServerId)
+
+        proxyProfiles = try c.decodeIfPresent([ProxyProfile].self, forKey: .proxyProfiles) ?? []
+        proxyPasswords = try c.decodeIfPresent([String: String].self, forKey: .proxyPasswords) ?? [:]
+        proxyBookmarks = try c.decodeIfPresent([ProxyBookmark].self, forKey: .proxyBookmarks) ?? []
+        proxyActiveProfileId = try c.decodeIfPresent(String.self, forKey: .proxyActiveProfileId)
+        proxyIsIncognito = try c.decodeIfPresent(Bool.self, forKey: .proxyIsIncognito)
+        proxyAllowSelfSignedWebCert = try c.decodeIfPresent(Bool.self, forKey: .proxyAllowSelfSignedWebCert)
+        proxyDefaultDesktopMode = try c.decodeIfPresent(Bool.self, forKey: .proxyDefaultDesktopMode)
+        proxyIncognitoTimezone = try c.decodeIfPresent(String.self, forKey: .proxyIncognitoTimezone)
+        proxyIncognitoLanguage = try c.decodeIfPresent(String.self, forKey: .proxyIncognitoLanguage)
+        proxyIncognitoBlockWebRTC = try c.decodeIfPresent(Bool.self, forKey: .proxyIncognitoBlockWebRTC)
+
+        dockerHosts = try c.decodeIfPresent([DockerHostProfile].self, forKey: .dockerHosts) ?? []
+        dockerSecrets = try c.decodeIfPresent([String: OmniDeskBackupDockerSecrets].self, forKey: .dockerSecrets) ?? [:]
+        dockerActiveHostId = try c.decodeIfPresent(String.self, forKey: .dockerActiveHostId)
+
+        shellHosts = try c.decodeIfPresent([ShellHostProfile].self, forKey: .shellHosts) ?? []
+        shellHostSecrets = try c.decodeIfPresent([String: OmniDeskBackupShellHostSecrets].self, forKey: .shellHostSecrets) ?? [:]
+        shellKeys = try c.decodeIfPresent([ShellKeyItem].self, forKey: .shellKeys) ?? []
+        shellKeySecrets = try c.decodeIfPresent([String: OmniDeskBackupShellKeySecrets].self, forKey: .shellKeySecrets) ?? [:]
+        shellSnippets = try c.decodeIfPresent([ShellSnippet].self, forKey: .shellSnippets) ?? []
+        shellForwards = try c.decodeIfPresent([ShellPortForwardProfile].self, forKey: .shellForwards) ?? []
+        shellExtraKeys = try c.decodeIfPresent([SSHExtraKeyItem].self, forKey: .shellExtraKeys) ?? []
+        sshKnownHosts = try c.decodeIfPresent([String: SSHKnownHostEntry].self, forKey: .sshKnownHosts)
+
+        vaultSources = try c.decodeIfPresent([VaultSourceProfile].self, forKey: .vaultSources)
+        vaultSourceSecrets = try c.decodeIfPresent([String: VaultSourceSecrets].self, forKey: .vaultSourceSecrets)
+        vaultCrypts = try c.decodeIfPresent([VaultCryptProfile].self, forKey: .vaultCrypts)
+        vaultCryptSecrets = try c.decodeIfPresent([String: VaultCryptSecrets].self, forKey: .vaultCryptSecrets)
+        vaultPhotoSyncConfig = try c.decodeIfPresent(VaultPhotoSyncConfig.self, forKey: .vaultPhotoSyncConfig)
+        vaultRequireBiometricForCrypt = try c.decodeIfPresent(Bool.self, forKey: .vaultRequireBiometricForCrypt)
+        vaultIsGridMode = try c.decodeIfPresent(Bool.self, forKey: .vaultIsGridMode)
+        vaultSortBy = try c.decodeIfPresent(String.self, forKey: .vaultSortBy)
+        vaultShowThumbnails = try c.decodeIfPresent(Bool.self, forKey: .vaultShowThumbnails)
+    }
 }
 
-struct OmniDeskEncryptedEnvelope: Codable {
+struct OmniDeskEncryptedEnvelope: Codable, Sendable {
     let format: String
     let version: Int
     let kdf: String
@@ -110,8 +234,8 @@ enum OmniDeskRestoreMode: String, CaseIterable, Identifiable {
 
     var description: String {
         switch self {
-        case .merge: return "保留当前已有记录，仅补充备份中不存在的新主机、密钥、片段与书签。"
-        case .overwrite: return "清空各工作区当前配置后，完全按备份文件还原。"
+        case .merge: return "保留当前已有记录与密钥，仅补充备份中不存在的新主机、密钥、片段与书签。"
+        case .overwrite: return "清空各工作区当前配置后，完全按备份文件还原（操作前需身份验证并二次确认）。"
         }
     }
 }
@@ -134,15 +258,21 @@ struct OmniDeskBackupSummary: Equatable {
 enum OmniDeskBackupError: LocalizedError {
     case emptyPassphrase
     case invalidFileFormat
+    case unsupportedVersion(Int)
+    case fileTooLarge
     case keyDerivationFailed
     case decryptionFailed
+    case corruptedPayload
 
     var errorDescription: String? {
         switch self {
-        case .emptyPassphrase: return "请输入至少 4 位加密口令"
+        case .emptyPassphrase: return "请输入至少 6 位加密口令"
         case .invalidFileFormat: return "文件不是有效的 OmniDesk 加密备份 (.omnidesk)"
+        case .unsupportedVersion(let v): return "当前应用版本不支持备份格式版本 v\(v)，请先更新 OmniDesk"
+        case .fileTooLarge: return "备份文件体积超过 50 MB 上限，无法导入"
         case .keyDerivationFailed: return "密钥派生失败"
         case .decryptionFailed: return "解密失败：备份口令不正确或文件已损坏"
+        case .corruptedPayload: return "备份内容解析失败：数据结构已损坏"
         }
     }
 }
@@ -151,6 +281,13 @@ enum OmniDeskBackupError: LocalizedError {
 
 @MainActor
 enum OmniDeskBackupManager {
+    private static let currentEnvelopeVersion = 1
+    private static let currentBundleVersion = 1
+    private static let exportKDF = "PBKDF2-HMAC-SHA256"
+    private static let exportIterations: UInt32 = 600_000
+    private static let minDecryptIterations: UInt32 = 10_000
+    private static let maxDecryptIterations: UInt32 = 2_000_000
+    static let maxImportFileBytes: Int64 = 50 * 1024 * 1024
 
     static func currentInventorySummary(pveAppState: AppState) -> OmniDeskBackupSummary {
         let linkDesk = SessionManager.shared.loadSessions().filter { $0.deviceType != .ssh }
@@ -166,9 +303,8 @@ enum OmniDeskBackupManager {
         )
     }
 
-    static func exportEncryptedBackup(passphrase: String, pveAppState: AppState) throws -> (url: URL, summary: OmniDeskBackupSummary) {
-        let trimmedPass = passphrase.trimmingCharacters(in: .whitespacesAndNewlines)
-        guard trimmedPass.count >= 4 else {
+    static func exportEncryptedBackup(passphrase: String, pveAppState: AppState) async throws -> (url: URL, summary: OmniDeskBackupSummary) {
+        guard passphrase.count >= 6 else {
             throw OmniDeskBackupError.emptyPassphrase
         }
 
@@ -176,8 +312,11 @@ enum OmniDeskBackupManager {
         let proxyStore = ProxyWebStore.shared
         let dockerStore = DockerPilotStore.shared
         let shellStore = ShellPilotStore.shared
+        let vaultStore = VaultPilotStore.shared
+        let photoSyncStore = VaultPhotoSyncManager.shared
 
         var bundle = OmniDeskBackupBundle()
+        bundle.version = currentBundleVersion
         bundle.exportedAt = Date()
         bundle.appVersion = Bundle.main.infoDictionary?["CFBundleShortVersionString"] as? String ?? "1.0.0"
 
@@ -190,7 +329,8 @@ enum OmniDeskBackupManager {
             oauthClientID: tsStore.oauthClientID,
             oauthClientSecret: tsStore.oauthClientSecret,
             oauthTag: tsStore.oauthTag,
-            authKeyExpiresAt: tsStore.authKeyExpiresAt
+            authKeyExpiresAt: tsStore.authKeyExpiresAt,
+            authKeyGeneratedViaOAuth: tsStore.authKeyGeneratedViaOAuth
         )
 
         // 1. LinkDesk
@@ -199,6 +339,7 @@ enum OmniDeskBackupManager {
 
         // 2. NodePilot
         bundle.pveServers = pveAppState.servers
+        bundle.pveActiveServerId = pveAppState.activeServerId
         for srv in pveAppState.servers {
             bundle.pveSecrets[srv.id] = pveAppState.loadSecret(for: srv.id)
         }
@@ -212,9 +353,17 @@ enum OmniDeskBackupManager {
             }
         }
         bundle.proxyBookmarks = proxyStore.bookmarks
+        bundle.proxyActiveProfileId = proxyStore.activeProfileId
+        bundle.proxyIsIncognito = proxyStore.isIncognito
+        bundle.proxyAllowSelfSignedWebCert = proxyStore.allowSelfSignedWebCert
+        bundle.proxyDefaultDesktopMode = proxyStore.defaultDesktopMode
+        bundle.proxyIncognitoTimezone = proxyStore.incognitoFingerprintTimezone
+        bundle.proxyIncognitoLanguage = proxyStore.incognitoFingerprintLanguage
+        bundle.proxyIncognitoBlockWebRTC = proxyStore.incognitoBlockWebRTC
 
         // 4. DockerPilot
         bundle.dockerHosts = dockerStore.hosts
+        bundle.dockerActiveHostId = dockerStore.activeHostId.isEmpty ? nil : dockerStore.activeHostId
         for h in dockerStore.hosts {
             let s = dockerStore.loadSecrets(for: h.id)
             bundle.dockerSecrets[h.id] = OmniDeskBackupDockerSecrets(
@@ -246,9 +395,9 @@ enum OmniDeskBackupManager {
         bundle.shellSnippets = shellStore.snippets
         bundle.shellForwards = shellStore.forwardRules
         bundle.shellExtraKeys = SSHExtraKeyStore.shared.keys
+        bundle.sshKnownHosts = SSHKeyStore.shared.exportKnownHosts()
 
-        // 6. VaultPilot
-        let vaultStore = VaultPilotStore.shared
+        // 6. VaultPilot (Sources, Crypt overlays, Photo Sync config, & preferences)
         bundle.vaultSources = vaultStore.sources
         var vsSec: [String: VaultSourceSecrets] = [:]
         for s in vaultStore.sources {
@@ -261,22 +410,32 @@ enum OmniDeskBackupManager {
             vcSec[c.id] = vaultStore.loadCryptSecrets(for: c.id)
         }
         bundle.vaultCryptSecrets = vcSec
+        bundle.vaultPhotoSyncConfig = photoSyncStore.config
+        bundle.vaultRequireBiometricForCrypt = vaultStore.requireBiometricForCrypt
+        bundle.vaultIsGridMode = vaultStore.isGridMode
+        bundle.vaultSortBy = vaultStore.sortBy.rawValue
+        bundle.vaultShowThumbnails = vaultStore.showThumbnails
 
         let encoder = JSONEncoder()
         encoder.dateEncodingStrategy = .iso8601
         let plaintext = try encoder.encode(bundle)
 
-        let envelope = try encrypt(plaintext: plaintext, passphrase: trimmedPass)
-        let envelopeData = try JSONEncoder().encode(envelope)
+        // Perform heavy PBKDF2-HMAC-SHA256 + AES-256-GCM encryption off @MainActor.
+        let passCopy = passphrase
+        let envelopeData: Data = try await Task.detached(priority: .userInitiated) {
+            let envelope = try Self.encryptOffMain(plaintext: plaintext, passphrase: passCopy)
+            return try JSONEncoder().encode(envelope)
+        }.value
 
         let fmt = DateFormatter()
-        fmt.dateFormat = "yyyyMMdd-HHmm"
+        fmt.locale = Locale(identifier: "en_US_POSIX")
+        fmt.dateFormat = "yyyyMMdd-HHmmss"
         let fileName = "OmniDesk-backup-\(fmt.string(from: Date())).omnidesk"
         let dir = FileManager.default.temporaryDirectory.appendingPathComponent("OmniDeskBackups", isDirectory: true)
-        try? FileManager.default.createDirectory(at: dir, withIntermediateDirectories: true)
+        try? FileManager.default.removeItem(at: dir)
+        try FileManager.default.createDirectory(at: dir, withIntermediateDirectories: true)
         let outURL = dir.appendingPathComponent(fileName)
-        try? FileManager.default.removeItem(at: outURL)
-        try envelopeData.write(to: outURL, options: .atomic)
+        try envelopeData.write(to: outURL, options: [.atomic, .completeFileProtection])
 
         let summary = OmniDeskBackupSummary(
             linkDeskCount: bundle.linkDeskSessions.count,
@@ -298,29 +457,64 @@ enum OmniDeskBackupManager {
         mode: OmniDeskRestoreMode,
         pveAppState: AppState
     ) async throws -> OmniDeskBackupSummary {
-        let trimmedPass = passphrase.trimmingCharacters(in: .whitespacesAndNewlines)
-        guard !trimmedPass.isEmpty else {
+        guard !passphrase.isEmpty else {
             throw OmniDeskBackupError.emptyPassphrase
+        }
+        guard Int64(data.count) <= maxImportFileBytes else {
+            throw OmniDeskBackupError.fileTooLarge
         }
 
         guard let envelope = try? JSONDecoder().decode(OmniDeskEncryptedEnvelope.self, from: data),
               envelope.format == "omnidesk-encrypted-backup" else {
             throw OmniDeskBackupError.invalidFileFormat
         }
+        guard envelope.version >= 1 && envelope.version <= currentEnvelopeVersion else {
+            throw OmniDeskBackupError.unsupportedVersion(envelope.version)
+        }
+        guard envelope.kdf == exportKDF,
+              envelope.iterations >= minDecryptIterations,
+              envelope.iterations <= maxDecryptIterations else {
+            throw OmniDeskBackupError.invalidFileFormat
+        }
 
-        let plaintext = try decrypt(envelope: envelope, passphrase: trimmedPass)
+        // Perform heavy PBKDF2 + AES-GCM decryption off @MainActor.
+        let passCopy = passphrase
+        let plaintext: Data = try await Task.detached(priority: .userInitiated) {
+            // Backward compatibility: older exports trimmed surrounding whitespace from passphrases.
+            do {
+                return try Self.decryptOffMain(envelope: envelope, passphrase: passCopy)
+            } catch {
+                let trimmed = passCopy.trimmingCharacters(in: .whitespacesAndNewlines)
+                if trimmed != passCopy && !trimmed.isEmpty {
+                    return try Self.decryptOffMain(envelope: envelope, passphrase: trimmed)
+                }
+                throw error
+            }
+        }.value
+
         let decoder = JSONDecoder()
         decoder.dateDecodingStrategy = .iso8601
-        guard let bundle = try? decoder.decode(OmniDeskBackupBundle.self, from: plaintext) else {
-            throw OmniDeskBackupError.decryptionFailed
+        let bundle: OmniDeskBackupBundle
+        do {
+            bundle = try decoder.decode(OmniDeskBackupBundle.self, from: plaintext)
+        } catch {
+            AppLogger.shared.error("backup", "Backup JSON decode failed: \(error.localizedDescription)")
+            throw OmniDeskBackupError.corruptedPayload
+        }
+        guard bundle.version >= 1 && bundle.version <= currentBundleVersion else {
+            throw OmniDeskBackupError.unsupportedVersion(bundle.version)
         }
 
         var summary = OmniDeskBackupSummary()
 
-        // 0. Tailscale config
+        // 0. Tailscale config (do NOT clobber OAuth/Headscale users in merge mode)
         if let ts = bundle.tailscale {
             let tsStore = UnifiedTailscaleStore.shared
-            if mode == .overwrite || tsStore.authKey.isEmpty {
+            let isUnconfigured = tsStore.authKey.isEmpty
+                && tsStore.oauthClientID.isEmpty
+                && tsStore.controlUrl.isEmpty
+                && tsStore.hostname.isEmpty
+            if mode == .overwrite || isUnconfigured {
                 tsStore.hostname = ts.hostname
                 tsStore.authKey = ts.authKey
                 tsStore.controlUrl = ts.controlUrl
@@ -330,217 +524,181 @@ enum OmniDeskBackupManager {
                 tsStore.oauthClientSecret = ts.oauthClientSecret
                 tsStore.oauthTag = ts.oauthTag
                 tsStore.authKeyExpiresAt = ts.authKeyExpiresAt
+                tsStore.authKeyGeneratedViaOAuth = ts.authKeyGeneratedViaOAuth
                 tsStore.saveSettings()
+                pveAppState.tsHostname = ts.hostname
+                pveAppState.tsAuthKey = ts.authKey
+                pveAppState.tsControlUrl = ts.controlUrl
             }
         }
 
-        // 1. LinkDesk
-        if mode == .overwrite {
-            SessionManager.shared.clearSessions()
-            for act in ActionManager.shared.actions {
-                ActionManager.shared.deleteAction(id: act.id)
-            }
-        }
-        let existingLinkIds = Set(SessionManager.shared.loadSessions().map { $0.id })
-        for sess in bundle.linkDeskSessions where sess.deviceType != .ssh {
-            if mode == .overwrite || !existingLinkIds.contains(sess.id) {
-                SessionManager.shared.saveSession(sess)
-                summary.linkDeskCount += 1
-            }
-        }
-        let existingActionIds = Set(ActionManager.shared.actions.map { $0.id })
-        for act in bundle.linkDeskActions {
-            if mode == .overwrite || !existingActionIds.contains(act.id) {
-                ActionManager.shared.saveAction(act)
-            }
-        }
+        // 1. LinkDesk (batch persist + synchronous ActionManager replace + UI reload notification)
+        summary.linkDeskCount = SessionManager.shared.replaceNonSSHSessionsFromBackup(
+            bundle.linkDeskSessions,
+            overwrite: mode == .overwrite
+        )
+        ActionManager.shared.replaceAllActionsFromBackup(
+            bundle.linkDeskActions,
+            overwrite: mode == .overwrite
+        )
 
         // 2. NodePilot (PVE)
-        if mode == .overwrite {
-            for srv in pveAppState.servers {
-                KeychainStore.delete(account: "pve_secret_\(srv.id)")
-            }
-            pveAppState.servers = []
+        summary.pveCount = await pveAppState.replaceAllServersFromBackup(
+            servers: bundle.pveServers,
+            secrets: bundle.pveSecrets,
+            activeServerId: bundle.pveActiveServerId,
+            overwrite: mode == .overwrite
+        )
+
+        // 3. ProxyWeb (preserves exact order, IDs, incognito fingerprint prefs, active profile, & re-applies relay once)
+        summary.proxyCount = await ProxyWebStore.shared.replaceAllFromBackup(
+            profiles: bundle.proxyProfiles,
+            passwords: bundle.proxyPasswords,
+            bookmarks: bundle.proxyBookmarks,
+            activeProfileId: bundle.proxyActiveProfileId,
+            isIncognito: bundle.proxyIsIncognito,
+            allowSelfSignedWebCert: bundle.proxyAllowSelfSignedWebCert,
+            defaultDesktopMode: bundle.proxyDefaultDesktopMode,
+            incognitoTimezone: bundle.proxyIncognitoTimezone,
+            incognitoLanguage: bundle.proxyIncognitoLanguage,
+            incognitoBlockWebRTC: bundle.proxyIncognitoBlockWebRTC,
+            overwrite: mode == .overwrite
+        )
+
+        // 4. DockerPilot (no per-host connect stall during wipe, resets Go bridge, reconnects once if mounted)
+        var dockerSecretMap: [String: DockerHostSecrets] = [:]
+        for (id, s) in bundle.dockerSecrets {
+            dockerSecretMap[id] = DockerHostSecrets(
+                sshPassword: s.sshPassword,
+                sshPrivateKey: s.sshPrivateKey,
+                sshPassphrase: s.sshPassphrase,
+                authHeaderValue: s.authHeaderValue
+            )
         }
-        var pveList = pveAppState.servers
-        for srv in bundle.pveServers {
-            let exists = pveList.contains(where: { $0.id == srv.id })
-            if mode == .overwrite || !exists {
-                if let idx = pveList.firstIndex(where: { $0.id == srv.id }) {
-                    pveList[idx] = srv
-                } else {
-                    pveList.append(srv)
+        summary.dockerCount = await DockerPilotStore.shared.replaceAllFromBackup(
+            hosts: bundle.dockerHosts,
+            secrets: dockerSecretMap,
+            activeHostId: bundle.dockerActiveHostId,
+            overwrite: mode == .overwrite
+        )
+
+        // 5. ShellPilot + Extra Keys + Known Hosts
+        var shellHostSecMap: [String: ShellHostSecrets] = [:]
+        for (id, s) in bundle.shellHostSecrets {
+            shellHostSecMap[id] = ShellHostSecrets(
+                password: s.password,
+                inlinePrivateKey: s.inlinePrivateKey,
+                inlinePassphrase: s.inlinePassphrase
+            )
+        }
+        var shellKeySecMap: [String: ShellKeySecrets] = [:]
+        for (id, s) in bundle.shellKeySecrets {
+            shellKeySecMap[id] = ShellKeySecrets(
+                privateKeyPEM: s.privateKeyPEM,
+                passphrase: s.passphrase
+            )
+        }
+        let shellRes = await ShellPilotStore.shared.replaceAllFromBackup(
+            hosts: bundle.shellHosts,
+            hostSecrets: shellHostSecMap,
+            keys: bundle.shellKeys,
+            keySecrets: shellKeySecMap,
+            snippets: bundle.shellSnippets,
+            forwards: bundle.shellForwards,
+            overwrite: mode == .overwrite
+        )
+        summary.shellHostCount = shellRes.hosts
+        summary.shellKeyCount = shellRes.keys
+        summary.snippetCount = shellRes.snippets
+
+        if !bundle.shellExtraKeys.isEmpty {
+            if mode == .overwrite {
+                SSHExtraKeyStore.shared.keys = bundle.shellExtraKeys
+                SSHExtraKeyStore.shared.save()
+            } else {
+                var existingKeyIds = Set(SSHExtraKeyStore.shared.keys.map(\.id))
+                var changed = false
+                for k in bundle.shellExtraKeys where existingKeyIds.insert(k.id).inserted {
+                    SSHExtraKeyStore.shared.keys.append(k)
+                    changed = true
                 }
-                if let sec = bundle.pveSecrets[srv.id],
-                   let secData = try? JSONEncoder().encode(sec),
-                   let secStr = String(data: secData, encoding: .utf8) {
-                    KeychainStore.save(secStr, account: "pve_secret_\(srv.id)")
+                if changed {
+                    SSHExtraKeyStore.shared.save()
                 }
-                summary.pveCount += 1
             }
         }
-        if let pveData = try? JSONEncoder().encode(pveList) {
-            UserDefaults.standard.set(pveData, forKey: "pve_servers_v1")
-        }
-        pveAppState.loadSavedServers()
-
-        // 3. ProxyWeb
-        let proxyStore = ProxyWebStore.shared
-        if mode == .overwrite {
-            for p in proxyStore.customProfiles {
-                await proxyStore.deleteProfile(id: p.id)
-            }
-            for bm in proxyStore.bookmarks {
-                proxyStore.deleteBookmark(id: bm.id)
-            }
-        }
-        let existingProxyIds = Set(proxyStore.customProfiles.map { $0.id })
-        for p in bundle.proxyProfiles {
-            if mode == .overwrite || !existingProxyIds.contains(p.id) {
-                await proxyStore.saveProfile(p, password: bundle.proxyPasswords[p.id] ?? "")
-                summary.proxyCount += 1
-            }
-        }
-        let existingBookmarkURLs = Set(proxyStore.bookmarks.map { $0.url })
-        for bm in bundle.proxyBookmarks {
-            if mode == .overwrite || !existingBookmarkURLs.contains(bm.url) {
-                proxyStore.addBookmark(title: bm.title, url: bm.url)
-            }
+        if let knownHosts = bundle.sshKnownHosts {
+            SSHKeyStore.shared.restoreKnownHosts(knownHosts, overwrite: mode == .overwrite)
         }
 
-        // 4. DockerPilot
-        let dockerStore = DockerPilotStore.shared
-        if mode == .overwrite {
-            for h in dockerStore.hosts {
-                await dockerStore.deleteHost(h)
-            }
-        }
-        let existingDockerIds = Set(dockerStore.hosts.map { $0.id })
-        for h in bundle.dockerHosts {
-            if mode == .overwrite || !existingDockerIds.contains(h.id) {
-                let s = bundle.dockerSecrets[h.id] ?? OmniDeskBackupDockerSecrets()
-                await dockerStore.saveHost(
-                    h,
-                    secrets: DockerHostSecrets(
-                        sshPassword: s.sshPassword,
-                        sshPrivateKey: s.sshPrivateKey,
-                        sshPassphrase: s.sshPassphrase,
-                        authHeaderValue: s.authHeaderValue
-                    ),
-                    activate: false
-                )
-                summary.dockerCount += 1
-            }
-        }
-
-        // 5. ShellPilot
-        let shellStore = ShellPilotStore.shared
-        if mode == .overwrite {
-            for h in shellStore.hosts { shellStore.deleteHost(h.id) }
-            for k in shellStore.keys { shellStore.deleteKey(k.id) }
-            for s in shellStore.snippets { shellStore.deleteSnippet(s.id) }
-            for f in shellStore.forwardRules { shellStore.deleteForwardRule(f.id) }
-        }
-        let existingShellKeyIds = Set(shellStore.keys.map { $0.id })
-        for k in bundle.shellKeys {
-            if mode == .overwrite || !existingShellKeyIds.contains(k.id) {
-                shellStore.keys.append(k)
-                if let ks = bundle.shellKeySecrets[k.id] {
-                    shellStore.saveKeySecrets(
-                        ShellKeySecrets(privateKeyPEM: ks.privateKeyPEM, passphrase: ks.passphrase),
-                        for: k.id
-                    )
-                }
-                summary.shellKeyCount += 1
-            }
-        }
-        if let kData = try? JSONEncoder().encode(shellStore.keys) {
-            UserDefaults.standard.set(kData, forKey: "omnidesk.shellpilot.keys_v1")
-        }
-
-        let existingShellHostIds = Set(shellStore.hosts.map { $0.id })
-        for h in bundle.shellHosts {
-            if mode == .overwrite || !existingShellHostIds.contains(h.id) {
-                let s = bundle.shellHostSecrets[h.id] ?? OmniDeskBackupShellHostSecrets()
-                shellStore.saveHost(
-                    h,
-                    secrets: ShellHostSecrets(
-                        password: s.password,
-                        inlinePrivateKey: s.inlinePrivateKey,
-                        inlinePassphrase: s.inlinePassphrase
-                    )
-                )
-                summary.shellHostCount += 1
-            }
-        }
-
-        let existingSnippetIds = Set(shellStore.snippets.map { $0.id })
-        for sn in bundle.shellSnippets {
-            if mode == .overwrite || !existingSnippetIds.contains(sn.id) {
-                shellStore.saveSnippet(sn)
-                summary.snippetCount += 1
-            }
-        }
-
-        let existingForwardIds = Set(shellStore.forwardRules.map { $0.id })
-        for fw in bundle.shellForwards {
-            if mode == .overwrite || !existingForwardIds.contains(fw.id) {
-                shellStore.saveForwardRule(fw)
-            }
-        }
-
-        if !bundle.shellExtraKeys.isEmpty && (mode == .overwrite || SSHExtraKeyStore.shared.keys.isEmpty) {
-            SSHExtraKeyStore.shared.keys = bundle.shellExtraKeys
-            SSHExtraKeyStore.shared.save()
-        }
-
-        // 6. VaultPilot
+        // 6. VaultPilot (safe merge secret handling + re-lock + Photo Sync config + preferences)
         if let vSources = bundle.vaultSources {
             let vCrypts = bundle.vaultCrypts ?? []
-            await VaultPilotStore.shared.replaceAllFromBackup(
+            let vaultRes = await VaultPilotStore.shared.replaceAllFromBackup(
                 sources: vSources,
                 sourceSecrets: bundle.vaultSourceSecrets ?? [:],
                 crypts: vCrypts,
                 cryptSecrets: bundle.vaultCryptSecrets ?? [:],
                 overwrite: mode == .overwrite
             )
-            summary.vaultCount = vSources.count + vCrypts.count
+            summary.vaultCount = vaultRes.addedSources + vaultRes.addedCrypts
+        } else if mode == .overwrite {
+            _ = await VaultPilotStore.shared.replaceAllFromBackup(
+                sources: [],
+                sourceSecrets: [:],
+                crypts: [],
+                cryptSecrets: [:],
+                overwrite: true
+            )
         }
+        if mode == .overwrite {
+            VaultPilotStore.shared.applyRestoredPreferences(
+                requireBiometricForCrypt: bundle.vaultRequireBiometricForCrypt,
+                isGridMode: bundle.vaultIsGridMode,
+                sortBy: bundle.vaultSortBy,
+                showThumbnails: bundle.vaultShowThumbnails
+            )
+        }
+        VaultPhotoSyncManager.shared.handleBackupRestore(
+            newConfig: bundle.vaultPhotoSyncConfig,
+            overwrite: mode == .overwrite
+        )
 
         AppLogger.shared.info("backup", "Restored OmniDesk backup (\(mode.rawValue)): \(summary.formattedLine)")
         return summary
     }
 
-    // MARK: - AES-256-GCM + PBKDF2-HMAC-SHA256
+    // MARK: - AES-256-GCM + PBKDF2-HMAC-SHA256 (nonisolated for background thread execution)
 
-    private static func encrypt(plaintext: Data, passphrase: String) throws -> OmniDeskEncryptedEnvelope {
+    private nonisolated static func encryptOffMain(plaintext: Data, passphrase: String) throws -> OmniDeskEncryptedEnvelope {
         var saltBytes = [UInt8](repeating: 0, count: 16)
         guard SecRandomCopyBytes(kSecRandomDefault, saltBytes.count, &saltBytes) == errSecSuccess else {
             throw OmniDeskBackupError.keyDerivationFailed
         }
         let salt = Data(saltBytes)
-        let iterations: UInt32 = 100_000
-        let key = try deriveKey(passphrase: passphrase, salt: salt, iterations: iterations)
+        let key = try deriveKeyOffMain(passphrase: passphrase, salt: salt, iterations: exportIterations)
         let sealed = try AES.GCM.seal(plaintext, using: key)
         guard let combined = sealed.combined else {
             throw OmniDeskBackupError.keyDerivationFailed
         }
         return OmniDeskEncryptedEnvelope(
             format: "omnidesk-encrypted-backup",
-            version: 1,
-            kdf: "PBKDF2-HMAC-SHA256",
-            iterations: iterations,
+            version: currentEnvelopeVersion,
+            kdf: exportKDF,
+            iterations: exportIterations,
             saltBase64: salt.base64EncodedString(),
             ciphertextBase64: combined.base64EncodedString()
         )
     }
 
-    private static func decrypt(envelope: OmniDeskEncryptedEnvelope, passphrase: String) throws -> Data {
+    private nonisolated static func decryptOffMain(envelope: OmniDeskEncryptedEnvelope, passphrase: String) throws -> Data {
         guard let salt = Data(base64Encoded: envelope.saltBase64),
-              let combined = Data(base64Encoded: envelope.ciphertextBase64) else {
+              salt.count >= 16,
+              let combined = Data(base64Encoded: envelope.ciphertextBase64),
+              !combined.isEmpty else {
             throw OmniDeskBackupError.invalidFileFormat
         }
-        let key = try deriveKey(passphrase: passphrase, salt: salt, iterations: max(10_000, envelope.iterations))
+        let key = try deriveKeyOffMain(passphrase: passphrase, salt: salt, iterations: envelope.iterations)
         do {
             let box = try AES.GCM.SealedBox(combined: combined)
             return try AES.GCM.open(box, using: key)
@@ -549,9 +707,13 @@ enum OmniDeskBackupManager {
         }
     }
 
-    private static func deriveKey(passphrase: String, salt: Data, iterations: UInt32) throws -> SymmetricKey {
-        let passData = Data(passphrase.utf8)
+    private nonisolated static func deriveKeyOffMain(passphrase: String, salt: Data, iterations: UInt32) throws -> SymmetricKey {
+        var passData = Data(passphrase.utf8)
         var derived = [UInt8](repeating: 0, count: 32)
+        defer {
+            for i in derived.indices { derived[i] = 0 }
+            passData.resetBytes(in: 0..<passData.count)
+        }
         let status: Int32 = derived.withUnsafeMutableBytes { derivedBuf in
             salt.withUnsafeBytes { saltBuf in
                 passData.withUnsafeBytes { passBuf in
@@ -580,6 +742,10 @@ enum OmniDeskBackupManager {
 
 struct OmniDeskBackupView: View {
     @EnvironmentObject var pveAppState: AppState
+    @ObservedObject private var proxyStore = ProxyWebStore.shared
+    @ObservedObject private var dockerStore = DockerPilotStore.shared
+    @ObservedObject private var shellStore = ShellPilotStore.shared
+    @ObservedObject private var vaultStore = VaultPilotStore.shared
 
     @State private var exportPassphrase: String = ""
     @State private var exportPassphraseConfirm: String = ""
@@ -589,15 +755,15 @@ struct OmniDeskBackupView: View {
     @State private var shareURL: URL? = nil
     @State private var showShareSheet: Bool = false
     @State private var showFileImporter: Bool = false
+    @State private var pendingOverwriteData: Data? = nil
+    @State private var showOverwriteConfirm: Bool = false
 
     @State private var statusNotice: String? = nil
     @State private var errorMessage: String? = nil
     @State private var isBusy: Bool = false
 
     private var canExport: Bool {
-        let p1 = exportPassphrase.trimmingCharacters(in: .whitespacesAndNewlines)
-        let p2 = exportPassphraseConfirm.trimmingCharacters(in: .whitespacesAndNewlines)
-        return p1.count >= 4 && p1 == p2
+        exportPassphrase.count >= 6 && exportPassphrase == exportPassphraseConfirm
     }
 
     var body: some View {
@@ -634,7 +800,7 @@ struct OmniDeskBackupView: View {
             }
 
             Section {
-                SecureField("设置加密口令（至少 4 位）", text: $exportPassphrase)
+                SecureField("设置加密口令（至少 6 位，推荐 8 位以上）", text: $exportPassphrase)
                 SecureField("再次确认口令", text: $exportPassphraseConfirm)
 
                 if !exportPassphraseConfirm.isEmpty && exportPassphrase != exportPassphraseConfirm {
@@ -647,8 +813,12 @@ struct OmniDeskBackupView: View {
                     performExport()
                 } label: {
                     HStack {
-                        Image(systemName: "lock.doc.fill")
-                        Text("生成并导出 .omnidesk 加密备份")
+                        if isBusy {
+                            ProgressView().padding(.trailing, 4)
+                        } else {
+                            Image(systemName: "lock.doc.fill")
+                        }
+                        Text(isBusy ? "正在验证并加密导出…" : "生成并导出 .omnidesk 加密备份")
                             .fontWeight(.semibold)
                     }
                 }
@@ -656,7 +826,7 @@ struct OmniDeskBackupView: View {
             } header: {
                 Text("导出全量加密备份")
             } footer: {
-                Text("采用 PBKDF2-HMAC-SHA256 + AES-256-GCM 加密，包含全部 6 个工作区的主机、密码、SSH 私钥、VaultPilot 存储源与 Rclone Crypt 密钥、命令片段、扩展按键与 Tailscale 配置，适合重签或换机前保存至 iCloud / 文件 App。")
+                Text("采用 60 万次 PBKDF2-HMAC-SHA256 + AES-256-GCM 加密，导出前需通过设备面容/指纹或密码验证。包含全部 6 个工作区的主机、密码、SSH 私钥与已知主机指纹、ProxyWeb 无痕指纹偏好、VaultPilot 存储源、Rclone Crypt 密钥与相册同步配置、命令片段、扩展按键及 Tailscale 配置。")
             }
 
             Section {
@@ -685,14 +855,19 @@ struct OmniDeskBackupView: View {
                             .fontWeight(.semibold)
                     }
                 }
-                .disabled(importPassphrase.trimmingCharacters(in: .whitespacesAndNewlines).isEmpty || isBusy)
+                .disabled(importPassphrase.isEmpty || isBusy)
             } header: {
                 Text("从加密备份恢复")
             }
         }
         .navigationTitle("加密备份与恢复")
         .navigationBarTitleDisplayMode(.inline)
-        .sheet(isPresented: $showShareSheet) {
+        .sheet(isPresented: $showShareSheet, onDismiss: {
+            if let old = shareURL {
+                try? FileManager.default.removeItem(at: old)
+                shareURL = nil
+            }
+        }) {
             if let url = shareURL {
                 ShareSheet(activityItems: [url])
             }
@@ -704,21 +879,52 @@ struct OmniDeskBackupView: View {
         ) { result in
             handleImportResult(result)
         }
+        .confirmationDialog(
+            "确认清空并覆盖全部 6 个工作区配置？",
+            isPresented: $showOverwriteConfirm,
+            titleVisibility: .visible
+        ) {
+            Button("验证身份并覆盖还原", role: .destructive) {
+                guard let data = pendingOverwriteData else { return }
+                pendingOverwriteData = nil
+                executeImport(data: data, mode: .overwrite, requireAuth: true)
+            }
+            Button("取消", role: .cancel) {
+                pendingOverwriteData = nil
+            }
+        } message: {
+            Text("覆盖还原将清空本机现有的所有主机、SSH 密钥、代理配置与 VaultPilot 存储源及加密视图，并完全以备份文件内容替换。")
+        }
     }
 
     private func performExport() {
         errorMessage = nil
         statusNotice = nil
-        do {
-            let (url, summary) = try OmniDeskBackupManager.exportEncryptedBackup(
-                passphrase: exportPassphrase,
-                pveAppState: pveAppState
+        Task {
+            isBusy = true
+            defer { isBusy = false }
+
+            let auth = await AppLockManager.shared.authenticateOwner(
+                reason: "验证身份以导出包含服务器凭据与加密密钥的 OmniDesk 备份"
             )
-            shareURL = url
-            showShareSheet = true
-            statusNotice = "已生成加密备份（\(summary.formattedLine)）"
-        } catch {
-            errorMessage = error.localizedDescription
+            guard auth.success else {
+                errorMessage = auth.errorMessage ?? "身份验证未通过，已取消导出"
+                return
+            }
+
+            do {
+                let (url, summary) = try await OmniDeskBackupManager.exportEncryptedBackup(
+                    passphrase: exportPassphrase,
+                    pveAppState: pveAppState
+                )
+                exportPassphrase = ""
+                exportPassphraseConfirm = ""
+                shareURL = url
+                showShareSheet = true
+                statusNotice = "已生成加密备份（\(summary.formattedLine)）"
+            } catch {
+                errorMessage = error.localizedDescription
+            }
         }
     }
 
@@ -728,29 +934,61 @@ struct OmniDeskBackupView: View {
             errorMessage = err.localizedDescription
         case .success(let urls):
             guard let url = urls.first else { return }
-            Task {
-                isBusy = true
-                errorMessage = nil
-                statusNotice = nil
-                defer { isBusy = false }
+            errorMessage = nil
+            statusNotice = nil
 
-                let granted = url.startAccessingSecurityScopedResource()
-                defer {
-                    if granted { url.stopAccessingSecurityScopedResource() }
+            let granted = url.startAccessingSecurityScopedResource()
+            defer {
+                if granted { url.stopAccessingSecurityScopedResource() }
+            }
+            do {
+                if let values = try? url.resourceValues(forKeys: [.fileSizeKey]),
+                   let fileSize = values.fileSize,
+                   Int64(fileSize) > OmniDeskBackupManager.maxImportFileBytes {
+                    errorMessage = OmniDeskBackupError.fileTooLarge.localizedDescription
+                    return
                 }
-                do {
-                    let data = try Data(contentsOf: url)
-                    let summary = try await OmniDeskBackupManager.importEncryptedBackup(
-                        from: data,
-                        passphrase: importPassphrase,
-                        mode: restoreMode,
-                        pveAppState: pveAppState
-                    )
-                    statusNotice = "还原成功（\(summary.formattedLine)）"
-                    importPassphrase = ""
-                } catch {
-                    errorMessage = error.localizedDescription
+                let data = try Data(contentsOf: url)
+                if restoreMode == .overwrite {
+                    pendingOverwriteData = data
+                    showOverwriteConfirm = true
+                } else {
+                    executeImport(data: data, mode: .merge, requireAuth: false)
                 }
+            } catch {
+                errorMessage = error.localizedDescription
+            }
+        }
+    }
+
+    private func executeImport(data: Data, mode: OmniDeskRestoreMode, requireAuth: Bool) {
+        Task {
+            isBusy = true
+            errorMessage = nil
+            statusNotice = nil
+            defer { isBusy = false }
+
+            if requireAuth {
+                let auth = await AppLockManager.shared.authenticateOwner(
+                    reason: "验证身份以清空并覆盖还原 OmniDesk 全部配置"
+                )
+                guard auth.success else {
+                    errorMessage = auth.errorMessage ?? "身份验证未通过，已取消覆盖还原"
+                    return
+                }
+            }
+
+            do {
+                let summary = try await OmniDeskBackupManager.importEncryptedBackup(
+                    from: data,
+                    passphrase: importPassphrase,
+                    mode: mode,
+                    pveAppState: pveAppState
+                )
+                statusNotice = "还原成功（\(summary.formattedLine)）"
+                importPassphrase = ""
+            } catch {
+                errorMessage = error.localizedDescription
             }
         }
     }

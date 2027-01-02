@@ -269,6 +269,68 @@ final class AppState: ObservableObject {
         activeServerId = UserDefaults.standard.string(forKey: "pve_active_server_id") ?? servers.first?.id
     }
 
+    @discardableResult
+    func replaceAllServersFromBackup(
+        servers newServers: [ServerProfile],
+        secrets: [String: ServerSecret],
+        activeServerId restoredActiveId: String?,
+        overwrite: Bool
+    ) async -> Int {
+        var addedCount = 0
+        var secretIdsToWrite = Set<String>()
+
+        if overwrite {
+            for srv in servers {
+                KeychainStore.delete(account: "pve_secret_\(srv.id)")
+            }
+            var dedup: [ServerProfile] = []
+            var seen = Set<String>()
+            for srv in newServers where seen.insert(srv.id).inserted {
+                dedup.append(srv)
+                secretIdsToWrite.insert(srv.id)
+            }
+            servers = dedup
+            addedCount = dedup.count
+        } else {
+            var existingIds = Set(servers.map(\.id))
+            for srv in newServers where existingIds.insert(srv.id).inserted {
+                servers.append(srv)
+                secretIdsToWrite.insert(srv.id)
+                addedCount += 1
+            }
+        }
+
+        for id in secretIdsToWrite {
+            if let sec = secrets[id],
+               let secData = try? JSONEncoder().encode(sec),
+               let secStr = String(data: secData, encoding: .utf8) {
+                KeychainStore.save(secStr, account: "pve_secret_\(id)")
+            }
+        }
+
+        if let desired = restoredActiveId,
+           (overwrite || activeServerId == nil),
+           servers.contains(where: { $0.id == desired }) {
+            activeServerId = desired
+        } else if let cur = activeServerId, !servers.contains(where: { $0.id == cur }) {
+            activeServerId = servers.first?.id
+        } else if activeServerId == nil {
+            activeServerId = servers.first?.id
+        }
+
+        if let active = activeServerId {
+            UserDefaults.standard.set(active, forKey: "pve_active_server_id")
+        } else {
+            UserDefaults.standard.removeObject(forKey: "pve_active_server_id")
+        }
+        persistServers()
+        resetSession()
+        if activeServer != nil && WorkspaceManager.shared.isMounted(.nodePilot) {
+            await connectActiveServer(forceProbe: true)
+        }
+        return addedCount
+    }
+
     func enterDemoMode() {
         stopClusterPolling()
         DemoClusterStore.shared.reset()

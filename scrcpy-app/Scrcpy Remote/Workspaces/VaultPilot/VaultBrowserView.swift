@@ -178,6 +178,7 @@ private struct VaultDownsampledThumbnailView: View {
 struct VaultBrowserView: View {
     @ObservedObject private var store = VaultPilotStore.shared
     @ObservedObject private var appLock = AppLockManager.shared
+    @ObservedObject private var workspaceManager = WorkspaceManager.shared
 
     @State private var searchText = ""
     @State private var lastAutoPromptKey = ""
@@ -456,8 +457,10 @@ struct VaultBrowserView: View {
                     }
                 }
             }
-            .task(id: "\(store.selectedTab == .browser)-\(store.activeMount?.id ?? "")-\(store.cryptLockEpoch)-\(appLock.isLocked)") {
-                guard store.selectedTab == .browser, let mount = store.activeMount else { return }
+            .task(id: "\(workspaceManager.activeWorkspace == .vaultPilot)-\(store.selectedTab == .browser)-\(store.activeMount?.id ?? "")-\(store.cryptLockEpoch)-\(appLock.isLocked)") {
+                guard workspaceManager.activeWorkspace == .vaultPilot,
+                      store.selectedTab == .browser,
+                      let mount = store.activeMount else { return }
                 if store.isMountLocked(mount) {
                     guard !appLock.isLocked else { return }
                     let promptKey = "\(mount.id)-\(store.cryptLockEpoch)"
@@ -468,6 +471,24 @@ struct VaultBrowserView: View {
                     }
                 } else if store.entries.isEmpty && !store.isLoadingEntries {
                     await store.loadCurrentDirectory()
+                }
+            }
+            .onChange(of: store.cryptLockEpoch) { _ in
+                if let target = playingVideo, store.isMountLocked(target.mount) {
+                    playingVideo = nil
+                }
+                if let target = viewingImages, store.isMountLocked(target.mount) {
+                    viewingImages = nil
+                }
+                if let target = playingAudio, store.isMountLocked(target.mount) {
+                    playingAudio = nil
+                }
+                if let target = editingText, store.isMountLocked(target.mount) {
+                    editingText = nil
+                }
+                if let qURL = quickLookURL, store.activeMount?.isCrypt == true {
+                    try? FileManager.default.removeItem(at: qURL)
+                    quickLookURL = nil
                 }
             }
             .alert("新建文件夹", isPresented: $showNewFolderAlert) {
@@ -600,7 +621,12 @@ struct VaultBrowserView: View {
                     VaultTextEditorSheet(mount: target.mount, entry: target.entry)
                 }
             }
-            .sheet(isPresented: Binding(get: { quickLookURL != nil }, set: { if !$0 { quickLookURL = nil } })) {
+            .sheet(isPresented: Binding(get: { quickLookURL != nil }, set: { if !$0 {
+                if let old = quickLookURL {
+                    try? FileManager.default.removeItem(at: old)
+                }
+                quickLookURL = nil
+            } })) {
                 if let u = quickLookURL {
                     QuickLookPreviewSheet(url: u).ignoresSafeArea()
                 }

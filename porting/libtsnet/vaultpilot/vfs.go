@@ -382,6 +382,8 @@ func (l *limitedReadCloser) Close() error               { return l.c.Close() }
 
 func cleanVirtualPath(p string) string {
 	trimmed := strings.TrimSpace(p)
+	trimmed = strings.ReplaceAll(trimmed, "\x00", "")
+	trimmed = strings.ReplaceAll(trimmed, "\\", "/")
 	if trimmed == "" || trimmed == "." {
 		return "/"
 	}

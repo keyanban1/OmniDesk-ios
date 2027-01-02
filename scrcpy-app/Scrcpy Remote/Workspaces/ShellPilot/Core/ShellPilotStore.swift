@@ -1322,6 +1322,115 @@ final class ShellPilotStore: ObservableObject {
         persistSnippets()
     }
 
+    func replaceAllFromBackup(
+        hosts newHosts: [ShellHostProfile],
+        hostSecrets: [String: ShellHostSecrets],
+        keys newKeys: [ShellKeyItem],
+        keySecrets: [String: ShellKeySecrets],
+        snippets newSnippets: [ShellSnippet],
+        forwards newForwards: [ShellPortForwardProfile],
+        overwrite: Bool
+    ) async -> (hosts: Int, keys: Int, snippets: Int) {
+        var addedHosts = 0
+        var addedKeys = 0
+        var addedSnippets = 0
+        var hostSecretIds = Set<String>()
+        var keySecretIds = Set<String>()
+
+        if overwrite {
+            for tab in terminalTabs {
+                tab.disconnect()
+            }
+            terminalTabs.removeAll()
+            activeTerminalTabId = nil
+            isTerminalPresented = false
+
+            let runningFwdIds = Array(activeForwards.keys)
+            for fid in runningFwdIds {
+                await stopForward(id: fid)
+            }
+            for h in hosts { deleteHostSecrets(for: h.id) }
+            for k in keys { deleteKeySecrets(for: k.id) }
+
+            var dedupKeys: [ShellKeyItem] = []
+            var seenKeys = Set<String>()
+            for k in newKeys where seenKeys.insert(k.id).inserted {
+                dedupKeys.append(k)
+                keySecretIds.insert(k.id)
+            }
+            keys = dedupKeys
+            addedKeys = dedupKeys.count
+
+            var dedupHosts: [ShellHostProfile] = []
+            var seenHosts = Set<String>()
+            for h in newHosts where seenHosts.insert(h.id).inserted {
+                dedupHosts.append(h)
+                hostSecretIds.insert(h.id)
+            }
+            hosts = dedupHosts
+            addedHosts = dedupHosts.count
+
+            var dedupSnippets: [ShellSnippet] = []
+            var seenSnippets = Set<String>()
+            for sn in newSnippets where seenSnippets.insert(sn.id).inserted {
+                dedupSnippets.append(sn)
+            }
+            snippets = dedupSnippets
+            addedSnippets = dedupSnippets.count
+
+            var dedupForwards: [ShellPortForwardProfile] = []
+            var seenFwds = Set<String>()
+            for fw in newForwards where seenFwds.insert(fw.id).inserted {
+                dedupForwards.append(fw)
+            }
+            forwardRules = dedupForwards
+            probeResults = [:]
+            commandHistoryByHost = [:]
+        } else {
+            var existingKeys = Set(keys.map(\.id))
+            for k in newKeys where existingKeys.insert(k.id).inserted {
+                keys.append(k)
+                keySecretIds.insert(k.id)
+                addedKeys += 1
+            }
+
+            var existingHosts = Set(hosts.map(\.id))
+            for h in newHosts where existingHosts.insert(h.id).inserted {
+                hosts.append(h)
+                hostSecretIds.insert(h.id)
+                addedHosts += 1
+            }
+
+            var existingSnippets = Set(snippets.map(\.id))
+            for sn in newSnippets where existingSnippets.insert(sn.id).inserted {
+                snippets.append(sn)
+                addedSnippets += 1
+            }
+
+            var existingFwds = Set(forwardRules.map(\.id))
+            for fw in newForwards where existingFwds.insert(fw.id).inserted {
+                forwardRules.append(fw)
+            }
+        }
+
+        for id in keySecretIds {
+            if let ks = keySecrets[id] { saveKeySecrets(ks, for: id) }
+        }
+        for id in hostSecretIds {
+            if let hs = hostSecrets[id] { saveHostSecrets(hs, for: id) }
+        }
+
+        if !hosts.contains(where: { $0.id == selectedSFTPHostId }) {
+            selectedSFTPHostId = hosts.first?.id ?? ""
+        }
+        persistKeys()
+        persistHosts()
+        persistSnippets()
+        persistForwards()
+        persistCommandHistory()
+        return (addedHosts, addedKeys, addedSnippets)
+    }
+
     func runSnippetInActiveTerminal(_ snippet: ShellSnippet) {
         guard let tab = activeTerminalTab else {
             errorMessage = "当前没有已打开的终端标签页"

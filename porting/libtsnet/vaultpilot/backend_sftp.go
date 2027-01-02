@@ -761,7 +761,17 @@ func parseSFTPNameEntries(body []byte, parentDir string) ([]FileEntry, error) {
 	}
 	count := binary.BigEndian.Uint32(body[4:8])
 	cur := body[8:]
-	out := make([]FileEntry, 0, count)
+	capHint := len(cur) / 16
+	if capHint < 16 {
+		capHint = 16
+	}
+	if capHint > 4096 {
+		capHint = 4096
+	}
+	if uint64(count) < uint64(capHint) {
+		capHint = int(count)
+	}
+	out := make([]FileEntry, 0, capHint)
 	for i := uint32(0); i < count; i++ {
 		name, next, err := readStr(cur)
 		if err != nil {

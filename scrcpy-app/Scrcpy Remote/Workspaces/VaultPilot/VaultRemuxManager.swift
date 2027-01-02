@@ -110,8 +110,8 @@ final class VaultRemuxManager {
         }
 
         let base = BridgeClient.shared.baseURLString
-        let token = BridgeClient.shared.currentToken.addingPercentEncoding(withAllowedCharacters: .urlQueryAllowed) ?? BridgeClient.shared.currentToken
-        guard let hlsURL = URL(string: "\(base)/_bridge/vault/hls/\(sessionId)/index.m3u8?token=\(token)") else {
+        let scoped = VaultPilotStore.scopedHLSToken(masterToken: BridgeClient.shared.currentToken, sessionId: sessionId)
+        guard let hlsURL = URL(string: "\(base)/_bridge/vault/hls/\(sessionId)/index.m3u8?token=\(scoped)") else {
             await stopSession(sessionId)
             throw NSError(domain: "VaultRemuxManager", code: -2, userInfo: [NSLocalizedDescriptionKey: "无法生成本地 HLS 播放地址"])
         }

@@ -373,6 +373,62 @@ struct VaultTransferItem: Codable, Identifiable, Equatable {
     var state: VaultTransferState = .running
     var errorMessage: String? = nil
     var createdAt: Date = Date()
+    var isCrypt: Bool = false
+
+    enum CodingKeys: String, CodingKey {
+        case id, direction, filename, mountId, mountName, remotePath, localRelativePath
+        case receivedBytes, totalBytes, speedBytesPerSec, state, errorMessage, createdAt, isCrypt
+    }
+
+    init(
+        id: String = UUID().uuidString,
+        direction: VaultTransferDirection,
+        filename: String,
+        mountId: String,
+        mountName: String,
+        remotePath: String,
+        localRelativePath: String = "",
+        receivedBytes: Int64 = 0,
+        totalBytes: Int64 = 0,
+        speedBytesPerSec: Int64 = 0,
+        state: VaultTransferState = .running,
+        errorMessage: String? = nil,
+        createdAt: Date = Date(),
+        isCrypt: Bool = false
+    ) {
+        self.id = id
+        self.direction = direction
+        self.filename = filename
+        self.mountId = mountId
+        self.mountName = mountName
+        self.remotePath = remotePath
+        self.localRelativePath = localRelativePath
+        self.receivedBytes = receivedBytes
+        self.totalBytes = totalBytes
+        self.speedBytesPerSec = speedBytesPerSec
+        self.state = state
+        self.errorMessage = errorMessage
+        self.createdAt = createdAt
+        self.isCrypt = isCrypt
+    }
+
+    init(from decoder: Decoder) throws {
+        let c = try decoder.container(keyedBy: CodingKeys.self)
+        id = try c.decodeIfPresent(String.self, forKey: .id) ?? UUID().uuidString
+        direction = try c.decodeIfPresent(VaultTransferDirection.self, forKey: .direction) ?? .download
+        filename = try c.decodeIfPresent(String.self, forKey: .filename) ?? ""
+        mountId = try c.decodeIfPresent(String.self, forKey: .mountId) ?? ""
+        mountName = try c.decodeIfPresent(String.self, forKey: .mountName) ?? ""
+        remotePath = try c.decodeIfPresent(String.self, forKey: .remotePath) ?? ""
+        localRelativePath = try c.decodeIfPresent(String.self, forKey: .localRelativePath) ?? ""
+        receivedBytes = try c.decodeIfPresent(Int64.self, forKey: .receivedBytes) ?? 0
+        totalBytes = try c.decodeIfPresent(Int64.self, forKey: .totalBytes) ?? 0
+        speedBytesPerSec = try c.decodeIfPresent(Int64.self, forKey: .speedBytesPerSec) ?? 0
+        state = try c.decodeIfPresent(VaultTransferState.self, forKey: .state) ?? .completed
+        errorMessage = try c.decodeIfPresent(String.self, forKey: .errorMessage)
+        createdAt = try c.decodeIfPresent(Date.self, forKey: .createdAt) ?? Date()
+        isCrypt = try c.decodeIfPresent(Bool.self, forKey: .isCrypt) ?? false
+    }
 
     var progress: Double {
         guard totalBytes > 0 else { return state == .completed ? 1.0 : 0.0 }

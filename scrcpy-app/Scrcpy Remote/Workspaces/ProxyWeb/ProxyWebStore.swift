@@ -258,6 +258,92 @@ final class ProxyWebStore: ObservableObject {
         UserDefaults.standard.removeObject(forKey: Keys.recentURLs)
     }
 
+    @discardableResult
+    func replaceAllFromBackup(
+        profiles newProfiles: [ProxyProfile],
+        passwords: [String: String],
+        bookmarks newBookmarks: [ProxyBookmark],
+        activeProfileId restoredActiveId: String?,
+        isIncognito restoredIncognito: Bool?,
+        allowSelfSignedWebCert restoredSelfSigned: Bool?,
+        defaultDesktopMode restoredDesktop: Bool?,
+        incognitoTimezone restoredTZ: String?,
+        incognitoLanguage restoredLang: String?,
+        incognitoBlockWebRTC restoredWebRTC: Bool?,
+        overwrite: Bool
+    ) async -> Int {
+        var addedCount = 0
+        var passwordIdsToWrite = Set<String>()
+
+        if overwrite {
+            for p in customProfiles {
+                KeychainStore.delete(account: passwordKey(for: p.id))
+            }
+            var dedup: [ProxyProfile] = []
+            var seen = Set<String>()
+            for p in newProfiles where seen.insert(p.id).inserted {
+                dedup.append(p)
+                passwordIdsToWrite.insert(p.id)
+            }
+            customProfiles = dedup
+            addedCount = dedup.count
+
+            var dedupBm: [ProxyBookmark] = []
+            var seenBmURLs = Set<String>()
+            for bm in newBookmarks where seenBmURLs.insert(bm.url.lowercased()).inserted {
+                dedupBm.append(bm)
+            }
+            bookmarks = dedupBm
+        } else {
+            var existingIds = Set(customProfiles.map(\.id))
+            for p in newProfiles where existingIds.insert(p.id).inserted {
+                customProfiles.append(p)
+                passwordIdsToWrite.insert(p.id)
+                addedCount += 1
+            }
+            var existingBmURLs = Set(bookmarks.map { $0.url.lowercased() })
+            for bm in newBookmarks where existingBmURLs.insert(bm.url.lowercased()).inserted {
+                bookmarks.append(bm)
+            }
+        }
+
+        for id in passwordIdsToWrite {
+            if let pwd = passwords[id] {
+                savePassword(pwd, for: id)
+            }
+        }
+
+        if overwrite {
+            if let v = restoredIncognito { isIncognito = v }
+            if let v = restoredSelfSigned { allowSelfSignedWebCert = v }
+            if let v = restoredDesktop { defaultDesktopMode = v }
+            if let v = restoredTZ { incognitoFingerprintTimezone = v }
+            if let v = restoredLang { incognitoFingerprintLanguage = v }
+            if let v = restoredWebRTC { incognitoBlockWebRTC = v }
+        } else {
+            if incognitoFingerprintTimezone == ProxyFingerprintTimezoneOption.systemID, let v = restoredTZ {
+                incognitoFingerprintTimezone = v
+            }
+            if incognitoFingerprintLanguage == ProxyFingerprintLanguageOption.systemID, let v = restoredLang {
+                incognitoFingerprintLanguage = v
+            }
+        }
+
+        if let targetActive = restoredActiveId,
+           (overwrite || activeProfileId == ProxyProfile.builtinAutoID),
+           allProfiles.contains(where: { $0.id == targetActive }) {
+            activeProfileId = targetActive
+        } else if !allProfiles.contains(where: { $0.id == activeProfileId }) {
+            activeProfileId = ProxyProfile.builtinAutoID
+        }
+        UserDefaults.standard.set(activeProfileId, forKey: Keys.activeProfileId)
+        testResults = [:]
+        persistProfiles()
+        persistBookmarks()
+        _ = await applyActiveProfileToRelay()
+        return addedCount
+    }
+
     // MARK: - Go Relay Lifecycle & Testing
 
     private var applyRelayGeneration: UInt64 = 0

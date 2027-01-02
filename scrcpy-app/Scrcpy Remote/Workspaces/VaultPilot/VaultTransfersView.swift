@@ -88,7 +88,26 @@ struct VaultTransfersView: View {
             } message: {
                 Text(alertMsg)
             }
+            .onChange(of: store.cryptLockEpoch) { _ in
+                if let target = resumeTarget, store.isMountLocked(target.mount) {
+                    resumeTarget = nil
+                }
+                previewURL = nil
+                shareURL = nil
+            }
         }
+    }
+
+    private func isTransferCrypt(_ item: VaultTransferItem) -> Bool {
+        item.isCrypt || store.crypts.contains(where: { $0.id == item.mountId })
+    }
+
+    private func authorizeOfflineItemIfNeeded(_ item: VaultTransferItem, actionLabel: String) async -> Bool {
+        guard isTransferCrypt(item) else { return true }
+        return await store.authenticateForCryptAction(
+            cryptId: item.mountId,
+            reason: "验证身份以\(actionLabel)加密盘离线文件「\(item.filename)」"
+        )
     }
 
     @ViewBuilder
@@ -199,7 +218,11 @@ struct VaultTransfersView: View {
             } else if item.state == .completed, let localURL {
                 HStack(spacing: 8) {
                     Button {
-                        previewURL = localURL
+                        Task {
+                            if await authorizeOfflineItemIfNeeded(item, actionLabel: "预览") {
+                                previewURL = localURL
+                            }
+                        }
                     } label: {
                         Label("预览", systemImage: "eye")
                             .font(.caption.weight(.semibold))
@@ -210,7 +233,11 @@ struct VaultTransfersView: View {
 
                     if item.canSaveToPhotos {
                         Button {
-                            saveToPhotos(item: item, url: localURL)
+                            Task {
+                                if await authorizeOfflineItemIfNeeded(item, actionLabel: "保存") {
+                                    saveToPhotos(item: item, url: localURL)
+                                }
+                            }
                         } label: {
                             if savingPhotoID == item.id {
                                 ProgressView().controlSize(.mini).frame(maxWidth: .infinity)
@@ -227,7 +254,11 @@ struct VaultTransfersView: View {
                     }
 
                     Button {
-                        shareURL = localURL
+                        Task {
+                            if await authorizeOfflineItemIfNeeded(item, actionLabel: "分享") {
+                                shareURL = localURL
+                            }
+                        }
                     } label: {
                         Label("分享", systemImage: "square.and.arrow.up")
                             .font(.caption.weight(.semibold))
@@ -261,17 +292,18 @@ struct VaultTransfersView: View {
             .pveCard()
         } else {
             ForEach(store.playbackHistory) { rec in
+                let isRedacted = rec.encrypted && store.isCryptIdLocked(rec.mountId)
                 HStack(spacing: 12) {
                     ZStack {
                         RoundedRectangle(cornerRadius: 10, style: .continuous)
                             .fill((rec.encrypted ? Color.purple : Color.orange).opacity(0.16))
                             .frame(width: 42, height: 42)
-                        Image(systemName: rec.encrypted ? "lock.rectangle.on.rectangle.fill" : "play.rectangle.fill")
+                        Image(systemName: isRedacted ? "lock.fill" : (rec.encrypted ? "lock.rectangle.on.rectangle.fill" : "play.rectangle.fill"))
                             .foregroundStyle(rec.encrypted ? Color.purple : Color.orange)
                     }
 
                     VStack(alignment: .leading, spacing: 4) {
-                        Text(rec.filename)
+                        Text(isRedacted ? "🔒 加密视频（验证身份后查看）" : rec.filename)
                             .font(.subheadline.weight(.semibold))
                             .lineLimit(1)
                         HStack(spacing: 6) {

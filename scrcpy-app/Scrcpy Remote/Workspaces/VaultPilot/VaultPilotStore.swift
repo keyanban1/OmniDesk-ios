@@ -8,6 +8,7 @@
 //
 
 import Combine
+import CryptoKit
 import Foundation
 import Photos
 import SwiftUI
@@ -95,9 +96,16 @@ final class VaultPilotStore: ObservableObject {
         ensureDownloadsDir()
         loadAll()
         NotificationCenter.default.publisher(for: UIApplication.didEnterBackgroundNotification)
-            .receive(on: DispatchQueue.main)
             .sink { [weak self] _ in
-                self?.lockAllCryptMounts()
+                if Thread.isMainThread {
+                    MainActor.assumeIsolated {
+                        self?.lockAllCryptMounts()
+                    }
+                } else {
+                    DispatchQueue.main.async {
+                        self?.lockAllCryptMounts()
+                    }
+                }
             }
             .store(in: &lifecycleCancellables)
     }
@@ -187,6 +195,10 @@ final class VaultPilotStore: ObservableObject {
     }
 
     func setRequireBiometricForCrypt(_ enabled: Bool) async -> Bool {
+        guard !isAuthenticatingCrypt else { return false }
+        isAuthenticatingCrypt = true
+        defer { isAuthenticatingCrypt = false }
+
         let reason = enabled
             ? "验证身份以开启 Crypt 解密目录生物认证保护"
             : "验证身份以关闭 Crypt 解密目录生物认证保护"
@@ -205,6 +217,30 @@ final class VaultPilotStore: ObservableObject {
         }
     }
 
+    /// Authenticates owner for sensitive Crypt operations (editing, testing, deleting, offline crypt file preview).
+    func authenticateForCryptAction(cryptId: String? = nil, reason: String) async -> Bool {
+        guard requireBiometricForCrypt else { return true }
+        if let cid = cryptId, unlockedCryptIds.contains(cid) {
+            return true
+        }
+        guard !isAuthenticatingCrypt else { return false }
+        isAuthenticatingCrypt = true
+        cryptAuthError = nil
+        defer { isAuthenticatingCrypt = false }
+
+        let res = await AppLockManager.shared.authenticateOwner(reason: reason)
+        if res.success {
+            if let cid = cryptId {
+                unlockedCryptIds.insert(cid)
+            }
+            cryptAuthError = nil
+            return true
+        } else {
+            cryptAuthError = res.errorMessage
+            return false
+        }
+    }
+
     func lockAllCryptMounts() {
         let hadUnlocked = !unlockedCryptIds.isEmpty
         unlockedCryptIds.removeAll()
@@ -215,12 +251,36 @@ final class VaultPilotStore: ObservableObject {
             inFlightListKey = nil
             entries = []
             browserError = nil
-            VaultThumbnailCache.shared.clear()
-        } else if hadUnlocked {
-            VaultThumbnailCache.shared.clear()
         }
         if hadUnlocked || (activeMount?.isCrypt == true && requireBiometricForCrypt) {
+            VaultThumbnailCache.shared.clear()
+            VaultGalleryImageCache.shared.clear()
+            let previewCacheDir = FileManager.default.temporaryDirectory
+                .appendingPathComponent("VaultPreviewCache", isDirectory: true)
+            try? FileManager.default.removeItem(at: previewCacheDir)
+            Task { await VaultRemuxManager.shared.stopAllSessions() }
             cryptLockEpoch &+= 1
+        }
+    }
+
+    func applyRestoredPreferences(
+        requireBiometricForCrypt: Bool?,
+        isGridMode: Bool?,
+        sortBy rawSort: String?,
+        showThumbnails: Bool?
+    ) {
+        if let bio = requireBiometricForCrypt {
+            self.requireBiometricForCrypt = bio
+            UserDefaults.standard.set(bio, forKey: Keys.requireBiometricForCrypt)
+        }
+        if let grid = isGridMode {
+            self.isGridMode = grid
+        }
+        if let rawSort, let parsed = VaultBrowserSort(rawValue: rawSort) {
+            self.sortBy = parsed
+        }
+        if let thumbs = showThumbnails {
+            self.showThumbnails = thumbs
         }
     }
 
@@ -285,13 +345,22 @@ final class VaultPilotStore: ObservableObject {
         for cid in orphanCryptIds {
             KeychainStore.delete(account: cryptSecretsAccount(cid))
             testResults.removeValue(forKey: cid)
+            unlockedCryptIds.remove(cid)
         }
         crypts.removeAll { $0.sourceId == id }
-        if activeMountId == id || orphanCryptIds.contains(activeMountId ?? "") {
+        let removedIds = Set([id] + orphanCryptIds)
+        if let activeId = activeMountId, removedIds.contains(activeId) {
+            inFlightListTask?.cancel()
+            inFlightListTask = nil
+            inFlightListKey = nil
             activeMountId = allMounts.first?.id
             currentPath = "/"
             entries = []
+            browserError = nil
         }
+        VaultThumbnailCache.shared.clear()
+        VaultGalleryImageCache.shared.clear()
+        VaultPhotoSyncManager.shared.handleMountsDeleted(removedIds)
         persistSources()
         persistCrypts()
         await syncMountsToGo()
@@ -306,6 +375,8 @@ final class VaultPilotStore: ObservableObject {
             crypts.insert(updated, at: 0)
         }
         saveCryptSecrets(secrets, for: updated.id)
+        VaultThumbnailCache.shared.clear()
+        VaultGalleryImageCache.shared.clear()
         persistCrypts()
         await syncMountsToGo()
     }
@@ -314,11 +385,19 @@ final class VaultPilotStore: ObservableObject {
         crypts.removeAll { $0.id == id }
         KeychainStore.delete(account: cryptSecretsAccount(id))
         testResults.removeValue(forKey: id)
+        unlockedCryptIds.remove(id)
         if activeMountId == id {
+            inFlightListTask?.cancel()
+            inFlightListTask = nil
+            inFlightListKey = nil
             activeMountId = allMounts.first?.id
             currentPath = "/"
             entries = []
+            browserError = nil
         }
+        VaultThumbnailCache.shared.clear()
+        VaultGalleryImageCache.shared.clear()
+        VaultPhotoSyncManager.shared.handleMountsDeleted([id])
         persistCrypts()
         await syncMountsToGo()
     }
@@ -684,25 +763,80 @@ final class VaultPilotStore: ObservableObject {
         await loadCurrentDirectory()
     }
 
+    private static let strictQueryValueAllowed: CharacterSet = {
+        var cs = CharacterSet.alphanumerics
+        cs.insert(charactersIn: "-._~")
+        return cs
+    }()
+
+    nonisolated static func cleanVirtualPath(_ raw: String) -> String {
+        let trimmed = raw
+            .trimmingCharacters(in: .whitespacesAndNewlines)
+            .replacingOccurrences(of: "\0", with: "")
+            .replacingOccurrences(of: "\\", with: "/")
+        if trimmed.isEmpty || trimmed == "." {
+            return "/"
+        }
+        var stack: [Substring] = []
+        for seg in trimmed.split(separator: "/") {
+            if seg.isEmpty || seg == "." { continue }
+            if seg == ".." {
+                if !stack.isEmpty { stack.removeLast() }
+            } else {
+                stack.append(seg)
+            }
+        }
+        return stack.isEmpty ? "/" : "/" + stack.joined(separator: "/")
+    }
+
+    nonisolated static func scopedStreamToken(masterToken: String, mountId: String, remotePath: String) -> String {
+        let key = SymmetricKey(data: Data(masterToken.utf8))
+        let cleanMount = mountId.trimmingCharacters(in: .whitespacesAndNewlines)
+        let msg = "stream\0\(cleanMount)\0\(cleanVirtualPath(remotePath))"
+        let digest = HMAC<SHA256>.authenticationCode(for: Data(msg.utf8), using: key)
+        return "vs1." + digest.map { String(format: "%02x", $0) }.joined()
+    }
+
+    nonisolated static func scopedHLSToken(masterToken: String, sessionId: String) -> String {
+        let key = SymmetricKey(data: Data(masterToken.utf8))
+        let cleanSid = sessionId.trimmingCharacters(in: .whitespacesAndNewlines)
+        let msg = "hls\0\(cleanSid)"
+        let digest = HMAC<SHA256>.authenticationCode(for: Data(msg.utf8), using: key)
+        return "vh1." + digest.map { String(format: "%02x", $0) }.joined()
+    }
+
     func streamURL(mountId: String, remotePath: String) -> URL? {
         guard BridgeClient.shared.isStarted else { return nil }
         let base = BridgeClient.shared.baseURLString
-        let rawName = (remotePath as NSString).lastPathComponent
+        let cleanPath = Self.cleanVirtualPath(remotePath)
+        let rawName = (cleanPath as NSString).lastPathComponent
         let safeName = (rawName.isEmpty || rawName == "/") ? "media" : rawName.replacingOccurrences(of: "/", with: "_")
+        let scoped = Self.scopedStreamToken(
+            masterToken: BridgeClient.shared.currentToken,
+            mountId: mountId,
+            remotePath: cleanPath
+        )
+        let encMount = mountId.addingPercentEncoding(withAllowedCharacters: Self.strictQueryValueAllowed) ?? mountId
+        let encPath = cleanPath.addingPercentEncoding(withAllowedCharacters: Self.strictQueryValueAllowed) ?? cleanPath
+        let encToken = scoped.addingPercentEncoding(withAllowedCharacters: Self.strictQueryValueAllowed) ?? scoped
+
         var comps = URLComponents(string: base)
         comps?.path = "/_bridge/vault/stream/\(safeName)"
-        comps?.queryItems = [
-            URLQueryItem(name: "mountId", value: mountId),
-            URLQueryItem(name: "path", value: remotePath),
-            URLQueryItem(name: "token", value: BridgeClient.shared.currentToken)
-        ]
+        comps?.percentEncodedQuery = "mountId=\(encMount)&path=\(encPath)&token=\(encToken)"
         return comps?.url
+    }
+
+    private func ensureMountUnlockedOrThrow(_ mountId: String) throws {
+        if let m = allMounts.first(where: { $0.id == mountId }), isMountLocked(m) {
+            throw NSError(domain: "VaultPilotStore", code: 401, userInfo: [NSLocalizedDescriptionKey: "加密目录已锁定，请先验证身份"])
+        }
     }
 
     func createFolder(named name: String) async throws {
         guard let mount = activeMount else { return }
+        try ensureMountUnlockedOrThrow(mount.id)
         let clean = name.trimmingCharacters(in: .whitespacesAndNewlines).replacingOccurrences(of: "/", with: "_")
-        guard !clean.isEmpty else { return }
+        guard !clean.isEmpty, clean != ".", clean != ".." else { return }
         let target = joinPath(currentPath, clean)
         struct MkdirReq: Encodable { let mountId: String; let path: String }
         struct OkResp: Decodable { let ok: Bool? }
@@ -717,8 +851,9 @@ final class VaultPilotStore: ObservableObject {
 
     func renameEntry(_ entry: VaultFileEntry, to newName: String) async throws {
         guard let mount = activeMount else { return }
+        try ensureMountUnlockedOrThrow(mount.id)
         let clean = newName.trimmingCharacters(in: .whitespacesAndNewlines).replacingOccurrences(of: "/", with: "_")
-        guard !clean.isEmpty, clean != entry.name else { return }
+        guard !clean.isEmpty, clean != ".", clean != "..", clean != entry.name else { return }
         let parent = (entry.path as NSString).deletingLastPathComponent
         let newPath = joinPath(parent.isEmpty ? "/" : parent, clean)
         struct RenameReq: Encodable { let mountId: String; let oldPath: String; let newPath: String }
@@ -734,6 +869,7 @@ final class VaultPilotStore: ObservableObject {
 
     func deleteEntry(_ entry: VaultFileEntry) async throws {
         guard let mount = activeMount else { return }
+        try ensureMountUnlockedOrThrow(mount.id)
         struct DelReq: Encodable { let mountId: String; let path: String; let isDir: Bool }
         struct OkResp: Decodable { let ok: Bool? }
         try BridgeClient.shared.ensureRunning()
@@ -746,6 +882,7 @@ final class VaultPilotStore: ObservableObject {
     }
 
     func readTextFile(mountId: String, remotePath: String) async throws -> VaultTextReadResponse {
+        try ensureMountUnlockedOrThrow(mountId)
         try BridgeClient.shared.ensureRunning()
         struct ReadReq: Encodable { let mountId: String; let path: String }
         return try await BridgeClient.shared.requestEncodableJSON(
@@ -757,6 +894,7 @@ final class VaultPilotStore: ObservableObject {
     }
 
     func writeTextFile(mountId: String, remotePath: String, content: String) async throws {
+        try ensureMountUnlockedOrThrow(mountId)
         try BridgeClient.shared.ensureRunning()
         struct WriteReq: Encodable { let mountId: String; let path: String; let content: String }
         struct OkResp: Decodable { let ok: Bool? }
@@ -777,6 +915,7 @@ final class VaultPilotStore: ObservableObject {
     }
 
     func downloadToTempCache(mountId: String, entry: VaultFileEntry) async throws -> URL {
+        try ensureMountUnlockedOrThrow(mountId)
         try BridgeClient.shared.ensureRunning()
         await syncMountsToGo()
         let cacheDir = FileManager.default.temporaryDirectory.appendingPathComponent("VaultPreviewCache", isDirectory: true)
@@ -804,6 +943,7 @@ final class VaultPilotStore: ObservableObject {
 
     @discardableResult
     func startDownload(mount: VaultMountItem, entry: VaultFileEntry) -> String {
+        guard !isMountLocked(mount) else { return "" }
         ensureDownloadsDir()
         let id = UUID().uuidString
         let destURL = uniqueDestinationURL(for: sanitizeFilename(entry.name))
@@ -817,7 +957,8 @@ final class VaultPilotStore: ObservableObject {
             localRelativePath: destURL.lastPathComponent,
             receivedBytes: 0,
             totalBytes: max(0, entry.size),
-            state: .running
+            state: .running,
+            isCrypt: mount.isCrypt
         )
         transfers.insert(item, at: 0)
         persistTransfers()
@@ -1073,33 +1214,82 @@ final class VaultPilotStore: ObservableObject {
 
     // MARK: - Backup Support (for OmniDeskBackupManager)
 
+    @discardableResult
     func replaceAllFromBackup(
         sources newSources: [VaultSourceProfile],
         sourceSecrets: [String: VaultSourceSecrets],
         crypts newCrypts: [VaultCryptProfile],
         cryptSecrets: [String: VaultCryptSecrets],
         overwrite: Bool
-    ) async {
+    ) async -> (addedSources: Int, addedCrypts: Int) {
+        var addedSources = 0
+        var addedCrypts = 0
+        var secretSrcIdsToWrite = Set<String>()
+        var secretCryptIdsToWrite = Set<String>()
+
         if overwrite {
             for s in sources { KeychainStore.delete(account: sourceSecretsAccount(s.id)) }
             for c in crypts { KeychainStore.delete(account: cryptSecretsAccount(c.id)) }
-            sources = newSources
-            crypts = newCrypts
-        } else {
-            let existingSrcIds = Set(sources.map(\.id))
-            for s in newSources where !existingSrcIds.contains(s.id) {
-                sources.append(s)
+            var dedupSrc: [VaultSourceProfile] = []
+            var seenSrc = Set<String>()
+            for s in newSources where seenSrc.insert(s.id).inserted {
+                dedupSrc.append(s)
+                secretSrcIdsToWrite.insert(s.id)
             }
-            let existingCryptIds = Set(crypts.map(\.id))
-            for c in newCrypts where !existingCryptIds.contains(c.id) {
+            var dedupCrypt: [VaultCryptProfile] = []
+            var seenCrypt = Set<String>()
+            for c in newCrypts where seenCrypt.insert(c.id).inserted {
+                dedupCrypt.append(c)
+                secretCryptIdsToWrite.insert(c.id)
+            }
+            sources = dedupSrc
+            crypts = dedupCrypt
+            addedSources = dedupSrc.count
+            addedCrypts = dedupCrypt.count
+        } else {
+            var existingSrcIds = Set(sources.map(\.id))
+            for s in newSources where existingSrcIds.insert(s.id).inserted {
+                sources.append(s)
+                secretSrcIdsToWrite.insert(s.id)
+                addedSources += 1
+            }
+            var existingCryptIds = Set(crypts.map(\.id))
+            for c in newCrypts where existingCryptIds.insert(c.id).inserted {
                 crypts.append(c)
+                secretCryptIdsToWrite.insert(c.id)
+                addedCrypts += 1
             }
         }
-        for (id, sec) in sourceSecrets { saveSourceSecrets(sec, for: id) }
-        for (id, sec) in cryptSecrets { saveCryptSecrets(sec, for: id) }
+
+        // Only save Keychain secrets for newly imported (or overwritten) IDs — never clobber existing secrets in merge mode.
+        for id in secretSrcIdsToWrite {
+            if let sec = sourceSecrets[id] {
+                saveSourceSecrets(sec, for: id)
+            }
+        }
+        for id in secretCryptIdsToWrite {
+            if let sec = cryptSecrets[id] {
+                saveCryptSecrets(sec, for: id)
+            }
+        }
+
+        // Re-lock crypts and clear stale browser / cache state cleanly.
+        lockAllCryptMounts()
+        inFlightListTask?.cancel()
+        inFlightListTask = nil
+        inFlightListKey = nil
+        if overwrite || activeMountId == nil || !allMounts.contains(where: { $0.id == activeMountId }) {
+            activeMountId = allMounts.first?.id
+            currentPath = "/"
+            entries = []
+            browserError = nil
+        }
+        testResults = [:]
+
         persistSources()
         persistCrypts()
         await syncMountsToGo()
+        return (addedSources, addedCrypts)
     }
 
     // MARK: - Persistence & Helpers

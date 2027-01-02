@@ -296,3 +296,97 @@ func TestWebDAVPlusRcloneCryptEndToEndRangeStream(t *testing.T) {
 		t.Fatalf("unexpected nested crypt list: %+v", nestedList.Entries)
 	}
 }
+
+func TestVaultPilotSecurityGuards(t *testing.T) {
+	// 1. cleanVirtualPath normalizes backslashes & NUL bytes (prevents SMB BasePath escape)
+	if got := cleanVirtualPath(`/\..\..\etc\passwd`); got != "/etc/passwd" {
+		t.Fatalf("cleanVirtualPath failed to neutralize backslash traversal: got %q", got)
+	}
+	if got := cleanVirtualPath("/a\x00/b"); got != "/a/b" {
+		t.Fatalf("cleanVirtualPath failed to strip NUL: got %q", got)
+	}
+
+	// 2. Scoped stream & HLS tokens are locked to exact (mountID, path) / sessionID
+	master := "super-secret-master-token"
+	streamTok := BuildScopedStreamToken(master, "m1", "/movies/demo.mp4")
+	if !VerifyScopedStreamToken(master, streamTok, "m1", "/movies/demo.mp4") {
+		t.Fatalf("expected valid scoped stream token")
+	}
+	if VerifyScopedStreamToken(master, streamTok, "m1", "/movies/other.mp4") {
+		t.Fatalf("scoped stream token must not authorize a different path")
+	}
+	if VerifyScopedStreamToken(master, streamTok, "m2", "/movies/demo.mp4") {
+		t.Fatalf("scoped stream token must not authorize a different mount")
+	}
+
+	hlsTok := BuildScopedHLSToken(master, "sess123")
+	if !VerifyScopedHLSToken(master, hlsTok, "sess123") {
+		t.Fatalf("expected valid scoped HLS token")
+	}
+	if VerifyScopedHLSToken(master, hlsTok, "sess999") {
+		t.Fatalf("scoped HLS token must not authorize a different session")
+	}
+
+	// 3. Root deletion guard & HLS/Download confinement
+	mgr := NewManager(nil, nil)
+	defer mgr.Stop()
+	srv := httptest.NewServer(mgr)
+	defer srv.Close()
+
+	delRootBody, _ := json.Marshal(map[string]any{"mountId": "any", "path": "/", "isDir": true})
+	delResp, err := http.Post(srv.URL+"/delete", "application/json", bytes.NewReader(delRootBody))
+	if err != nil {
+		t.Fatalf("delete root request error: %v", err)
+	}
+	_ = delResp.Body.Close()
+	if delResp.StatusCode != http.StatusBadRequest {
+		t.Fatalf("expected 400 Bad Request when deleting root /, got %d", delResp.StatusCode)
+	}
+
+	// Reject HLS registration outside TempDir/VaultHLS
+	outsideDir := t.TempDir()
+	regBadBody, _ := json.Marshal(map[string]any{"sessionId": "s1", "dir": outsideDir})
+	regBadResp, err := http.Post(srv.URL+"/hls/register", "application/json", bytes.NewReader(regBadBody))
+	if err != nil {
+		t.Fatalf("hls register error: %v", err)
+	}
+	_ = regBadResp.Body.Close()
+	if regBadResp.StatusCode != http.StatusBadRequest {
+		t.Fatalf("expected 400 Bad Request for HLS dir outside VaultHLS, got %d", regBadResp.StatusCode)
+	}
+
+	// Allow HLS registration inside TempDir/VaultHLS, and block non-HLS extension reads (.txt)
+	hlsBase := filepath.Join(os.TempDir(), "VaultHLS", "test-sec-"+fmt.Sprint(time.Now().UnixNano()))
+	if err := os.MkdirAll(hlsBase, 0o755); err != nil {
+		t.Fatal(err)
+	}
+	defer os.RemoveAll(hlsBase)
+	_ = os.WriteFile(filepath.Join(hlsBase, "secret.txt"), []byte("nope"), 0o600)
+	_ = os.WriteFile(filepath.Join(hlsBase, "index.m3u8"), []byte("#EXTM3U\nseg_0.ts\n"), 0o600)
+
+	regGoodBody, _ := json.Marshal(map[string]any{"sessionId": "s2", "dir": hlsBase})
+	regGoodResp, err := http.Post(srv.URL+"/hls/register", "application/json", bytes.NewReader(regGoodBody))
+	if err != nil || regGoodResp.StatusCode != http.StatusOK {
+		t.Fatalf("expected 200 for valid VaultHLS dir, err=%v status=%d", err, regGoodResp.StatusCode)
+	}
+	_ = regGoodResp.Body.Close()
+
+	txtResp, err := http.Get(srv.URL + "/hls/s2/secret.txt")
+	if err != nil {
+		t.Fatalf("hls secret.txt get error: %v", err)
+	}
+	_ = txtResp.Body.Close()
+	if txtResp.StatusCode != http.StatusNotFound {
+		t.Fatalf("expected 404 for disallowed extension .txt in HLS handler, got %d", txtResp.StatusCode)
+	}
+
+	m3u8Resp, err := http.Get(srv.URL + "/hls/s2/index.m3u8?token=" + hlsTok)
+	if err != nil || m3u8Resp.StatusCode != http.StatusOK {
+		t.Fatalf("expected 200 for valid index.m3u8, err=%v status=%d", err, m3u8Resp.StatusCode)
+	}
+	m3u8Raw, _ := io.ReadAll(m3u8Resp.Body)
+	_ = m3u8Resp.Body.Close()
+	if !strings.Contains(string(m3u8Raw), "seg_0.ts?token="+hlsTok) {
+		t.Fatalf("expected scoped HLS token rewritten into playlist, got %q", string(m3u8Raw))
+	}
+}

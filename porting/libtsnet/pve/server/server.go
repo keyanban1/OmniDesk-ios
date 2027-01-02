@@ -10,6 +10,7 @@ import (
 	"fmt"
 	"net"
 	"net/http"
+	"net/url"
 	"strconv"
 	"strings"
 	"sync"
@@ -389,7 +390,7 @@ func (s *BridgeServer) buildMux() http.Handler {
 
 	mux.Handle("/_bridge/docker/", s.requireAuth(http.StripPrefix("/_bridge/docker", s.dockerPilot)))
 	mux.Handle("/_bridge/shell/", s.requireAuth(http.StripPrefix("/_bridge/shell", s.shellPilot)))
-	mux.Handle("/_bridge/vault/", s.requireAuth(http.StripPrefix("/_bridge/vault", s.vaultPilot)))
+	mux.Handle("/_bridge/vault/", s.requireVaultAuth(http.StripPrefix("/_bridge/vault", s.vaultPilot)))
 
 	return withLoopbackCORS(mux)
 }
@@ -397,17 +398,19 @@ func (s *BridgeServer) buildMux() http.Handler {
 func withLoopbackCORS(next http.Handler) http.Handler {
 	return http.HandlerFunc(func(w http.ResponseWriter, r *http.Request) {
 		origin := r.Header.Get("Origin")
-		if strings.HasPrefix(origin, "http://localhost:") ||
-			strings.HasPrefix(origin, "http://127.0.0.1:") ||
-			origin == "http://localhost" ||
-			origin == "http://127.0.0.1" {
-			w.Header().Set("Access-Control-Allow-Origin", origin)
-			w.Header().Set("Vary", "Origin")
-			w.Header().Set("Access-Control-Allow-Methods", "GET, POST, PUT, DELETE, OPTIONS")
-			w.Header().Set("Access-Control-Allow-Headers", "Content-Type, X-Bridge-Token, Authorization")
-			if r.Method == http.MethodOptions {
-				w.WriteHeader(http.StatusNoContent)
-				return
+		if origin != "" {
+			if parsed, err := url.Parse(origin); err == nil && parsed.Scheme == "http" {
+				host := strings.ToLower(parsed.Hostname())
+				if host == "localhost" || host == "127.0.0.1" {
+					w.Header().Set("Access-Control-Allow-Origin", origin)
+					w.Header().Set("Vary", "Origin")
+					w.Header().Set("Access-Control-Allow-Methods", "GET, POST, PUT, DELETE, OPTIONS")
+					w.Header().Set("Access-Control-Allow-Headers", "Content-Type, X-Bridge-Token, Authorization")
+					if r.Method == http.MethodOptions {
+						w.WriteHeader(http.StatusNoContent)
+						return
+					}
+				}
 			}
 		}
 		next.ServeHTTP(w, r)
@@ -425,6 +428,45 @@ func (s *BridgeServer) requireAuth(next http.Handler) http.Handler {
 			return
 		}
 		next.ServeHTTP(w, r)
+	})
+}
+
+// requireVaultAuth enforces strict header-only master token authentication on all
+// VaultPilot control/mutation endpoints, while allowing path-scoped read-only HMAC
+// tokens (?token=vs1.<hmac> / ?token=vh1.<hmac>) exclusively on /stream and /hls.
+func (s *BridgeServer) requireVaultAuth(next http.Handler) http.Handler {
+	return http.HandlerFunc(func(w http.ResponseWriter, r *http.Request) {
+		hdr := r.Header.Get("X-Bridge-Token")
+		if hdr != "" && subtle.ConstantTimeCompare([]byte(hdr), []byte(s.token)) == 1 {
+			next.ServeHTTP(w, r)
+			return
+		}
+
+		subPath := strings.TrimPrefix(r.URL.Path, "/_bridge/vault")
+		qTok := r.URL.Query().Get("token")
+		if qTok != "" && (r.Method == http.MethodGet || r.Method == http.MethodHead) {
+			if subPath == "/stream" || strings.HasPrefix(subPath, "/stream/") {
+				mountID := r.URL.Query().Get("mountId")
+				filePath := r.URL.Query().Get("path")
+				if vaultpilot.VerifyScopedStreamToken(s.token, qTok, mountID, filePath) ||
+					subtle.ConstantTimeCompare([]byte(qTok), []byte(s.token)) == 1 {
+					next.ServeHTTP(w, r)
+					return
+				}
+			} else if strings.HasPrefix(subPath, "/hls/") {
+				rel := strings.TrimPrefix(subPath, "/hls/")
+				parts := strings.SplitN(rel, "/", 2)
+				if len(parts) == 2 && parts[0] != "" {
+					if vaultpilot.VerifyScopedHLSToken(s.token, qTok, parts[0]) ||
+						subtle.ConstantTimeCompare([]byte(qTok), []byte(s.token)) == 1 {
+						next.ServeHTTP(w, r)
+						return
+					}
+				}
+			}
+		}
+
+		writeJSON(w, http.StatusUnauthorized, map[string]any{"error": "unauthorized bridge token"})
 	})
 }
 

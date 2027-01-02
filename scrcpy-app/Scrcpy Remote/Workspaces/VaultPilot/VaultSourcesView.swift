@@ -20,6 +20,8 @@ struct VaultSourcesView: View {
     @State private var showAddCrypt = false
     @State private var showRcloneImport = false
     @State private var showShellPilotImport = false
+    @State private var pendingDeleteCrypt: VaultCryptProfile? = nil
+    @State private var pendingDeleteSource: VaultSourceProfile? = nil
 
     var body: some View {
         NavigationStack {
@@ -97,6 +99,52 @@ struct VaultSourcesView: View {
             }
             .sheet(isPresented: $showShellPilotImport) {
                 VaultShellPilotImportSheet()
+            }
+            .confirmationDialog(
+                "确认删除加密视图「\(pendingDeleteCrypt?.name ?? "")」？",
+                isPresented: Binding(get: { pendingDeleteCrypt != nil }, set: { if !$0 { pendingDeleteCrypt = nil } }),
+                titleVisibility: .visible
+            ) {
+                Button("删除加密视图及本地密钥", role: .destructive) {
+                    if let cr = pendingDeleteCrypt {
+                        pendingDeleteCrypt = nil
+                        Task {
+                            let ok = await store.authenticateForCryptAction(cryptId: cr.id, reason: "验证身份以删除加密视图「\(cr.name)」")
+                            if ok {
+                                await store.deleteCrypt(id: cr.id)
+                            }
+                        }
+                    }
+                }
+                Button("取消", role: .cancel) { pendingDeleteCrypt = nil }
+            } message: {
+                Text("仅删除本地加密配置与密钥，不会删除远端网盘中的加密文件。")
+            }
+            .confirmationDialog(
+                "确认删除存储源「\(pendingDeleteSource?.name ?? "")」？",
+                isPresented: Binding(get: { pendingDeleteSource != nil }, set: { if !$0 { pendingDeleteSource = nil } }),
+                titleVisibility: .visible
+            ) {
+                Button("删除存储源", role: .destructive) {
+                    if let src = pendingDeleteSource {
+                        pendingDeleteSource = nil
+                        Task {
+                            let hasCrypts = store.crypts.contains(where: { $0.sourceId == src.id })
+                            if hasCrypts {
+                                let ok = await store.authenticateForCryptAction(reason: "验证身份以删除关联了 Crypt 加密视图的存储源「\(src.name)」")
+                                guard ok else { return }
+                            }
+                            await store.deleteSource(id: src.id)
+                        }
+                    }
+                }
+                Button("取消", role: .cancel) { pendingDeleteSource = nil }
+            } message: {
+                if let src = pendingDeleteSource, store.crypts.contains(where: { $0.sourceId == src.id }) {
+                    Text("此存储源关联了 Rclone Crypt 加密视图，删除存储源将同时移除依赖它的加密视图配置与本地密钥。")
+                } else {
+                    Text("仅删除本地连接配置与凭据，不会删除远端文件。")
+                }
             }
         }
     }
@@ -263,18 +311,28 @@ struct VaultSourcesView: View {
                         Label("在线浏览与解密播放", systemImage: "folder")
                     }
                     Button {
-                        Task { _ = await store.testCrypt(crypt) }
+                        Task {
+                            let ok = await store.authenticateForCryptAction(cryptId: crypt.id, reason: "验证身份以测试加密视图「\(crypt.name)」")
+                            if ok {
+                                _ = await store.testCrypt(crypt)
+                            }
+                        }
                     } label: {
                         Label("测试解密连通性", systemImage: "bolt.horizontal")
                     }
                     Button {
-                        editingCrypt = crypt
+                        Task {
+                            let ok = await store.authenticateForCryptAction(cryptId: crypt.id, reason: "验证身份以编辑加密视图「\(crypt.name)」")
+                            if ok {
+                                editingCrypt = crypt
+                            }
+                        }
                     } label: {
                         Label("编辑加密配置", systemImage: "pencil")
                     }
                     Divider()
                     Button(role: .destructive) {
-                        Task { await store.deleteCrypt(id: crypt.id) }
+                        pendingDeleteCrypt = crypt
                     } label: {
                         Label("删除加密视图", systemImage: "trash")
                     }
@@ -319,7 +377,12 @@ struct VaultSourcesView: View {
                 .disabled(store.isAuthenticatingCrypt)
 
                 Button {
-                    Task { _ = await store.testCrypt(crypt) }
+                    Task {
+                        let ok = await store.authenticateForCryptAction(cryptId: crypt.id, reason: "验证身份以测试加密视图「\(crypt.name)」")
+                        if ok {
+                            _ = await store.testCrypt(crypt)
+                        }
+                    }
                 } label: {
                     if isTesting {
                         ProgressView().controlSize(.mini)
@@ -452,7 +515,7 @@ struct VaultSourcesView: View {
                     }
                     Divider()
                     Button(role: .destructive) {
-                        Task { await store.deleteSource(id: src.id) }
+                        pendingDeleteSource = src
                     } label: {
                         Label("删除", systemImage: "trash")
                     }

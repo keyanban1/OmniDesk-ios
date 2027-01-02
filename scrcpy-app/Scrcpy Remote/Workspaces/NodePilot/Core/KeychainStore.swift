@@ -4,8 +4,9 @@ import Security
 enum KeychainStore {
     private static let service = "fun.isong.omnidesk.secrets"
 
-    static func save(_ value: String, account: String) {
-        guard let data = value.data(using: .utf8) else { return }
+    @discardableResult
+    static func save(_ value: String, account: String) -> Bool {
+        guard let data = value.data(using: .utf8) else { return false }
         let searchQuery: [String: Any] = [
             kSecClass as String: kSecClassGenericPassword,
             kSecAttrService as String: service,
@@ -17,10 +18,9 @@ enum KeychainStore {
         ]
         let updateStatus = SecItemUpdate(searchQuery as CFDictionary, attributesToUpdate as CFDictionary)
         if updateStatus == errSecSuccess {
-            return
+            return true
         }
         if updateStatus != errSecItemNotFound {
-            // Accessibility class change on existing item may require delete-then-add only if add succeeds
             let addQuery: [String: Any] = [
                 kSecClass as String: kSecClassGenericPassword,
                 kSecAttrService as String: service,
@@ -32,8 +32,9 @@ enum KeychainStore {
             let retryStatus = SecItemAdd(addQuery as CFDictionary, nil)
             if retryStatus != errSecSuccess {
                 AppLogger.shared.error("keychain", "SecItemAdd failed for \(account): OSStatus \(retryStatus)")
+                return false
             }
-            return
+            return true
         }
         let addQuery: [String: Any] = [
             kSecClass as String: kSecClassGenericPassword,
@@ -45,7 +46,9 @@ enum KeychainStore {
         let addStatus = SecItemAdd(addQuery as CFDictionary, nil)
         if addStatus != errSecSuccess {
             AppLogger.shared.error("keychain", "SecItemAdd failed for \(account): OSStatus \(addStatus)")
+            return false
         }
+        return true
     }
 
     static func load(account: String) -> String? {

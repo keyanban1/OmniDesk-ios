@@ -758,10 +758,43 @@ class SessionManager {
     }
 
     func clearSessions() {
+        let existing = loadSessions()
+        for s in existing {
+            SSHKeyStore.shared.deleteCredentials(for: s.id)
+        }
         keychain.delete(sessionKey)
         cacheLock.lock()
         cachedSessions = []
         cacheLock.unlock()
+    }
+
+    @discardableResult
+    func replaceNonSSHSessionsFromBackup(_ incoming: [ScrcpySessionModel], overwrite: Bool) -> Int {
+        let current = loadSessions()
+        var next: [ScrcpySessionModel]
+        var addedCount = 0
+
+        if overwrite {
+            for s in current where s.deviceType == .ssh {
+                SSHKeyStore.shared.deleteCredentials(for: s.id)
+            }
+            var seen = Set<UUID>()
+            next = []
+            for s in incoming where s.deviceType != .ssh && seen.insert(s.id).inserted {
+                next.append(s)
+            }
+            addedCount = next.count
+        } else {
+            next = current
+            var existingIds = Set(current.map { $0.id })
+            for s in incoming where s.deviceType != .ssh && existingIds.insert(s.id).inserted {
+                next.append(s)
+                addedCount += 1
+            }
+        }
+        persistSessions(next)
+        NotificationCenter.default.post(name: NSNotification.Name("ScrcpySessionStoreChanged"), object: nil)
+        return addedCount
     }
 }
 
@@ -873,6 +906,21 @@ class SessionManager {
             self.actions = currentActions  // Then reassign to trigger @Published
             print("🔄 [ActionManager] Forced UI refresh after deletion")
         }
+    }
+
+    @MainActor
+    func replaceAllActionsFromBackup(_ incoming: [ScrcpyAction], overwrite: Bool) {
+        if overwrite {
+            var seen = Set<UUID>()
+            actions = incoming.filter { seen.insert($0.id).inserted }
+        } else {
+            var existingIds = Set(actions.map { $0.id })
+            for act in incoming where existingIds.insert(act.id).inserted {
+                actions.append(act)
+            }
+        }
+        saveActions()
+        objectWillChange.send()
     }
 
     func duplicateAction(_ action: ScrcpyAction) {

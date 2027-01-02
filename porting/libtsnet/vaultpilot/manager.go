@@ -2,7 +2,9 @@ package vaultpilot
 
 import (
 	"context"
+	"crypto/hmac"
 	"crypto/sha256"
+	"crypto/subtle"
 	"crypto/tls"
 	"encoding/hex"
 	"encoding/json"
@@ -458,6 +460,8 @@ func (m *Manager) handleStream(w http.ResponseWriter, r *http.Request) {
 	if entry.MimeType != "" {
 		w.Header().Set("Content-Type", entry.MimeType)
 	}
+	w.Header().Set("X-Content-Type-Options", "nosniff")
+	w.Header().Set("Content-Security-Policy", "sandbox; default-src 'none'")
 	w.Header().Set("Accept-Ranges", "bytes")
 	w.Header().Set("Cache-Control", "no-store")
 	modTime := entry.ModTime
@@ -500,6 +504,10 @@ func (m *Manager) handleUpload(w http.ResponseWriter, r *http.Request) {
 	}
 	mountID := strings.TrimSpace(r.URL.Query().Get("mountId"))
 	filePath := cleanVirtualPath(r.URL.Query().Get("path"))
+	if filePath == "/" {
+		writeVaultJSON(w, http.StatusBadRequest, map[string]any{"error": "不允许直接上传覆盖根目录 /"})
+		return
+	}
 	size := r.ContentLength
 	if qs := r.URL.Query().Get("size"); qs != "" {
 		if parsed, err := strconv.ParseInt(qs, 10, 64); err == nil && parsed >= 0 {
@@ -543,9 +551,9 @@ func (m *Manager) handleDownloadStream(w http.ResponseWriter, r *http.Request) {
 		writeVaultJSON(w, http.StatusBadRequest, map[string]any{"error": err.Error()})
 		return
 	}
-	destPath := strings.TrimSpace(req.DestPath)
-	if destPath == "" || !filepath.IsAbs(destPath) {
-		writeVaultJSON(w, http.StatusBadRequest, map[string]any{"error": "目标下载路径无效"})
+	destPath, destErr := validateAllowedDownloadDestPath(req.DestPath)
+	if destErr != nil {
+		writeVaultJSON(w, http.StatusBadRequest, map[string]any{"error": destErr.Error()})
 		return
 	}
 
@@ -575,8 +583,19 @@ func (m *Manager) handleDownloadStream(w http.ResponseWriter, r *http.Request) {
 	}
 	defer backend.Close()
 
-	if err := os.MkdirAll(filepath.Dir(destPath), 0o755); err != nil {
+	parentDir := filepath.Dir(destPath)
+	if err := os.MkdirAll(parentDir, 0o755); err != nil {
 		emit(DownloadEvent{Type: "error", Error: fmt.Sprintf("创建下载目录失败: %v", err)})
+		return
+	}
+	realParent, err := verifyDownloadParentAfterMkdir(parentDir)
+	if err != nil {
+		emit(DownloadEvent{Type: "error", Error: err.Error()})
+		return
+	}
+	finalDest := filepath.Join(realParent, filepath.Base(destPath))
+	if fi, lErr := os.Lstat(finalDest); lErr == nil && fi.Mode()&os.ModeSymlink != 0 {
+		emit(DownloadEvent{Type: "error", Error: "目标路径为符号链接，已拒绝写入"})
 		return
 	}
 
@@ -587,12 +606,12 @@ func (m *Manager) handleDownloadStream(w http.ResponseWriter, r *http.Request) {
 	}
 	defer rc.Close()
 
-	partPath := destPath + ".part"
-	f, err := os.Create(partPath)
+	f, err := os.CreateTemp(realParent, ".vp-*.part")
 	if err != nil {
 		emit(DownloadEvent{Type: "error", Error: fmt.Sprintf("创建文件失败: %v", err)})
 		return
 	}
+	partPath := f.Name()
 	cleanup := true
 	defer func() {
 		_ = f.Close()
@@ -645,12 +664,12 @@ func (m *Manager) handleDownloadStream(w http.ResponseWriter, r *http.Request) {
 		emit(DownloadEvent{Type: "error", Error: err.Error()})
 		return
 	}
-	if err := os.Rename(partPath, destPath); err != nil {
+	if err := os.Rename(partPath, finalDest); err != nil {
 		emit(DownloadEvent{Type: "error", Error: err.Error()})
 		return
 	}
 	cleanup = false
-	emit(DownloadEvent{Type: "done", Path: destPath, ReceivedBytes: received, TotalBytes: received})
+	emit(DownloadEvent{Type: "done", Path: finalDest, ReceivedBytes: received, TotalBytes: received})
 }
 
 func (m *Manager) handleMkdir(w http.ResponseWriter, r *http.Request) {
@@ -782,8 +801,14 @@ func (m *Manager) handleRename(w http.ResponseWriter, r *http.Request) {
 		writeVaultJSON(w, http.StatusBadRequest, map[string]any{"error": err.Error()})
 		return
 	}
+	oldClean := cleanVirtualPath(req.OldPath)
+	newClean := cleanVirtualPath(req.NewPath)
+	if oldClean == "/" || newClean == "/" {
+		writeVaultJSON(w, http.StatusBadRequest, map[string]any{"error": "不允许重命名根目录 /"})
+		return
+	}
 	defer backend.Close()
-	if err := backend.Rename(r.Context(), cleanVirtualPath(req.OldPath), cleanVirtualPath(req.NewPath)); err != nil {
+	if err := backend.Rename(r.Context(), oldClean, newClean); err != nil {
 		writeVaultJSON(w, http.StatusBadGateway, map[string]any{"error": err.Error()})
 		return
 	}
@@ -805,6 +830,11 @@ func (m *Manager) handleDelete(w http.ResponseWriter, r *http.Request) {
 		writeVaultJSON(w, http.StatusBadRequest, map[string]any{"error": err.Error()})
 		return
 	}
+	targetClean := cleanVirtualPath(req.Path)
+	if targetClean == "/" {
+		writeVaultJSON(w, http.StatusBadRequest, map[string]any{"error": "出于安全保护，禁止删除根目录 /"})
+		return
+	}
 	spec, err := m.resolveMount(req.MountID, req.Mount)
 	if err != nil {
 		writeVaultJSON(w, http.StatusNotFound, map[string]any{"error": err.Error()})
@@ -816,7 +846,7 @@ func (m *Manager) handleDelete(w http.ResponseWriter, r *http.Request) {
 		return
 	}
 	defer backend.Close()
-	if err := backend.Delete(r.Context(), cleanVirtualPath(req.Path), req.IsDir); err != nil {
+	if err := backend.Delete(r.Context(), targetClean, req.IsDir); err != nil {
 		writeVaultJSON(w, http.StatusBadGateway, map[string]any{"error": err.Error()})
 		return
 	}
@@ -904,8 +934,13 @@ func (m *Manager) handleTextWrite(w http.ResponseWriter, r *http.Request) {
 	}
 	defer backend.Close()
 
+	targetClean := cleanVirtualPath(req.Path)
+	if targetClean == "/" {
+		writeVaultJSON(w, http.StatusBadRequest, map[string]any{"error": "不允许直接写入根目录 /"})
+		return
+	}
 	raw := []byte(req.Content)
-	if err := backend.Put(r.Context(), cleanVirtualPath(req.Path), strings.NewReader(req.Content), int64(len(raw))); err != nil {
+	if err := backend.Put(r.Context(), targetClean, strings.NewReader(req.Content), int64(len(raw))); err != nil {
 		writeVaultJSON(w, http.StatusBadGateway, map[string]any{"error": err.Error()})
 		return
 	}
@@ -944,12 +979,26 @@ func (m *Manager) handleHLSRegister(w http.ResponseWriter, r *http.Request) {
 	}
 	sid := strings.TrimSpace(req.SessionID)
 	dir := filepath.Clean(strings.TrimSpace(req.Dir))
-	if sid == "" || dir == "" || !filepath.IsAbs(dir) {
+	if sid == "" || strings.ContainsAny(sid, "/\\.") || dir == "" || !filepath.IsAbs(dir) {
 		writeVaultJSON(w, http.StatusBadRequest, map[string]any{"error": "invalid hls session or dir"})
 		return
 	}
+	safeDir, dirErr := validateAllowedHLSDir(dir)
+	if dirErr != nil {
+		writeVaultJSON(w, http.StatusBadRequest, map[string]any{"error": dirErr.Error()})
+		return
+	}
 	m.mu.Lock()
-	m.hlsDirs[sid] = dir
+	if len(m.hlsDirs) >= 32 {
+		// Evict one entry when session map grows unexpectedly large.
+		for k := range m.hlsDirs {
+			if k != sid {
+				delete(m.hlsDirs, k)
+				break
+			}
+		}
+	}
+	m.hlsDirs[sid] = safeDir
 	m.mu.Unlock()
 	writeVaultJSON(w, http.StatusOK, map[string]any{"ok": true})
 }
@@ -984,8 +1033,17 @@ func (m *Manager) handleHLSFile(w http.ResponseWriter, r *http.Request) {
 		return
 	}
 	sid := parts[0]
-	filename := filepath.Base(parts[1])
-	if filename == "." || filename == ".." || strings.Contains(parts[1], "..") {
+	rawName := parts[1]
+	if strings.ContainsAny(rawName, "/\\\x00") || rawName == "." || rawName == ".." {
+		http.NotFound(w, r)
+		return
+	}
+	filename := rawName
+	ext := strings.ToLower(filepath.Ext(filename))
+	switch ext {
+	case ".m3u8", ".m4s", ".mp4", ".ts":
+		// Allowed HLS media extensions only.
+	default:
 		http.NotFound(w, r)
 		return
 	}
@@ -999,15 +1057,33 @@ func (m *Manager) handleHLSFile(w http.ResponseWriter, r *http.Request) {
 	}
 
 	fullPath := filepath.Join(dir, filename)
-	switch strings.ToLower(filepath.Ext(filename)) {
+	if fi, lErr := os.Lstat(fullPath); lErr != nil {
+		if os.IsNotExist(lErr) {
+			http.NotFound(w, r)
+		} else {
+			writeVaultJSON(w, http.StatusInternalServerError, map[string]any{"error": lErr.Error()})
+		}
+		return
+	} else if fi.Mode()&os.ModeSymlink != 0 || fi.IsDir() {
+		http.NotFound(w, r)
+		return
+	}
+
+	switch ext {
 	case ".m3u8":
-		raw, err := os.ReadFile(fullPath)
+		f, err := os.Open(fullPath)
 		if err != nil {
 			if os.IsNotExist(err) {
 				http.NotFound(w, r)
 			} else {
 				writeVaultJSON(w, http.StatusInternalServerError, map[string]any{"error": err.Error()})
 			}
+			return
+		}
+		raw, err := io.ReadAll(io.LimitReader(f, 4<<20))
+		_ = f.Close()
+		if err != nil {
+			writeVaultJSON(w, http.StatusInternalServerError, map[string]any{"error": err.Error()})
 			return
 		}
 		// BridgeServer.requireAuth requires ?token= on every /_bridge/vault/* request,
@@ -1026,6 +1102,137 @@ func (m *Manager) handleHLSFile(w http.ResponseWriter, r *http.Request) {
 		w.Header().Set("Content-Type", "video/mp2t")
 	}
 	http.ServeFile(w, r, fullPath)
+}
+
+// MARK: - Path Confinement & Scoped Stream/HLS Token Helpers
+
+// VerifyScopedStreamToken verifies a read-only HMAC-SHA256 token scoped strictly
+// to a single (mountID, path) pair: "vs1.<hex>".
+func VerifyScopedStreamToken(masterToken, suppliedToken, mountID, rawPath string) bool {
+	if masterToken == "" || !strings.HasPrefix(suppliedToken, "vs1.") {
+		return false
+	}
+	expected := BuildScopedStreamToken(masterToken, mountID, rawPath)
+	return subtle.ConstantTimeCompare([]byte(suppliedToken), []byte(expected)) == 1
+}
+
+// BuildScopedStreamToken derives the deterministic path-scoped stream token ("vs1.<hex>").
+func BuildScopedStreamToken(masterToken, mountID, rawPath string) string {
+	mac := hmac.New(sha256.New, []byte(masterToken))
+	mac.Write([]byte("stream\x00"))
+	mac.Write([]byte(strings.TrimSpace(mountID)))
+	mac.Write([]byte("\x00"))
+	mac.Write([]byte(cleanVirtualPath(rawPath)))
+	return "vs1." + hex.EncodeToString(mac.Sum(nil))
+}
+
+// VerifyScopedHLSToken verifies a read-only HMAC-SHA256 token scoped strictly
+// to a single HLS sessionId: "vh1.<hex>".
+func VerifyScopedHLSToken(masterToken, suppliedToken, sessionID string) bool {
+	if masterToken == "" || sessionID == "" || !strings.HasPrefix(suppliedToken, "vh1.") {
+		return false
+	}
+	expected := BuildScopedHLSToken(masterToken, sessionID)
+	return subtle.ConstantTimeCompare([]byte(suppliedToken), []byte(expected)) == 1
+}
+
+// BuildScopedHLSToken derives the deterministic session-scoped HLS token ("vh1.<hex>").
+func BuildScopedHLSToken(masterToken, sessionID string) string {
+	mac := hmac.New(sha256.New, []byte(masterToken))
+	mac.Write([]byte("hls\x00"))
+	mac.Write([]byte(strings.TrimSpace(sessionID)))
+	return "vh1." + hex.EncodeToString(mac.Sum(nil))
+}
+
+func isWithinDirectory(candidate, root string) bool {
+	cleanCand := filepath.Clean(candidate)
+	cleanRoot := filepath.Clean(root)
+	rel, err := filepath.Rel(cleanRoot, cleanCand)
+	if err != nil {
+		return false
+	}
+	if rel == "." {
+		return true
+	}
+	return rel != ".." && !strings.HasPrefix(rel, ".."+string(filepath.Separator))
+}
+
+func allowedTempRoots() []string {
+	rawTmp := filepath.Clean(os.TempDir())
+	roots := []string{rawTmp}
+	if resolved, err := filepath.EvalSymlinks(rawTmp); err == nil {
+		cleanRes := filepath.Clean(resolved)
+		if cleanRes != rawTmp {
+			roots = append(roots, cleanRes)
+		}
+	}
+	return roots
+}
+
+func isAllowedVaultDownloadsDir(cleanDir string) bool {
+	slash := filepath.ToSlash(cleanDir)
+	return strings.HasSuffix(slash, "/Documents/VaultDownloads") || strings.Contains(slash, "/Documents/VaultDownloads/")
+}
+
+func validateAllowedDownloadDestPath(raw string) (string, error) {
+	trimmed := strings.TrimSpace(raw)
+	if trimmed == "" || strings.ContainsRune(trimmed, '\x00') || !filepath.IsAbs(trimmed) {
+		return "", errors.New("目标下载路径无效")
+	}
+	cleaned := filepath.Clean(trimmed)
+	base := filepath.Base(cleaned)
+	if base == "" || base == "." || base == ".." {
+		return "", errors.New("目标文件名无效")
+	}
+	parent := filepath.Dir(cleaned)
+	for _, root := range allowedTempRoots() {
+		if isWithinDirectory(parent, root) {
+			return cleaned, nil
+		}
+	}
+	if isAllowedVaultDownloadsDir(parent) {
+		return cleaned, nil
+	}
+	return "", errors.New("目标下载路径不在允许的下载目录或临时目录内")
+}
+
+func verifyDownloadParentAfterMkdir(parentDir string) (string, error) {
+	realParent, err := filepath.EvalSymlinks(parentDir)
+	if err != nil {
+		return "", fmt.Errorf("解析下载目录失败: %w", err)
+	}
+	cleanReal := filepath.Clean(realParent)
+	for _, root := range allowedTempRoots() {
+		if isWithinDirectory(cleanReal, root) {
+			return cleanReal, nil
+		}
+	}
+	if isAllowedVaultDownloadsDir(cleanReal) {
+		return cleanReal, nil
+	}
+	return "", errors.New("下载目录存在越权符号链接，已拒绝写入")
+}
+
+func validateAllowedHLSDir(dir string) (string, error) {
+	if strings.ContainsRune(dir, '\x00') {
+		return "", errors.New("invalid hls dir")
+	}
+	fi, err := os.Stat(dir)
+	if err != nil || !fi.IsDir() {
+		return "", errors.New("hls dir does not exist")
+	}
+	realDir, err := filepath.EvalSymlinks(dir)
+	if err != nil {
+		return "", errors.New("failed to resolve hls dir")
+	}
+	cleanReal := filepath.Clean(realDir)
+	for _, tmpRoot := range allowedTempRoots() {
+		hlsRoot := filepath.Join(tmpRoot, "VaultHLS")
+		if isWithinDirectory(cleanReal, hlsRoot) && cleanReal != filepath.Clean(hlsRoot) {
+			return cleanReal, nil
+		}
+	}
+	return "", errors.New("hls dir must reside inside VaultHLS temp directory")
 }
 
 func rewriteHLSPlaylistWithToken(playlist string, token string) string {

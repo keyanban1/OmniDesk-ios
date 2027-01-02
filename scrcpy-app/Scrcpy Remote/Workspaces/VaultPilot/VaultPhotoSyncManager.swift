@@ -310,6 +310,51 @@ final class VaultPhotoSyncManager: ObservableObject {
         AppLogger.shared.info("photosync", "Cleared incremental ledger for \(config.targetLedgerKey)")
     }
 
+    func handleMountsDeleted(_ deletedIds: Set<String>) {
+        if !config.targetMountId.isEmpty && deletedIds.contains(config.targetMountId) {
+            if phase.isRunning {
+                pauseSync(reason: "目标存储源已删除，已停止同步")
+            }
+            config.targetMountId = ""
+            failedItems.removeAll()
+            recentEvents.removeAll()
+            phase = .idle
+        }
+        var changed = false
+        for key in Array(ledger.keys) {
+            if let sep = key.range(of: "::") {
+                let mid = String(key[..<sep.lowerBound])
+                if deletedIds.contains(mid) {
+                    ledger.removeValue(forKey: key)
+                    changed = true
+                }
+            }
+        }
+        if changed {
+            saveLedgerToDisk()
+        }
+    }
+
+    func handleBackupRestore(newConfig: VaultPhotoSyncConfig?, overwrite: Bool) {
+        if phase.isRunning {
+            pauseSync(reason: "已恢复备份，暂停相册同步")
+        }
+        if let newConfig {
+            if overwrite || config.targetMountId.isEmpty {
+                config = newConfig
+            }
+        } else if overwrite {
+            config = VaultPhotoSyncConfig()
+        }
+        // Revalidate targetMountId against restored VaultPilot mounts.
+        if !config.targetMountId.isEmpty && !VaultPilotStore.shared.allMounts.contains(where: { $0.id == config.targetMountId }) {
+            config.targetMountId = ""
+        }
+        failedItems.removeAll()
+        recentEvents.removeAll()
+        phase = .idle
+    }
+
     // MARK: - Trigger & Lifecycle
 
     func triggerAutoSyncIfNeeded() {

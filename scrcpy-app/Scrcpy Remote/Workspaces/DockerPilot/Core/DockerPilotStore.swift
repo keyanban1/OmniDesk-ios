@@ -275,6 +275,81 @@ final class DockerPilotStore: ObservableObject {
         }
     }
 
+    @discardableResult
+    func replaceAllFromBackup(
+        hosts newHosts: [DockerHostProfile],
+        secrets: [String: DockerHostSecrets],
+        activeHostId restoredActiveId: String?,
+        overwrite: Bool
+    ) async -> Int {
+        hostGeneration &+= 1
+        inFlightOverviewTask?.cancel()
+        inFlightOverviewTask = nil
+        inFlightResourcesTask?.cancel()
+        inFlightResourcesTask = nil
+
+        var addedCount = 0
+        var secretIdsToWrite = Set<String>()
+
+        if overwrite {
+            for h in hosts {
+                deleteSecrets(for: h.id)
+            }
+            var dedup: [DockerHostProfile] = []
+            var seen = Set<String>()
+            for h in newHosts where seen.insert(h.id).inserted {
+                dedup.append(h)
+                secretIdsToWrite.insert(h.id)
+            }
+            hosts = dedup
+            addedCount = dedup.count
+        } else {
+            var existingIds = Set(hosts.map(\.id))
+            for h in newHosts where existingIds.insert(h.id).inserted {
+                hosts.append(h)
+                secretIdsToWrite.insert(h.id)
+                addedCount += 1
+            }
+        }
+
+        for id in secretIdsToWrite {
+            if let sec = secrets[id] {
+                saveSecrets(sec, for: id)
+            }
+        }
+
+        if let desired = restoredActiveId,
+           (overwrite || activeHostId.isEmpty),
+           hosts.contains(where: { $0.id == desired }) {
+            activeHostId = desired
+        } else if !hosts.contains(where: { $0.id == activeHostId }) {
+            activeHostId = hosts.first?.id ?? ""
+        }
+
+        if overwrite {
+            hostInfo = nil
+            containers = []
+            composeProjects = []
+            images = []
+            volumes = []
+            bindMounts = []
+            networks = []
+            composeFilter = .all
+            status = DockerConnectionStatus()
+            errorMessage = nil
+        }
+
+        persistHosts()
+        let _: [String: Bool]? = try? await BridgeClient.shared.requestRawJSON(
+            method: "POST",
+            path: "/_bridge/docker/reset"
+        )
+        if activeHost != nil && WorkspaceManager.shared.isMounted(.dockerPilot) {
+            await connectActiveHost(silentIfTailscaleConnecting: true)
+        }
+        return addedCount
+    }
+
     func selectHost(id: String) async {
         guard activeHostId != id else { return }
         hostGeneration &+= 1
